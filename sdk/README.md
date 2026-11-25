@@ -168,6 +168,10 @@ The v2 SDK exposes the core governance loop plus first-class PCAA, replay, proof
 - `verifyGovernanceProof(actionId)` -- Verify attestation/proof integrity and return structured checks.
 - `getComplianceEvidence({ window })` -- Pull live evidence aggregates for compliance and PCAA health.
 - `exportProof({ actionId, bundleId })` -- Export the portable verifier-facing proof package.
+- The opt-in [business evidence reader](BUSINESS_EVIDENCE.md) links a refund
+  to independently signed approval and resource-close records. A Studio proof
+  on its own does not establish that a refund posted. This is an experimental
+  source-candidate subpath, not a feature of previously published tarballs.
 - `getPcaaHealth({ window })` -- Compute checkpoint coverage, approval trigger rate, and evidence completion.
 - `getPcaaAction(actionId)` -- Fetch one action's replay/proof/export bundle and derive checkpoint states.
 - `events()` -- Subscribe to live approval and governance events over SSE.

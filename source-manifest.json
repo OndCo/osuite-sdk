@@ -457,6 +457,13 @@
       "sha256": "b42d9971a5d228f290fca4edf2273e5a61ab52635a30ea8247b2ec0314425546"
     },
     {
+      "path": "sdk/BUSINESS_EVIDENCE.md",
+      "source": "sdk/BUSINESS_EVIDENCE.md",
+      "size": 8364,
+      "mode": 420,
+      "sha256": "f124c45ee8d77de69e0d3a5177c9846143d73dc32c04090adce76c75236b751a"
+    },
+    {
       "path": "sdk/CONTROLLED_TRANSFERS.md",
       "source": "sdk/CONTROLLED_TRANSFERS.md",
       "size": 36080,
@@ -487,9 +494,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 34929,
+      "size": 35238,
       "mode": 420,
-      "sha256": "a3d67bb28028cd48cccaeddeb3ccb586ec03a852876bc5dc10dd9cb001a95e78"
+      "sha256": "849d711d6e36dd4731c303eb473d9511053787f5c286c16cb812ae472d811f09"
     },
     {
       "path": "sdk/activationMetrics.js",
@@ -497,6 +504,13 @@
       "size": 6412,
       "mode": 420,
       "sha256": "ac76e500fd193a14889da9095b5c8d9f041183ed1766827f70f0abb366465b0d"
+    },
+    {
+      "path": "sdk/business-evidence.mjs",
+      "source": "sdk/business-evidence.mjs",
+      "size": 5857,
+      "mode": 420,
+      "sha256": "7c8749554a8952ea2aff56557b1b4cb242a01cd90a0c864b1b3239636f725ba2"
     },
     {
       "path": "sdk/cli.js",
@@ -702,6 +716,13 @@
       "sha256": "4844ed826b5ee6ca8aec6b3fdf6e701000b311198c9d0aaf9c85cd6c942c8c09"
     },
     {
+      "path": "sdk/governed-tools/test/business-evidence.test.mjs",
+      "source": "sdk/governed-tools/test/business-evidence.test.mjs",
+      "size": 13397,
+      "mode": 420,
+      "sha256": "fdabade7adb0e6b522e19cd4ca2e4b93de10a7ed93ed5ebb79e0d7ba12b8b231"
+    },
+    {
       "path": "sdk/governed-tools/test/contract.test.mjs",
       "source": "sdk/governed-tools/test/contract.test.mjs",
       "size": 10793,
@@ -851,9 +872,9 @@
     {
       "path": "sdk/package.json",
       "source": "sdk/package.json",
-      "size": 1805,
+      "size": 1953,
       "mode": 420,
-      "sha256": "807cf66d7459b9ca28d14c2d66707dbc53a73320380fafe09594ab067211a2a6"
+      "sha256": "b465fdb0dde98b3aa64b063334889cdbc800bd12a6094e9aca79050d30b730a7"
     },
     {
       "path": "sdk/projectHooks.js",

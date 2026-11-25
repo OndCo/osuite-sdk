@@ -23,6 +23,9 @@
     "./governed-tools": {
       "import": "./governed-tools.mjs"
     },
+    "./experimental/business-evidence": {
+      "import": "./business-evidence.mjs"
+    },
     "./controlled-transfers": {
       "import": "./controlled-transfers.mjs"
     }
@@ -40,6 +43,8 @@
     "governed-tools/examples/*.mjs",
     "GOVERNED_TOOLS.md",
     "GOVERNED_RECOVERY.md",
+    "business-evidence.mjs",
+    "BUSINESS_EVIDENCE.md",
     "controlled-transfers.mjs",
     "controlled-transfers-stdio.mjs",
     "controlled-transfers/*.mjs",
