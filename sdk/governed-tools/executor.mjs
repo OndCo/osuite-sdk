@@ -9,6 +9,15 @@ import { GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, 
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
 
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
+const terminalCodes = Object.freeze({ denied: 'POLICY_DENIED', expired: 'APPROVAL_EXPIRED', cancelled: 'CANCELLED' });
+
+function terminalReview(action, approval) {
+  if (action === 'expired' || approval === 'expired') return 'expired';
+  if (action === 'cancelled' || approval === 'cancelled') return 'cancelled';
+  if (action === 'blocked' || action === 'denied' || approval === 'denied') return 'denied';
+  return null;
+}
+
 function runOptions(options) {
   if (!options || typeof options !== 'object' || types.isProxy(options)) reject('INVALID_OPTIONS');
   const descriptors = Object.getOwnPropertyDescriptors(options);
@@ -83,8 +92,8 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
     return Object.freeze({ ...(recoveryAttempt || parent), parent, recoveryAttempt });
   };
   function stopForState(record) {
-    const codes = { completed: 'ALREADY_COMPLETED', denied: 'POLICY_DENIED', expired: 'APPROVAL_EXPIRED', cancelled: 'CANCELLED' };
-    if (codes[record.state]) reject(codes[record.state], status(record));
+    if (record.state === 'completed') reject('ALREADY_COMPLETED', status(record));
+    if (Object.hasOwn(terminalCodes, record.state)) reject(terminalCodes[record.state], status(record));
     if (!['prepared', 'held', 'requesting', 'uncertain_request'].includes(record.state)) reject('OUTCOME_UNKNOWN', status(record));
   }
   function transitionHeld(record, next, owner) {
@@ -120,17 +129,15 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           record = local(operationId);
         }
         if (!record.fingerprint || record.fingerprint !== cavaFingerprint(observed.body)) reject('BINDING_MISMATCH', status(record));
+        const terminal = terminalReview(action.status, observed.body.approval?.state);
+        if (terminal) {
+          transitionHeld(record, terminal, owner); stopForState(local(operationId));
+        }
         if (action.status === 'pending_approval') {
           if (performance.now() >= deadline) waiting();
           try { await delay(Math.min(200, deadline - performance.now()), undefined, { signal }); }
           catch { reject('ABORTED', status(record)); }
           continue;
-        }
-        if (['blocked', 'denied', 'expired', 'cancelled'].includes(action.status)
-            || ['denied', 'expired', 'cancelled'].includes(observed.body.approval?.state)) {
-          const state = action.status === 'expired' || observed.body.approval?.state === 'expired' ? 'expired'
-            : action.status === 'cancelled' ? 'cancelled' : 'denied';
-          transitionHeld(record, state, owner); stopForState(local(operationId));
         }
         if (action.status !== 'running' || action.timestamp_end != null || action.approval_redeemed_at != null
             || !action.approved_by || !action.approved_at) reject('OUTCOME_UNKNOWN', status(record));
@@ -262,9 +269,10 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         const observed = await authority.read(record);
         let failureCode = observed.mismatch ? 'BINDING_MISMATCH' : observed.available ? null : 'CURRENT_AUTHORITY_UNAVAILABLE';
         // Refine held-call guidance without changing durable execution state.
-        if (!failureCode && record.state === 'held'
-            && (['blocked', 'denied', 'expired', 'cancelled'].includes(observed.action.status)
-              || ['denied', 'expired', 'cancelled'].includes(observed.body?.approval?.state))) failureCode = 'POLICY_DENIED';
+        if (!failureCode && record.state === 'held') {
+          const terminal = terminalReview(observed.action.status, observed.body?.approval?.state);
+          if (terminal) failureCode = terminalCodes[terminal];
+        }
         const attempt = recoveryStatus(operationId);
         return Object.freeze({ ...publicStatus(record, config.baseUrl, failureCode), ...(attempt ? { recoveryAttempt: attempt } : {}), remote: Object.freeze({ available: observed.available,
           status: observed.available ? observed.action.status : null, bindingMismatch: observed.mismatch === true }) });

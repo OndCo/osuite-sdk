@@ -192,6 +192,12 @@ initial creation into a held state. Redemption/dispatch fences are not reset.
 A successful GET showing approval is not a grant to send: a fresh signed POST
 must validate and redeem the original request.
 
+When the review attached to that exact request is already denied, expired, or
+cancelled, a still-pending action summary does not mean "keep waiting." Status
+reads advise stopping without changing the journal. Resuming that same held
+operation records the terminal reason and stops before tool dispatch; reopening
+the journal preserves that reason. This is not evidence about an earlier write.
+
 There is no distributed transaction with an arbitrary SaaS. The journal commits
 the dispatch fence before invoking the callback. This prevents automatic local
 resend but can leave a request uncertain if the process dies between those two

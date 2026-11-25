@@ -113,6 +113,29 @@ for (const remoteState of ['blocked', 'denied', 'expired', 'cancelled']) {
   }
 }
 
+for (const [approval, expected] of [['denied', 'POLICY_DENIED'], ['expired', 'APPROVAL_EXPIRED'], ['cancelled', 'CANCELLED']]) {
+  test(`a terminal ${approval} review settles the same still-pending call, including after restart`, async t => {
+    const f = await studioFixture();
+    const options = { config: f.config, namespace: 'terminal-review', journalPath: f.journalPath, bindings };
+    let tools = createGovernedTools({ ...options, initializeJournal: true });
+    t.after(async () => { tools.close(); await f.close(); });
+    f.control.decision = 'hold';
+    await assert.rejects(tools.run('held', params(), f.write), { code: 'AWAITING_APPROVAL' });
+    f.control.mutate = payload => { payload.approval.state = approval; };
+    const before = await tools.status('held');
+    assert.equal(before.state, 'held');
+    assert.equal(before.recovery.nextStep, 'stop');
+    await assert.rejects(tools.run('held', params(), f.write), { code: expected });
+    tools.close(); tools = createGovernedTools(options);
+    f.control.mutate = null;
+    await assert.rejects(tools.run('held', params(), f.write), { code: expected });
+    const after = await tools.status('held');
+    assert.equal(after.actionId, before.actionId);
+    assert.equal(after.state, approval);
+    assert.equal(f.counts.actionPosts, 1); assert.equal(f.counts.writes, 0);
+  });
+}
+
 for (const [code, state, nextStep] of [
   ['BINDING_MISMATCH', 'held', 'reconcile_without_resend'],
   ['BINDING_MISMATCH', 'completed', 'reconcile_without_resend'],

@@ -473,9 +473,9 @@
     {
       "path": "sdk/GOVERNED_TOOLS.md",
       "source": "sdk/GOVERNED_TOOLS.md",
-      "size": 16136,
+      "size": 16530,
       "mode": 420,
-      "sha256": "a9aeb818562acc6503b0503cfe5beac7de5efb05e942fc448bc920b0c74fe50a"
+      "sha256": "13acc007b032c78a24da74d00ed8dcd6837ce3f812cf50c258748c3ceed4baee"
     },
     {
       "path": "sdk/LICENSE",
@@ -676,9 +676,9 @@
     {
       "path": "sdk/governed-tools/executor.mjs",
       "source": "sdk/governed-tools/executor.mjs",
-      "size": 16724,
+      "size": 16843,
       "mode": 420,
-      "sha256": "840031ba02532f9273537b77bd77c98682ee3ea23f6a57f7311393c9948dc916"
+      "sha256": "8ac358c3c84f42008b1761c92c09eb9e023b7c3170cd9c852aac1e5e1bae85f8"
     },
     {
       "path": "sdk/governed-tools/journal.mjs",
@@ -774,9 +774,9 @@
     {
       "path": "sdk/governed-tools/test/recovery-guidance.test.mjs",
       "source": "sdk/governed-tools/test/recovery-guidance.test.mjs",
-      "size": 9962,
+      "size": 11311,
       "mode": 420,
-      "sha256": "a033299c916c8a299b99d77469f5419f6de07651cefe10a8150b6f447f375fe8"
+      "sha256": "1fbb92c63acdfd14d679e5cc82411cbf0f91749dd7fdcec4573d56071a39a9b0"
     },
     {
       "path": "sdk/governed-tools/test/receipt-deadline.test.mjs",
