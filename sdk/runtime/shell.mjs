@@ -48,7 +48,20 @@ export function parseShell(command) {
   return { segments, errors: [...new Set(errors)] };
 }
 
-function unwrap(tokens) {
+function stdoutPrintfArgv(argv) {
+  if (argv[0] !== 'printf') return false;
+  const format = argv[1] === '--' ? argv[2] : argv[1];
+  // Bash printf -v assigns a variable. %n can assign through a format operand.
+  return typeof format === 'string' && (argv[1] === '--' || !format.startsWith('-'))
+    && !/%[-+#0 '.0-9*$]*n/.test(format.replace(/%%/g, ''));
+}
+
+export function isStdoutPrintf(command) {
+  const { segments, errors } = parseShell(command);
+  return errors.length === 0 && segments.length === 1 && stdoutPrintfArgv(segments[0]);
+}
+
+export function unwrapShellArgv(tokens) {
   let argv = [...tokens];
   for (let depth = 0; depth < 8 && argv.length; depth += 1) {
     while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[0] || '')) argv.shift();
@@ -112,7 +125,7 @@ function boundedObservation(exe, args) {
 }
 
 function classifyArgv(tokens, cwd, depth) {
-  const argv = unwrap(tokens), exe = basename(argv[0]), args = argv.slice(1);
+  const argv = unwrapShellArgv(tokens), exe = basename(argv[0]), args = argv.slice(1);
   if (!exe) return incomplete(tokens, cwd, ['unsupported_wrapper']);
   if (shells.has(exe)) {
     const index = args.findIndex(arg => /^-[a-z]*c$/.test(arg));
@@ -121,6 +134,7 @@ function classifyArgv(tokens, cwd, depth) {
   }
   const canonical = { runtime: 'bash', executable: exe, operation: args[0] || '', tool_category: 'other', cwd, systems_touched: [exe] };
   const classified = (type, risk, reversible, category = 'deployment') => result(type, risk, reversible, { ...canonical, tool_category: category });
+  if (stdoutPrintfArgv(tokens)) return classified('other', 10, true, 'observation');
   if (exe === 'git') {
     let index = 0;
     while (index < args.length && args[index].startsWith('-')) { const flag = args[index++]; if (gitValueFlags.has(flag)) index += 1; }

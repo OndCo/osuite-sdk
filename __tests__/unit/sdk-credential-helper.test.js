@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { inspectCredentialFile, readCredentialFile, writeCredentialFile } from '../../sdk/credentials.js';
+import { loadRuntimeConfig } from '../../sdk/runtime/config.mjs';
 
 const directories = [];
 function fixture() {
@@ -12,11 +13,38 @@ function fixture() {
   return root;
 }
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   directories.splice(0).forEach((root) => fs.rmSync(root, { recursive: true, force: true }));
 });
 
 describe('atomic credential helper', () => {
+  it.skipIf(process.platform === 'win32')('keeps team-directory credentials owner-only and separates replacement projects', () => {
+    const home = fixture();
+    const parent = fixture();
+    const root = path.join(parent, 'team');
+    fs.mkdirSync(root);
+    fs.chmodSync(root, 0o775);
+    vi.stubEnv('HOME', home);
+    const relative = '.codex/.env';
+    expect(inspectCredentialFile(root, '.osuite/.env.migrate-mcp.json')).toMatchObject({ safe: true, exists: false });
+    const { relativePath: stored } = writeCredentialFile(root, relative, 'OSUITE_API_KEY=fixture\n');
+    expect(stored.startsWith(fs.realpathSync(home) + path.sep)).toBe(true);
+    expect(fs.existsSync(path.join(root, relative))).toBe(false);
+    expect(fs.statSync(stored).mode & 0o777).toBe(0o600);
+    expect(loadRuntimeConfig({ host: 'codex', installDir: path.join(root, '.codex'), env: {} }).apiKey).toBe('fixture');
+    fs.chmodSync(stored, 0o660);
+    expect(() => readCredentialFile(root, relative)).toThrow(/0600/);
+    expect(() => writeCredentialFile(root, relative, 'other')).toThrow(/0600/);
+    fs.chmodSync(stored, 0o600);
+    fs.renameSync(root, path.join(parent, 'old'));
+    fs.mkdirSync(root);
+    fs.chmodSync(root, 0o775);
+    expect(readCredentialFile(root, relative)).toBeNull();
+    fs.symlinkSync(path.dirname(stored), path.join(root, '.codex'));
+    expect(() => readCredentialFile(root, relative)).toThrow(/symlink/);
+  });
+
   it('does not invoke repository-configured filesystem monitors while inspecting credentials', () => {
     const root = fixture();
     const git = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe', env: { PATH: process.env.PATH, HOME: root } });

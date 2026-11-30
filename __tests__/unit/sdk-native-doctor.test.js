@@ -35,11 +35,14 @@ async function scenario(runtime, { status = 200, recovery = null, noBundle = fal
   const body = `OSUITE_BASE_URL=${base}\nOSUITE_API_KEY=test-key\nOSUITE_AGENT_ID=test-agent\nOSUITE_ORG_ID=org-test\nOSUITE_RUNTIME_ADAPTER_ID=${runtime}\nOSUITE_SIGNATURE_MODE=required\nOSUITE_PRIVATE_KEY_BASE64=${Buffer.from(privateKey).toString('base64')}\n`;
   const selectedBody = omit ? body.split('\n').filter(line => !line.startsWith(`${omit}=`)).join('\n') : body;
   const envPath = path.join(directory, '.env');
-  const envBody = selectedBody + '\n' + extra + (malformed ? 'OSUITE_API_KEY=other\n' : '');
+  const envBody = (recovery === 'migration' ? selectedBody.replace('OSUITE_RUNTIME_ADAPTER_ID=sdk', 'OSUITE_RUNTIME_ADAPTER_ID=mcp') : selectedBody)
+    + '\n' + extra + (malformed ? 'OSUITE_API_KEY=other\n' : '');
   if (!noBundle) writeFileSync(envPath, envBody, { mode: unsafe ? 0o644 : 0o600 });
   const recoveryPath = recovery === 'migration' ? path.join(root, '.osuite/.env.migrate-mcp.json')
     : recovery === 'lock' ? `${envPath}.connect.lock` : recovery === 'journal' ? `${envPath}.connect.json` : null;
-  const recoveryBody = JSON.stringify({ base_url: base, runtime, pid: process.pid, poll_token: 'synthetic-recovery-token' });
+  const recoveryBody = JSON.stringify(recovery === 'migration'
+    ? { schema_version: 'osuite.mcp-migration.v1', files: { env: createHash('sha256').update(envBody).digest('hex'), identity: null, journal: null } }
+    : { base_url: base, runtime, pid: process.pid, poll_token: 'synthetic-recovery-token' });
   if (recoveryPath) writeFileSync(recoveryPath, recoveryBody, { mode: 0o600 });
   const hook = path.join(root, '.claude'); mkdirSync(hook, { mode: 0o700 });
   const hookBody = 'OSUITE_BASE_URL=http://127.0.0.1:1\nOSUITE_API_KEY=foreign-hook-key\nOSUITE_AGENT_ID=foreign-agent\n';

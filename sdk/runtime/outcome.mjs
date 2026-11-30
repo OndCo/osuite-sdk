@@ -14,7 +14,13 @@ export function terminalOutcome(config, data, now = Date.now()) {
     const structured = isObject(response.structuredContent) ? response.structuredContent : response;
     const error = [response, structured].some(value => value.error || value.isError === true || value.is_error === true || value.interrupted === true);
     const exitCode = Object.hasOwn(response, 'exit_code') ? response.exit_code : structured.exit_code;
-    if (error) {
+    if (response.interrupted === true || structured.interrupted === true) {
+      status = 'cancelled';
+      summary = 'Runtime reported that the tool was interrupted.';
+    } else if (config.host === 'codex' && structured.error_kind === 'sandbox_launch_failed') {
+      status = 'failed';
+      summary = 'Codex reported a sandbox launch failure.';
+    } else if (error) {
       status = 'failed';
       summary = 'Runtime reported a tool error; details omitted.';
     } else if (Number.isSafeInteger(exitCode)) {
@@ -33,14 +39,14 @@ export function terminalOutcome(config, data, now = Date.now()) {
 
 function validReport(report, provenance) {
   const outcome = report?.outcome;
-  return isObject(outcome) && (provenance.schema === 'osuite.diagnostic_terminal_report.v1' ? outcome.status === 'cancelled' : ['completed', 'failed'].includes(outcome.status))
+  return isObject(outcome) && (provenance.schema === 'osuite.diagnostic_terminal_report.v1' ? outcome.status === 'cancelled' : ['completed', 'failed', 'cancelled'].includes(outcome.status))
     && Object.keys(outcome).sort().join(',') === 'output_summary,status,timestamp_end'
     && typeof outcome.output_summary === 'string' && Number.isFinite(Date.parse(outcome.timestamp_end))
     && typeof report.action_reported === 'boolean'
     && canonicalJson(report.provenance) === canonicalJson(provenance);
 }
 
-export async function recordOutcome(config, data, { api, store, now = Date.now } = {}) {
+export async function recordOutcome(config, data, { api, store, now = Date.now, nativeOutcome = null } = {}) {
   if (!isObject(data)) return pending('invalid_hook_input');
   const toolId = deriveToolUseId(data);
   if (!safeId(toolId)) return pending('invalid_tool_id');
@@ -61,7 +67,9 @@ export async function recordOutcome(config, data, { api, store, now = Date.now }
   if (report !== undefined && !validReport(report, provenance)) return pending('untrusted_outcome_state');
   if (report === undefined) {
     const outcome = state.install_check ? { status: 'cancelled', timestamp_end: new Date(now()).toISOString(),
-      output_summary: 'Inert diagnostic hook probe; the tool was not executed.' } : terminalOutcome(config, data, now());
+      output_summary: 'Inert diagnostic hook probe; the tool was not executed.' } : nativeOutcome
+      ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(now()).toISOString() }
+      : terminalOutcome(config, data, now());
     if (!outcome) return pending('terminal_evidence_missing');
     report = { outcome, action_reported: false, provenance };
     state.outcome_report = report;
@@ -69,7 +77,10 @@ export async function recordOutcome(config, data, { api, store, now = Date.now }
   }
   const outcome = report.outcome;
   if (!report.action_reported) {
-    const response = await api.request('PATCH', `/api/actions/${encodeURIComponent(state.action_id)}`, outcome, { timeoutMs: 2000 });
+    const response = await api.request('PATCH', `/api/actions/${encodeURIComponent(state.action_id)}`, {
+      ...outcome,
+      ...(state.hook_dispatch ? { hook_action_id: state.action_id, tool_input_digest: state.tool_input_digest } : {}),
+    }, { timeoutMs: 2000 });
     const action = response.body?.action;
     if (!response.ok || response.status !== 200 || !isObject(action)
         || action.action_id !== state.action_id || action.status !== outcome.status || action.timestamp_end !== outcome.timestamp_end) {
@@ -82,7 +93,7 @@ export async function recordOutcome(config, data, { api, store, now = Date.now }
     const event = {
       event_id: `evt_outcome_${sha256(`${state.runtime_session_id}|${state.action_id}|${toolId}|${outcome.timestamp_end}`).slice(0, 24)}`,
       runtime_session_id: state.runtime_session_id,
-      event_type: state.install_check ? 'turn_stopped' : outcome.status === 'completed' ? 'tool_completed' : 'tool_failed',
+      event_type: outcome.status === 'cancelled' ? 'turn_stopped' : outcome.status === 'completed' ? 'tool_completed' : 'tool_failed',
       tool_name: state.tool_name, tool_use_id: toolId, action_id: state.action_id,
       timestamp: outcome.timestamp_end,
       payload: { status: outcome.status, output_summary: outcome.output_summary, ...(state.install_check ? { install_check: true } : {}) },

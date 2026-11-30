@@ -37,7 +37,8 @@ describe('Node post-tool evidence', () => {
     [{ isError: true, content: [{ type: 'text', text: secret }] }, 'failed'],
     [{ structuredContent: { exit_code: 0, output: secret } }, 'completed'],
     [{ exit_code: 0, error: secret }, 'failed'],
-    [{ exit_code: 0, interrupted: true }, 'failed'],
+    [{ exit_code: 0, interrupted: true }, 'cancelled'],
+    [{ error_kind: 'sandbox_launch_failed' }, 'failed'],
   ])('uses structured terminal metadata only: %j', async (response, status) => {
     const f = await fixture();
     expect(await f.run({ ...input, tool_response: response })).toMatchObject({ recorded: true });

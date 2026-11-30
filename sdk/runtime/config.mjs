@@ -1,6 +1,20 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
+import { readCredentialFile } from './credentials.mjs';
+
+function parseDotenv(body) {
+  const values = {};
+  for (const line of (body || '').split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?((?:OSUITE|DASHCLAW)_[A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (!match) continue;
+    let value = match[2];
+    if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
+    else value = value.replace(/\s+#.*$/, '');
+    values[match[1]] = value;
+  }
+  return values;
+}
 
 function readDotenv(installDir, filename = '.env') {
   let fd;
@@ -8,16 +22,7 @@ function readDotenv(installDir, filename = '.env') {
     fd = openSync(path.join(installDir, filename), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 65536) return {};
-    const values = {};
-    for (const line of readFileSync(fd, 'utf8').split(/\r?\n/)) {
-      const match = line.match(/^\s*(?:export\s+)?((?:OSUITE|DASHCLAW)_[A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-      if (!match) continue;
-      let value = match[2];
-      if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
-      else value = value.replace(/\s+#.*$/, '');
-      values[match[1]] = value;
-    }
-    return values;
+    return parseDotenv(readFileSync(fd, 'utf8'));
   } catch { return {}; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -25,7 +30,11 @@ function readDotenv(installDir, filename = '.env') {
 export function loadRuntimeConfig({ installDir, env = process.env, host = 'claude', runtimeId } = {}) {
   const plugin = runtimeId === 'codex_plugin';
   const hardened = plugin || host === 'cursor';
-  const source = { ...(installDir ? readDotenv(installDir) : {}), ...(plugin && installDir ? readDotenv(installDir, '.env.osuite') : {}), ...env };
+  const directory = installDir && path.basename(path.resolve(installDir));
+  const project = !plugin && directory === `.${host}`;
+  const dotenv = project ? parseDotenv(readCredentialFile(path.dirname(path.resolve(installDir)), `${directory}/.env`, { maxBytes: 65536, checkGit: false }))
+    : installDir ? readDotenv(installDir) : {};
+  const source = { ...dotenv, ...(plugin && installDir ? readDotenv(installDir, '.env.osuite') : {}), ...env };
   const get = (name, fallback = '') => source[`OSUITE_${name}`] ?? source[`DASHCLAW_${name}`] ?? fallback;
   const number = (name, fallback, min, max) => {
     const value = Number(get(name, fallback));
@@ -34,7 +43,7 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
   const requestedMode = get('HOOK_MODE', host === 'cursor' ? 'observe' : 'enforce');
   const mode = ['observe', 'enforce', 'strict'].includes(requestedMode) ? requestedMode : 'strict';
   return {
-    host,
+    host, projectRoot: project ? path.dirname(path.resolve(installDir)) : undefined,
     ruleRolloutCapability: get('SCOPED_RULE_ROLLOUT') === '1' ? RULE_ROLLOUT_CAPABILITY : undefined,
     runtimeId: get('RUNTIME_ADAPTER_ID', runtimeId || (host === 'cursor' ? 'cursor_hooks' : host === 'codex' ? 'codex_hooks' : 'claude_code_hooks')),
     agentId: get('AGENT_ID', plugin ? 'codex-plugin-runtime' : host === 'cursor' ? 'cursor' : host === 'codex' ? 'codex' : 'claude-code'),

@@ -1,8 +1,6 @@
 import { createPrivateKey } from 'node:crypto';
-import { statSync } from 'node:fs';
-import path from 'node:path';
 import { inspectCredentialFile, readCredentialFile } from './credentials.js';
-import { MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH, parseInstallationIdentity } from './installationIdentity.js';
+import { MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH, parseInstallationIdentity, readMcpMigration } from './installationIdentity.js';
 import { loadRuntimeConfig } from './runtime/config.mjs';
 import { createApiClient, safeId, validatedBaseUrl } from './runtime/protocol.mjs';
 import { resolveRemotePosture } from './runtime/posture.mjs';
@@ -34,10 +32,11 @@ export function loadNativeDoctorConfig({ projectRoot = process.cwd(), runtime, s
     const checks = files.map(file => inspectCredentialFile(projectRoot, file));
     if (checks.some(check => !check.safe)) fail('UNSAFE_CREDENTIALS');
     if (checks.some(check => check.exists && /\.connect\.(json|lock)$/.test(check.relativePath))) fail('CONNECTION_RECOVERY_PENDING');
-    if (checks.at(-1).exists) fail('MCP_MIGRATION_PENDING');
-    if (checks[0].exists && statSync(path.join(projectRoot, envPath)).size > 65536) fail('INVALID_CREDENTIAL_FILE');
+    if (checks.at(-1).exists) {
+      if (readMcpMigration(projectRoot).manifest) fail('MCP_MIGRATION_PENDING');
+    }
     parseInstallationIdentity(readCredentialFile(projectRoot, `${envPath}.identity.json`), runtime);
-    const raw = readCredentialFile(projectRoot, envPath);
+    const raw = readCredentialFile(projectRoot, envPath, { maxBytes: 65536 });
     // Choose one complete bundle. Never borrow a missing field from another lane.
     const source = raw === null ? shellEnv : parse(raw);
     for (const [name, value] of Object.entries(source)) {

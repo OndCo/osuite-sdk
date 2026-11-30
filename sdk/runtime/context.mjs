@@ -1,6 +1,7 @@
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
-import { classifyShell } from './shell.mjs';
+import { classifyShell, isStdoutPrintf } from './shell.mjs';
 import { collectGitPublication } from './git.mjs';
+import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
 
 const contentKeys = new Set(['content', 'new_string', 'old_string', 'new_source', 'old_source', 'file_text', 'patch', 'diff', 'input']);
 const publicHosts = new Set(['file.io', 'transfer.sh', '0x0.st', 'pastebin.com', 'gofile.io', 'wetransfer.com', 'tmpfiles.org']);
@@ -91,7 +92,7 @@ export function buildActionContext(data, config) {
     if (publication) mapped.summary.git_publication = publication;
     // Keep the reference externality hints in addition to structural shell semantics.
     const external = genericContext(tool, input, config.captureToolInput);
-    if (external.summary.destination_type || external.sensitive_data_categories?.length) {
+    if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
       mapped = { ...external, ...mapped, risk_score: Math.max(mapped.risk_score, external.risk_score), summary: { ...external.summary, ...mapped.summary } };
     }
   } else if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch'].includes(tool)) {
@@ -110,13 +111,21 @@ export function buildActionContext(data, config) {
   }
   if (goal.length > 2000) throw new Error('Tool evidence exceeds declared_goal schema; not truncated');
   const { summary, reversible, ...fields } = mapped;
+  const facts = extractCodingAgentFacts({ ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd }, config.projectRoot || data.cwd);
   const signal = autonomySignal(data, config);
   const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config), tool_use_id: deriveToolUseId(data), tool_input_digest: toolInputDigest(tool, input),
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, ...signal,
-    input_summary: JSON.stringify({ ...summary, ...signal, runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' }) };
+    input_summary: JSON.stringify({ ...summary, ...signal, coding_agent_facts: facts,
+      runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' }) };
   if (context.input_summary.length > 4000 || context.tool_use_id.length > 128 || !safeId(context.tool_use_id)) throw new Error('Tool evidence exceeds action schema; not truncated');
+  if (data.business_authority_assertion !== undefined) {
+    if (!isObject(data.business_authority_assertion) || Buffer.byteLength(canonicalJson(data.business_authority_assertion)) > 8192) {
+      throw new Error('Invalid business authority evidence');
+    }
+    context.business_authority_assertion = data.business_authority_assertion;
+  }
   if (config.installCheck) context.health_check = true;
   return context;
 }

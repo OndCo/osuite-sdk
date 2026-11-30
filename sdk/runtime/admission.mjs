@@ -139,8 +139,9 @@ function installCheck(payload, context) {
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: 'approval_not_requested', response: payload };
 }
 
-export async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(), beforeRelease = async () => true } = {}) {
-  const guard = await api.request('POST', '/api/guard', context);
+export async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(),
+  beforeRelease = async () => true, rememberOperation } = {}) {
+  const guard = await api.request('POST', '/api/guard', rememberOperation ? { ...context, hook_dispatch: 'v1' } : context);
   if (!guard.ok) {
     // Rejection, bad evidence and unknown errors are not availability failures.
     if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status });
@@ -153,27 +154,38 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed('rule_rollout_binding_invalid');
-  const finish = result => rollout.binding ? { ...result, observeOnly: false, ruleRolloutBinding: rollout.binding } : result;
+  const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
+  if (operationId && !rememberOperation(operationId)) return closed('hook_operation_binding_changed', { actionId: operationId });
+  const binding = operationId ? { action_id: operationId, hook_dispatch: 'v1' } : {};
+  const finish = result => ({
+    ...result,
+    ...(operationId ? { hookOperationId: operationId } : {}),
+    ...(rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}),
+  });
+  const create = fields => api.request('POST', '/api/actions', { ...context, ...binding, ...fields });
   if (requestedDecision === 'block') {
     // Observation still persists the would-block result, but never calls it authority.
     const observeOnly = config.mode === 'observe' && !rollout.binding;
-    if (observeOnly) {
-      const recorded = await api.request('POST', '/api/actions', { ...context, status: 'blocked' });
-      if (!recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== 'allow')) {
-        return closed('admission_unconfirmed', { rejectedStatus: recorded.status });
+    let actionId = null;
+    if (observeOnly || operationId) {
+      const recorded = await create(operationId
+        ? { status: 'cancelled', timestamp_end: new Date().toISOString(), error_message: 'CLIENT_BLOCKED' }
+        : { status: 'blocked' });
+      if (safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
+      if (!actionId && observeOnly && !recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== 'allow')) {
+        return finish(closed('admission_unconfirmed', { rejectedStatus: recorded.status, actionId: operationId }));
       }
     }
-    return finish({ ...closed('policy_block'), observeOnly, response: guard.body });
+    return finish({ ...closed('policy_block'), observeOnly, response: guard.body, actionId });
   }
-  const created = await api.request('POST', '/api/actions', {
-    ...context, status: REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running',
-  });
-  if (!created.ok) return closed('admission_unconfirmed', { rejectedStatus: created.status });
+  const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running' });
+  if (!created.ok) return finish(closed('admission_unconfirmed', { rejectedStatus: created.status, actionId: operationId }));
+  if (operationId && created.body?.action_id !== operationId) return finish(closed('hook_operation_binding_changed', { actionId: operationId }));
   if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed('rule_rollout_binding_invalid');
   const diagnostic = installCheck(created.body, context);
   if (diagnostic) return finish(diagnostic);
   let result = finish(actionAdmission(created.body, requestedDecision, context));
-  if (result.authorized) return await beforeRelease(result.response) ? result : closed('action_evidence_changed');
+  if (result.authorized) return await beforeRelease(result.response) ? result : finish(closed('action_evidence_changed', { actionId: result.actionId }));
   if (result.decision !== 'require_approval') return result;
   if (config.mode === 'observe' && !rollout.binding) return { ...result, observeOnly: true };
 
@@ -205,11 +217,11 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       return closed('approval_not_confirmed', { actionId: expected.actionId });
     }
     // GET observes a grant. Only this fresh POST may redeem it. Never retry a lost reply.
-    const current = await api.request('POST', '/api/actions', { ...context, status: 'running' });
+    const current = await create({ status: 'running' });
     if (!current.ok) return closed('admission_unconfirmed', { actionId: expected.actionId, rejectedStatus: current.status });
     if (!rolloutAuthority(current.body, context, config, rollout.binding).valid) return closed('rule_rollout_binding_invalid', { actionId: expected.actionId });
     result = finish(actionAdmission(current.body, 'allow', context, expected));
-    if (result.authorized && !await beforeRelease(result.response)) return closed('action_evidence_changed', { actionId: result.actionId });
+    if (result.authorized && !await beforeRelease(result.response)) return finish(closed('action_evidence_changed', { actionId: result.actionId }));
     return result;
   }
   return result;

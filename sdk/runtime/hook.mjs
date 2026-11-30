@@ -158,7 +158,22 @@ export async function runHook(data, localConfig, dependencies = {}) {
     }
     await emitRuntimeEvent(api, config, context, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest, install_check: config.installCheck === true });
     if (!fenceUnchanged()) return deny(accessChanged);
-    const result = await admitAction(context, { api, config, ...dependencies.admission, beforeRelease: response => validateGitPublication(context, response) });
+    const operationKey = `operation:${session}:${context.tool_use_id}`;
+    const rememberOperation = ['claude', 'codex'].includes(config.host) && config.privateKeyBase64 && !config.installCheck
+      ? actionId => {
+        const current = store.update(operationKey, prior => prior || { action_id: actionId, input_digest: context.tool_input_digest });
+        return current.action_id === actionId && current.input_digest === context.tool_input_digest;
+      } : undefined;
+    const result = await admitAction(context, { api, config, ...dependencies.admission, rememberOperation,
+      beforeRelease: response => validateGitPublication(context, response) });
+    const dispatchBody = result.hookOperationId ? { hook_action_id: result.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
+    const cancelUnreleased = async () => {
+      if (!dispatchBody || !fenceUnchanged()) return;
+      await api.request('PATCH', `/api/actions/${result.hookOperationId}`, {
+        ...dispatchBody, status: 'cancelled', error_message: 'CLIENT_BLOCKED', timestamp_end: new Date(now()).toISOString(),
+        output_summary: 'The hook stopped the tool before releasing it to the host.',
+      }, { timeoutMs: 1500 });
+    };
     if (result.degraded) {
       rememberGap(store, result.reason, now());
       await emitRuntimeEvent(api, config, context, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked' });
@@ -174,12 +189,24 @@ export async function runHook(data, localConfig, dependencies = {}) {
       try {
         store.write(`action:${context.tool_use_id}`, { schema: 'osuite.node_action.v1', action_id: result.actionId,
           runtime_session_id: session, tool_name: data.tool_name, tool_use_id: context.tool_use_id,
-          tool_input_digest: context.tool_input_digest, require_signature: config.signatureMode === 'required', install_check: config.installCheck === true });
-      } catch { return deny('Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.'); }
+          tool_input_digest: context.tool_input_digest, require_signature: config.signatureMode === 'required', install_check: config.installCheck === true,
+          ...(dispatchBody ? { hook_dispatch: true } : {}) });
+      } catch {
+        await cancelUnreleased();
+        return deny('Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.');
+      }
+      if (dispatchBody) {
+        const claim = await api.request('POST', `/api/actions/${result.hookOperationId}/dispatch`, dispatchBody, { timeoutMs: 2000 });
+        if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result.hookOperationId
+            || !Number.isFinite(Date.parse(claim.body.hook_dispatch_at))) {
+          return deny(`Dispatch was not confirmed for ${result.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
+        }
+      }
       updatePending(store, context);
       await emitRuntimeEvent(api, config, context, 'tool_allowed', result.actionId, { decision: result.decision, install_check: config.installCheck === true });
       return checkedNote(config.mode === 'observe' && !result.ruleRolloutBinding ? 'Observe mode recorded a policy result; it does not enforce OSuite policy.' : result.decision === 'warn' ? 'OSuite authorized this call with a policy warning.' : '');
     }
+    if (result.reason === 'action_evidence_changed') await cancelUnreleased();
     if (result.decision === 'require_approval') {
       if (result.observeOnly !== true) updatePending(store, context, { action_id: result.actionId, agent_id: config.agentId,
         runtime_session_id: session, tool_input_digest: context.tool_input_digest, fingerprint: cavaFingerprint(result.response) });

@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { OSuite, buildReviewSurface } from './osuite.js';
 import { runTryFlow } from './tryFlow.js';
 import { runDoctorWithMeasurement } from './activationMetrics.js';
+import { auditCodexTrust, codexExecArguments, inspectCodexTrust } from './codexTrust.mjs';
+import { runCodexExec } from './codexExec.mjs';
 import {
   credentialDigest, getInstallationIdentity, migrateMcpInstallation, parseInstallationIdentity,
   readInstallationBundle, readInstallationIdentity, readMcpMigration,
@@ -64,7 +66,7 @@ const PROJECT_BOOTSTRAPS = {
     endpoint: '/api/runtimes/codex/bootstrap',
     envPath: '.codex/.env.example',
     readmePath: '.codex/README.osuite.md',
-    runLine: 'Run Codex from this project root so .codex/hooks.json can govern Bash/Edit/Write actions.',
+    runLine: 'After reviewing Codex hook trust, run osuite codex exec from this project root.',
     smokeLine: 'Try: osuite explain "git push origin main", then ask Codex to run a low-risk command such as git status.',
   },
   claude: {
@@ -135,21 +137,17 @@ function parseEnvBody(body = '') {
   return env;
 }
 
-function loadDotenvFile(relativePath) {
-  const absolute = path.join(process.cwd(), relativePath);
-  if (!fs.existsSync(absolute)) return;
-  for (const [key, value] of Object.entries(parseEnvBody(fs.readFileSync(absolute, 'utf8')))) {
-    if (!process.env[key]) process.env[key] = value;
-  }
-}
-
 function loadProjectEnvironment() {
   // Enrollment selects one whole runtime bundle, never a merged global env.
-  if (process.argv[2] === 'connect' || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
-  [...CLI_CREDENTIAL_PATHS, '.env'].forEach((relativePath) => {
-    if (process.argv[2] === 'doctor' && !inspectCredentialFile(process.cwd(), relativePath).safe) return;
-    loadDotenvFile(relativePath);
-  });
+  if (['connect', 'codex'].includes(process.argv[2]) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
+  for (const relativePath of [...CLI_CREDENTIAL_PATHS, '.env']) {
+    let body;
+    try { body = readCredentialFile(process.cwd(), relativePath, { maxBytes: 65536 }); }
+    catch { continue; } // Doctor and connect provide the repair details.
+    for (const [key, value] of Object.entries(parseEnvBody(body || ''))) {
+      if (!process.env[key]) process.env[key] = value;
+    }
+  }
 }
 
 function parseArgs(argv) {
@@ -687,6 +685,40 @@ async function installRuntimeProjectBootstrap(target, args = {}, { nextSteps = t
   return { ok: blockers.length === 0, results, blockers };
 }
 
+async function codexTrustCheck(installation) {
+  const projectRoot = process.cwd();
+  const trust = await inspectCodexTrust({ projectRoot, installation, env: SHELL_ENV });
+  writeCheckLine(trust.status === 'trusted' ? 'ok' : 'warn', 'Codex hook trust', `${trust.status}${trust.guidance ? ` — ${trust.guidance}` : ''}`);
+  if (installation?.hostEnabled) await auditCodexTrust(projectRoot, SHELL_ENV, trust);
+  return trust;
+}
+
+async function managedCodexExec(raw) {
+  const [command, ...rest] = raw;
+  const strict = rest[0] !== '--osuite-observe';
+  const args = ['--strict', '--osuite-observe'].includes(rest[0]) ? rest.slice(1) : rest;
+  if (command !== 'exec' || !codexExecArguments(args)) {
+    throw new Error('Usage: osuite codex exec [--strict|--osuite-observe] [--json] [--model NAME] [--sandbox read-only|workspace-write] PROMPT');
+  }
+  const projectRoot = process.cwd();
+  const [installation] = findHookInstallations(projectRoot, ['codex'], { diagnose: true });
+  const trust = await inspectCodexTrust({ projectRoot, installation, env: SHELL_ENV });
+  const blocked = strict && trust.status !== 'trusted';
+  process.stderr.write(`${JSON.stringify({
+    type: 'osuite.governance_status', host: 'codex', hook_trust: trust.status,
+    mode: strict ? 'strict' : 'observe', status: blocked ? 'blocked' : trust.status === 'trusted' ? 'hooks_trusted' : 'ungoverned',
+    ...(trust.guidance ? { message: trust.guidance } : {}),
+  })}\n`);
+  await auditCodexTrust(projectRoot, SHELL_ENV, trust);
+  if (blocked) { process.exitCode = 2; return; }
+  if (trust.status === 'trusted') { process.exitCode = await runCodexExec(projectRoot, args, SHELL_ENV, installation, { strict }); return; }
+  process.exitCode = await new Promise((resolve, reject) => {
+    const child = spawn('codex', ['exec', ...args], { cwd: projectRoot, env: SHELL_ENV, stdio: 'inherit' });
+    child.on('error', reject);
+    child.on('close', (code, signal) => resolve(code ?? (signal === 'SIGINT' ? 130 : 1)));
+  });
+}
+
 function writeCheckLine(status, label, detail) {
   const tags = {
     ok: c('OK ', ANSI.green),
@@ -707,6 +739,7 @@ async function verifyProjectHooks(runtimes) {
       ? 'managed Node runtime and launcher bytes match this CLI; not a registry/latest-version or native-host verification'
       : 'Not verified against this CLI\'s packaged Node runtime; probe success cannot establish installation freshness'}`);
     diagnostics.warnings.forEach(warning => writeCheckLine('warn', 'Install warning', `${installation.label}: ${warning}`));
+    if (installation.runtime === 'codex') await codexTrustCheck(installation);
     if (diagnostics.status !== 'current') {
       writeCheckLine('warn', 'Install next step', `Upgrade the OSuite CLI, then run osuite connect ${installation.runtime}; review preserved custom differences before replacing files. Disabled hooks remain disabled.`);
     }
@@ -753,6 +786,7 @@ function printHelp() {
   write('  osuite connect [auto|codex|claude|cursor|sdk|mcp]  Detect runtime and start browser handoff');
   write('                                        --no-browser prints the link instead of opening it');
   write('  osuite connect mcp --migrate-legacy       Move legacy MCP state locally; no enrollment or ACK');
+  write('  osuite codex exec PROMPT                 Check native hook trust before running Codex');
   write('  osuite init [sdk|codex|claude|cursor|mcp]    Prepare a runtime lane');
   write('');
   write(c('Environment', ANSI.bold));
@@ -1233,16 +1267,21 @@ async function doctor() {
 
   const credentialChecks = [...CLI_CREDENTIAL_PATHS.flatMap((file) => [file, `${file}.identity.json`, `${file}.connect.json`, `${file}.connect.lock`]), MCP_MIGRATION_PATH, '.env']
     .map((relativePath) => inspectCredentialFile(process.cwd(), relativePath));
-  const unsafeCredentials = credentialChecks.filter((check) => check.exists && !check.safe);
-  for (const check of credentialChecks.filter((item) => item.exists)) {
-    writeCheckLine(check.safe ? 'ok' : 'fail', 'Credential file', `${check.relativePath}: ${check.safe ? check.mode ? `${check.mode}; owner-only` : 'review platform ACLs; POSIX mode unavailable' : `unsafe; ${check.problems.join('; ')}`}`);
+  const unsafeCredentials = credentialChecks.filter((check) => !check.safe);
+  const reported = new Set();
+  for (const check of credentialChecks.filter((item) => item.exists || !item.safe)) {
+    const problem = check.problems.join('; ');
+    if (problem && reported.has(problem)) continue;
+    reported.add(problem);
+    writeCheckLine(check.safe ? 'ok' : 'fail', 'Credential file', `${check.storagePath}: ${check.safe ? check.mode ? `${check.mode}; owner-only` : 'review platform ACLs; POSIX mode unavailable' : `unsafe; ${problem}`}`);
   }
   if (unsafeCredentials.length) {
     write('Repair credential protection before running hooks. Reconnect to rotate any possibly exposed key; chmod alone cannot undo disclosure.');
     process.exitCode = 1;
     return false;
   }
-  if (credentialChecks.some((check) => check.exists && check.relativePath === MCP_MIGRATION_PATH)) {
+  if (credentialChecks.some((check) => check.exists && check.relativePath === MCP_MIGRATION_PATH)
+    && readMcpMigration(process.cwd()).manifest) {
     writeCheckLine('warn', 'MCP migration', 'resume osuite connect mcp --migrate-legacy before using either SDK or MCP.');
     process.exitCode = 1;
     return false;
@@ -1320,13 +1359,16 @@ async function tryWalkthrough(args) {
   if (args._.length || Object.keys(args).some((key) => !['_', 'timeout-ms'].includes(key))) {
     throw new Error('osuite try accepts no command arguments: its output is fixed. Only --timeout-ms may be set.');
   }
-  if (inspectCredentialFile(process.cwd(), MCP_MIGRATION_PATH).exists) {
+  const migration = inspectCredentialFile(process.cwd(), MCP_MIGRATION_PATH);
+  if (!migration.safe) throw new Error('Credential storage needs attention. Run osuite doctor before starting the walkthrough.');
+  if (migration.exists && readMcpMigration(process.cwd()).manifest) {
     throw new Error('Resume osuite connect mcp --migrate-legacy before starting the walkthrough.');
   }
   for (const file of [...CLI_CREDENTIAL_PATHS, '.env']) {
     const check = inspectCredentialFile(process.cwd(), file);
-    if (check.exists && !check.safe) throw new Error('Credential storage needs attention. Run osuite doctor before starting the walkthrough.');
-    if (inspectCredentialFile(process.cwd(), `${file}.connect.json`).exists) {
+    const recovery = inspectCredentialFile(process.cwd(), `${file}.connect.json`);
+    if (!check.safe || !recovery.safe) throw new Error('Credential storage needs attention. Run osuite doctor before starting the walkthrough.');
+    if (recovery.exists) {
       throw new Error('Resume the saved osuite connect operation before starting the walkthrough.');
     }
   }
@@ -1608,7 +1650,7 @@ async function connectProject(target = 'auto', args = {}) {
         }
         saveJournal();
       } else {
-        if (hasApiKey && fs.existsSync(projectFilePath(envPath))) {
+        if (hasApiKey && liveEnv !== null) {
           throw new Error('This Studio does not support acknowledged reconnect. Upgrade Studio before replacing existing credentials; they were left unchanged.');
         }
         write(c('Legacy Studio protocol: secure file storage is available, but delivery has no acknowledgement or interruption recovery. Upgrade Studio for safe reconnect.', ANSI.yellow));
@@ -1641,8 +1683,13 @@ async function connectProject(target = 'auto', args = {}) {
   if (PROJECT_BOOTSTRAPS[runtime]) {
     if (args['dry-run']) {
       write(`Dry run: would install project hook files for ${runtime}.`);
+      if (runtime === 'codex') writeCheckLine('warn', 'Codex hook trust', 'review the installed OSuite entries with /hooks in Codex after connecting.');
     } else {
       install = await installRuntimeProjectBootstrap(runtime, { ...args, 'base-url': baseUrl }, { nextSteps: false });
+      if (runtime === 'codex') {
+        const [installation] = findHookInstallations(process.cwd(), ['codex'], { diagnose: true });
+        await codexTrustCheck(installation);
+      }
     }
   } else {
     write(c('Runtime setup', ANSI.bold));
@@ -1763,7 +1810,7 @@ async function connect(target = 'auto', args = {}) {
     releases.push(acquireCredentialLock(process.cwd(), envPathForRuntime(runtime)));
     if (args['migrate-legacy']) return migrateLegacyMcp(args);
     if (runtime === 'sdk' || runtime === 'mcp') {
-      if (readCredentialFile(process.cwd(), MCP_MIGRATION_PATH) !== null) {
+      if (readCredentialFile(process.cwd(), MCP_MIGRATION_PATH) !== null && readMcpMigration(process.cwd()).manifest) {
         throw new Error('MCP migration is incomplete. Resume osuite connect mcp --migrate-legacy before using either runtime.');
       }
       const legacy = readInstallationBundle(process.cwd(), SDK_ENV_PATH);
@@ -1820,6 +1867,7 @@ function migrateLegacyMcp(args) {
 async function main() {
   const { command, args } = parseArgs(process.argv.slice(2));
 
+  if (command === 'codex') return managedCodexExec(process.argv.slice(3));
   if (['help', '--help', '-h'].includes(command)) return printHelp();
   if (['version', '--version', '-v'].includes(command)) return write(pkg.version);
   if (CONTROLLED_TRANSFER_CLI) return controlledTransferCommand(command, args);

@@ -6,8 +6,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { inspectCredentialFile, readCredentialFile } from './runtime/credentials.mjs';
 
 const HOOK_SCRIPT_RE = /osuite_(?:pretool|posttool|stop|session)\.(?:py|mjs)/;
+const CODEX_RUNTIME_TAG = / --osuite-hook-version=[a-f0-9]{16}$/;
+const withoutCodexTag = command => String(command || '').replace(CODEX_RUNTIME_TAG, '');
 
 export const RUNTIME_HOOKS = {
   claude: {
@@ -112,6 +115,12 @@ export function mergeHookSettings(existingText, templateText) {
     const requested = (Array.isArray(groups) ? groups : []).flatMap(group => group.hooks || []);
     const next = current.map(group => ({ ...group, hooks: (group.hooks || []).map(existing => {
       const replacement = requested.find(hook => sameHook(existing, hook));
+      if (replacement && CODEX_RUNTIME_TAG.test(replacement.command) && existing.command !== replacement.command
+          && withoutCodexTag(existing.command) === withoutCodexTag(replacement.command)
+          && (existing.commandWindows === undefined || withoutCodexTag(existing.commandWindows) === withoutCodexTag(replacement.commandWindows))) {
+        migrated.push({ event, matcher: group.matcher, command: replacement.command });
+        return { ...existing, command: replacement.command, commandWindows: replacement.commandWindows };
+      }
       if (!replacement || !hookScriptName(existing.command).endsWith('.py') || !hookScriptName(replacement.command).endsWith('.mjs')) return existing;
       const script = hookScriptName(existing.command);
       const stock = [`python3 .claude/hooks/${script}`, `python3 .codex/hooks/${script}`,
@@ -236,12 +245,19 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
   const shellQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
   const events = { PreToolUse: 'pretool', PostToolUse: 'posttool', SessionStart: 'session', Stop: 'stop' };
   const settings = { hooks: {} };
+  const runtimeHash = crypto.createHash('sha256').update(JSON.stringify(Object.entries(files)
+    .filter(([name]) => name.startsWith(`${directory}/runtime/`)))).digest('hex');
   for (const [event, script] of Object.entries(events)) {
     files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../runtime/hook.mjs';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)} });\n`;
     const absolute = path.join(path.resolve(projectRoot), directory, `hooks/osuite_${script}.mjs`);
     const handler = { type: 'command', command: `node ${shellQuote(absolute)}`, timeout: 60 };
     if (host === 'claude' && event === 'PreToolUse') handler.onFailure = 'block';
-    if (host === 'codex') handler.commandWindows = `node "${absolute.replace(/"/g, '""')}"`;
+    if (host === 'codex') {
+      const hash = crypto.createHash('sha256').update(runtimeHash).update(files[`${directory}/hooks/osuite_${script}.mjs`]).digest('hex').slice(0, 16);
+      const tag = ` --osuite-hook-version=${hash}`;
+      handler.command += tag;
+      handler.commandWindows = `node "${absolute.replace(/"/g, '""')}"${tag}`;
+    }
     settings.hooks[event] = [{ hooks: [handler] }];
   }
   if (host === 'claude') settings.hooks.PostToolUseFailure = settings.hooks.PostToolUse;
@@ -632,7 +648,7 @@ function managedFileStatus(projectRoot, relativePath, expected) {
 function isManagedHookCommand(command, projectRoot, relativePath) {
   if (typeof command !== 'string') return false;
   const executable = relativePath.endsWith('.py') ? 'python3' : 'node';
-  const text = command.trim();
+  const text = (relativePath.startsWith('.codex/') ? withoutCodexTag(command) : command).trim();
   // Recognize the former stock Codex template without evaluating its substitution.
   if (relativePath.startsWith('.codex/') && executable === 'python3'
       && text === `python3 "$(git rev-parse --show-toplevel)/${relativePath}"`) return true;
@@ -825,7 +841,8 @@ export function parseDotenv(body) {
 
 /** The credentials the installed hook will use: shell values first, then its own .env. */
 export function hookCredentials(projectRoot, installation, shellEnv = process.env) {
-  const dotenv = parseDotenv(readIfExists(path.join(projectRoot, installation.installDir, '.env')));
+  const relativePath = `${installation.installDir}/.env`;
+  const dotenv = parseDotenv(readCredentialFile(projectRoot, relativePath, { maxBytes: 65536 }));
   const env = { ...dotenv };
   Object.entries(shellEnv || {}).forEach(([key, value]) => {
     if (value !== undefined) env[key] = value;
@@ -833,7 +850,7 @@ export function hookCredentials(projectRoot, installation, shellEnv = process.en
   return {
     baseUrl: String(env.OSUITE_BASE_URL || env.DASHCLAW_BASE_URL || '').replace(/\/$/, ''),
     apiKey: String(env.OSUITE_API_KEY || env.DASHCLAW_API_KEY || ''),
-    envFile: `${installation.installDir}/.env`,
+    envFile: inspectCredentialFile(projectRoot, relativePath).storagePath,
     hookMode: String(env.OSUITE_HOOK_MODE || env.DASHCLAW_HOOK_MODE || (installation.runtime === 'cursor' ? 'observe' : 'enforce')),
   };
 }

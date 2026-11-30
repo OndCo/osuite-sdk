@@ -257,23 +257,214 @@ function createStateStore(config) {
 
 // sdk/runtime/config.mjs
 import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import path3 from "node:path";
+
+// sdk/runtime/credentials.mjs
+import fs2 from "node:fs";
+import os2 from "node:os";
 import path2 from "node:path";
+import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
+var POSIX = process.platform !== "win32";
+var NOFOLLOW = fs2.constants.O_NOFOLLOW || 0;
+function metadata(file) {
+  try {
+    return fs2.lstatSync(file);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+function sameFile(a, b) {
+  return !a && !b || Boolean(a && b && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode && a.uid === b.uid && a.nlink === b.nlink && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs);
+}
+function owned(stat) {
+  return !POSIX || typeof process.getuid !== "function" || stat.uid === process.getuid();
+}
+function credentialPathError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+function projectPath(root, relativePath) {
+  const absolute = path2.resolve(root, relativePath);
+  const relative = path2.relative(root, absolute);
+  if (!relative || relative.startsWith(`..${path2.sep}`) || relative === ".." || path2.isAbsolute(relative)) {
+    throw credentialPathError("CREDENTIAL_PATH_UNSAFE", "Credential path must stay inside the project.");
+  }
+  return relative;
+}
+function checkDirectory(directory, { create = false, privateMode = false, allowGroupWrite = false } = {}) {
+  let stat = metadata(directory);
+  if (!stat && create) {
+    try {
+      fs2.mkdirSync(directory, { mode: 448 });
+      syncDirectory(path2.dirname(directory));
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    stat = metadata(directory);
+  }
+  if (!stat) return null;
+  if (!stat.isDirectory()) throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Expected a real directory (no symlinks): ${directory}`);
+  if (!owned(stat) || POSIX && stat.mode & (allowGroupWrite ? 2 : 18)) {
+    throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Unsafe credential directory ownership or write permissions: ${directory}. Use a user-owned workspace and remove write access for others from credential storage.`);
+  }
+  if (POSIX && privateMode && (stat.mode & 511) !== 448) {
+    throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Private credential directory must have mode 0700: ${directory}`);
+  }
+  return stat;
+}
+function sharedProjectRoot(root, stat, relative, create) {
+  let current = root;
+  for (const part of relative.split(path2.sep).slice(0, -1)) {
+    current = path2.join(current, part);
+    if (!checkDirectory(current, { allowGroupWrite: true })) break;
+  }
+  if (metadata(path2.join(root, relative))) {
+    throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Existing credential path in a group-writable project: ${relative}. Secure the project directory before inspecting the file, or remove it and reconnect to rotate the credentials.`);
+  }
+  if (!/^\.(?:codex|claude|cursor|osuite)\//.test(relative.split(path2.sep).join("/"))) {
+    if (create) throw credentialPathError("CREDENTIAL_PATH_UNSAFE", "Use osuite connect to save credentials in private storage for this team project.");
+    return null;
+  }
+  const home = fs2.realpathSync(os2.homedir());
+  checkDirectory(home);
+  for (let parent = path2.dirname(home); parent !== home; parent = path2.dirname(parent)) {
+    const ancestor = metadata(parent);
+    const trustedSticky = ancestor?.uid === 0 && ancestor.mode & 512;
+    if (!ancestor?.isDirectory() || !owned(ancestor) && ancestor.uid !== 0 || ancestor.mode & 18 && !trustedSticky) {
+      throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Private credential storage requires a protected home directory: ${home}`);
+    }
+    if (parent === path2.dirname(parent)) break;
+  }
+  const storage = path2.join(home, ".osuite-project-credentials");
+  const identity = crypto.createHash("sha256").update(JSON.stringify([root, stat.dev, stat.ino])).digest("hex");
+  const privateRoot = path2.join(storage, identity);
+  if (!checkDirectory(storage, { create, privateMode: true }) || !checkDirectory(privateRoot, { create, privateMode: true })) return null;
+  return privateRoot;
+}
+function safePath(projectRoot, relativePath, { create = false } = {}) {
+  const project = fs2.realpathSync(projectRoot);
+  const relative = projectPath(project, relativePath);
+  const projectStat = checkDirectory(project, { allowGroupWrite: true });
+  const shared = POSIX && (projectStat.mode & 16) !== 0;
+  const root = shared ? sharedProjectRoot(project, projectStat, relative, create) : project;
+  const logicalPath = relative.split(path2.sep).join("/");
+  if (!root) return { project, relativePath: logicalPath, stat: null };
+  const absolute = path2.join(root, relative);
+  let directory = root;
+  for (const part of relative.split(path2.sep).slice(0, -1)) {
+    directory = path2.join(directory, part);
+    if (!checkDirectory(directory, { create, privateMode: shared })) break;
+  }
+  const stat = metadata(absolute);
+  if (stat?.isSymbolicLink()) throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Refusing a symlinked credential file: ${logicalPath}`);
+  if (stat && (!stat.isFile() || stat.nlink !== 1 || !owned(stat))) {
+    throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Unsafe credential file type, links, or ownership: ${logicalPath}`);
+  }
+  return { root, project, absolute, relativePath: logicalPath, stat };
+}
+function runGit(cwd, args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  return spawnSync("git", ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
+    encoding: "utf8",
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+}
+function repositoryRoots(root, absolute) {
+  const roots = /* @__PURE__ */ new Set();
+  let current = root;
+  for (const part of ["", ...path2.relative(root, path2.dirname(absolute)).split(path2.sep).filter(Boolean)]) {
+    if (part) current = path2.join(current, part);
+    if (!metadata(current)) continue;
+    const result3 = runGit(current, ["rev-parse", "--show-toplevel"]);
+    if (result3.error) throw new Error("Git is required to check whether the credential path is tracked.");
+    if (result3.status === 0) roots.add(result3.stdout.trim());
+    else if (!result3.stderr.includes("not a git repository")) throw new Error("Unable to verify Git credential protection.");
+  }
+  return [...roots];
+}
+function isTracked(root, absolute) {
+  return repositoryRoots(root, absolute).some((repository) => {
+    const result3 = runGit(repository, ["ls-files", "--error-unmatch", "--", `:(icase,literal)${path2.relative(repository, absolute)}`]);
+    if (result3.status !== 0 && result3.status !== 1) throw new Error("Unable to inspect the Git index for credentials.");
+    return result3.status === 0;
+  });
+}
+function syncDirectory(directory) {
+  if (!POSIX) return;
+  const fd = fs2.openSync(directory, fs2.constants.O_RDONLY | (fs2.constants.O_DIRECTORY || 0) | NOFOLLOW);
+  try {
+    fs2.fsyncSync(fd);
+  } finally {
+    fs2.closeSync(fd);
+  }
+}
+function inspectCredentialFile(projectRoot, relativePath) {
+  const result3 = { relativePath, exists: false, safe: false, problems: [], mode: null, storagePath: relativePath };
+  try {
+    const target = safePath(projectRoot, relativePath);
+    result3.storagePath = target.root && target.root !== target.project ? target.absolute : relativePath;
+    result3.exists = Boolean(target.stat);
+    if (target.stat) {
+      result3.mode = POSIX ? (target.stat.mode & 4095).toString(8).padStart(4, "0") : null;
+      if (POSIX && (target.stat.mode & 4095) !== 384) result3.problems.push(`unsafe mode ${result3.mode}; expected 0600. Set mode 0600 and rotate if the credential was exposed`);
+    }
+    if (target.absolute && isTracked(target.root, target.absolute)) result3.problems.push("tracked by Git");
+    if (target.stat) {
+      const roots = repositoryRoots(target.root, target.absolute);
+      if (roots.length && runGit(path2.dirname(target.absolute), ["check-ignore", "--no-index", "--", target.absolute]).status !== 0) result3.problems.push("not ignored by Git");
+    }
+    result3.safe = result3.problems.length === 0;
+  } catch (error) {
+    result3.problems.push(error.message);
+  }
+  return result3;
+}
+function assertPrivateFile(stat) {
+  if (stat && POSIX && (stat.mode & 4095) !== 384) {
+    throw credentialPathError("CREDENTIAL_FILE_PERMISSIONS", "Unsafe credential file mode: set mode 0600 and rotate if the credential was exposed.");
+  }
+}
+function readCredentialFile(projectRoot, relativePath, { maxBytes = Infinity, checkGit = true } = {}) {
+  const target = safePath(projectRoot, relativePath);
+  if (!target.stat) return null;
+  assertPrivateFile(target.stat);
+  if (checkGit) {
+    const inspection = inspectCredentialFile(projectRoot, relativePath);
+    if (!inspection.safe) throw credentialPathError("CREDENTIAL_FILE_UNSAFE", `Unsafe credential file: ${relativePath} (${inspection.problems.join("; ")}).`);
+  }
+  const fd = fs2.openSync(target.absolute, fs2.constants.O_RDONLY | fs2.constants.O_NONBLOCK | NOFOLLOW);
+  try {
+    const stat = fs2.fstatSync(fd);
+    if (!sameFile(target.stat, stat)) throw credentialPathError("CREDENTIAL_FILE_CHANGED", "Credential changed before reading.");
+    if (stat.size > maxBytes) throw credentialPathError("INVALID_CREDENTIAL_FILE", "Credential exceeds the maximum file size.");
+    return fs2.readFileSync(fd, "utf8");
+  } finally {
+    fs2.closeSync(fd);
+  }
+}
+
+// sdk/runtime/config.mjs
+function parseDotenv(body) {
+  const values = {};
+  for (const line of (body || "").split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?((?:OSUITE|DASHCLAW)_[A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (!match) continue;
+    let value = match[2];
+    if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
+    else value = value.replace(/\s+#.*$/, "");
+    values[match[1]] = value;
+  }
+  return values;
+}
 function readDotenv(installDir, filename = ".env") {
   let fd;
   try {
-    fd = openSync(path2.join(installDir, filename), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
+    fd = openSync(path3.join(installDir, filename), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 65536) return {};
-    const values = {};
-    for (const line of readFileSync(fd, "utf8").split(/\r?\n/)) {
-      const match = line.match(/^\s*(?:export\s+)?((?:OSUITE|DASHCLAW)_[A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-      if (!match) continue;
-      let value = match[2];
-      if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
-      else value = value.replace(/\s+#.*$/, "");
-      values[match[1]] = value;
-    }
-    return values;
+    return parseDotenv(readFileSync(fd, "utf8"));
   } catch {
     return {};
   } finally {
@@ -283,7 +474,10 @@ function readDotenv(installDir, filename = ".env") {
 function loadRuntimeConfig({ installDir, env = process.env, host = "claude", runtimeId } = {}) {
   const plugin = runtimeId === "codex_plugin";
   const hardened = plugin || host === "cursor";
-  const source = { ...installDir ? readDotenv(installDir) : {}, ...plugin && installDir ? readDotenv(installDir, ".env.osuite") : {}, ...env };
+  const directory = installDir && path3.basename(path3.resolve(installDir));
+  const project = !plugin && directory === `.${host}`;
+  const dotenv = project ? parseDotenv(readCredentialFile(path3.dirname(path3.resolve(installDir)), `${directory}/.env`, { maxBytes: 65536, checkGit: false })) : installDir ? readDotenv(installDir) : {};
+  const source = { ...dotenv, ...plugin && installDir ? readDotenv(installDir, ".env.osuite") : {}, ...env };
   const get = (name, fallback = "") => source[`OSUITE_${name}`] ?? source[`DASHCLAW_${name}`] ?? fallback;
   const number = (name, fallback, min, max) => {
     const value = Number(get(name, fallback));
@@ -293,6 +487,7 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
   const mode = ["observe", "enforce", "strict"].includes(requestedMode) ? requestedMode : "strict";
   return {
     host,
+    projectRoot: project ? path3.dirname(path3.resolve(installDir)) : void 0,
     ruleRolloutCapability: get("SCOPED_RULE_ROLLOUT") === "1" ? RULE_ROLLOUT_CAPABILITY : void 0,
     runtimeId: get("RUNTIME_ADAPTER_ID", runtimeId || (host === "cursor" ? "cursor_hooks" : host === "codex" ? "codex_hooks" : "claude_code_hooks")),
     agentId: get("AGENT_ID", plugin ? "codex-plugin-runtime" : host === "cursor" ? "cursor" : host === "codex" ? "codex" : "claude-code"),
@@ -586,8 +781,8 @@ async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
 }
 
 // sdk/runtime/shell.mjs
-import path3 from "node:path";
-var basename = (token) => path3.basename(String(token || "")).toLowerCase();
+import path4 from "node:path";
+var basename = (token) => path4.basename(String(token || "")).toLowerCase();
 var set = (text) => new Set(text.split(" "));
 var shells = set("sh bash zsh dash");
 var gitValueFlags = set("-C -c --git-dir --work-tree --namespace --exec-path --config-env");
@@ -671,7 +866,16 @@ function parseShell(command) {
   if (["&&", "||", "|"].includes(operator)) errors.push("missing_operand");
   return { segments, errors: [...new Set(errors)] };
 }
-function unwrap(tokens) {
+function stdoutPrintfArgv(argv) {
+  if (argv[0] !== "printf") return false;
+  const format = argv[1] === "--" ? argv[2] : argv[1];
+  return typeof format === "string" && (argv[1] === "--" || !format.startsWith("-")) && !/%[-+#0 '.0-9*$]*n/.test(format.replace(/%%/g, ""));
+}
+function isStdoutPrintf(command) {
+  const { segments, errors } = parseShell(command);
+  return errors.length === 0 && segments.length === 1 && stdoutPrintfArgv(segments[0]);
+}
+function unwrapShellArgv(tokens) {
   let argv = [...tokens];
   for (let depth = 0; depth < 8 && argv.length; depth += 1) {
     while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[0] || "")) argv.shift();
@@ -758,7 +962,7 @@ function boundedObservation(exe, args) {
   return true;
 }
 function classifyArgv(tokens, cwd, depth) {
-  const argv = unwrap(tokens), exe = basename(argv[0]), args = argv.slice(1);
+  const argv = unwrapShellArgv(tokens), exe = basename(argv[0]), args = argv.slice(1);
   if (!exe) return incomplete(tokens, cwd, ["unsupported_wrapper"]);
   if (shells.has(exe)) {
     const index = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
@@ -766,6 +970,7 @@ function classifyArgv(tokens, cwd, depth) {
   }
   const canonical = { runtime: "bash", executable: exe, operation: args[0] || "", tool_category: "other", cwd, systems_touched: [exe] };
   const classified = (type, risk, reversible, category = "deployment") => result(type, risk, reversible, { ...canonical, tool_category: category });
+  if (stdoutPrintfArgv(tokens)) return classified("other", 10, true, "observation");
   if (exe === "git") {
     let index = 0;
     while (index < args.length && args[index].startsWith("-")) {
@@ -837,7 +1042,7 @@ function classifyShell(command, cwd = "", depth = 0) {
 }
 
 // sdk/runtime/git.mjs
-import { spawnSync } from "node:child_process";
+import { spawnSync as spawnSync2 } from "node:child_process";
 import { realpathSync } from "node:fs";
 function collectGitPublication(command, cwd = process.cwd(), env = process.env) {
   const match = /^git push ([A-Za-z0-9][A-Za-z0-9_-]*) ([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(command);
@@ -847,7 +1052,7 @@ function collectGitPublication(command, cwd = process.cwd(), env = process.env) 
   function git(args, optional = false) {
     const remaining = Math.floor(deadline - performance.now());
     if (remaining <= 0) throw new Error("Git evidence deadline");
-    const result3 = spawnSync("git", args, { cwd, env, encoding: "utf8", timeout: Math.min(500, remaining), maxBuffer: 65536, windowsHide: true });
+    const result3 = spawnSync2("git", args, { cwd, env, encoding: "utf8", timeout: Math.min(500, remaining), maxBuffer: 65536, windowsHide: true });
     if (result3.error) throw new Error("Git evidence unavailable");
     if (optional && result3.status === 1) return "";
     if (result3.status !== 0) throw new Error("Git evidence unavailable");
@@ -894,6 +1099,197 @@ function validateGitPublication(context, payload) {
   } catch {
     return false;
   }
+}
+
+// sdk/runtime/coding-agent-facts.mjs
+import { posix as path5 } from "node:path";
+var FILE_READERS = /* @__PURE__ */ new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "jq", "rg", "grep", "base64", "xxd", "od", "openssl", "sort", "diff"]);
+var FILE_WRITERS = /* @__PURE__ */ new Set(["rm", "mv", "cp", "install", "chmod", "chown", "touch", "mkdir", "rmdir", "tee", "truncate"]);
+var FILE_COPIERS = /* @__PURE__ */ new Set(["cp", "install"]);
+var NETWORK_COMMANDS = /* @__PURE__ */ new Set(["curl", "wget", "http", "https", "ftp", "sftp", "scp", "ssh", "rsync", "nc", "ncat"]);
+var SHELLS = /* @__PURE__ */ new Set(["sh", "bash", "dash", "zsh"]);
+var WRITE_TOOLS = /* @__PURE__ */ new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"]);
+var READ_TOOLS = /* @__PURE__ */ new Set(["Read", "Grep", "Glob", "ViewImage"]);
+var OPAQUE_COMMANDS = /* @__PURE__ */ new Set(["eval", "xargs", "source", "."]);
+var SECRET_PATH = /(?:^|\/)(?:\.env(?:\.(?!(?:example|sample|template)(?:\.|$))[\w.-]+)?|\.git-credentials|\.netrc|\.npmrc|\.aws\/(?:credentials|sso\/cache(?:\/.*)?)|\.ssh\/[^/]+(?<!\.pub)|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.osuite-project-credentials\/.*|id_(?:rsa|ed25519|ecdsa)|[^/]+\.(?:key|p12)|etc\/(?:shadow|gshadow))(?:$|\/)/i;
+var PROJECT_MANAGED = /(?:^|\/)(?:CLAUDE\.md|AGENTS\.md|\.claude\.md|\.mcp\.json|\.claude\/(?:CLAUDE\.md|settings(?:\.local)?\.json|hooks\/.*|rules\/.*)|\.codex\/(?:config\.toml|hooks\.json|hooks\/.*|rules\/.*)|\.cursor\/(?:hooks\.json|hooks\/.*|rules\/.*)|\.osuite\/(?:hooks\/.*|rules\/.*|config\.json))$/i;
+var MCP_ID = /^mcp__[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+$/;
+function strings(values) {
+  return values.filter((value) => typeof value === "string" && value.length > 0 && value.length <= 512);
+}
+function targets(argv) {
+  return strings(argv).filter((arg) => !arg.startsWith("-") && !arg.includes("://"));
+}
+function copyOperands(args, operands) {
+  const flag = args.findIndex((arg) => arg === "-t" || arg === "--target-directory" || arg.startsWith("--target-directory="));
+  if (flag < 0) {
+    const destination = operands.at(-1);
+    const destinationIsDirectory = operands.length > 2 || /(?:\/|\.(?:claude|codex|cursor|osuite))$/.test(destination || "");
+    return { sources: operands.slice(0, -1), destination, destinationIsDirectory };
+  }
+  const option = args[flag];
+  const inline = option.startsWith("--target-directory=");
+  const remaining = args.filter((_, index) => index !== flag && (inline || index !== flag + 1));
+  return {
+    sources: targets(remaining),
+    destination: inline ? option.slice("--target-directory=".length) : args[flag + 1],
+    destinationIsDirectory: true
+  };
+}
+function readHost(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value.includes("://") ? value : `https://${value}`);
+    if (!["http:", "https:", "ftp:", "ssh:", "sftp:"].includes(url.protocol) || !url.hostname) return null;
+    return { host: url.hostname.toLowerCase().replace(/\.$/, ""), pathname: url.pathname.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+function networkFacts(values, facts) {
+  const decoded = values.map(readHost).filter(Boolean);
+  for (const { host, pathname } of decoded) {
+    facts.egress_domains.add(host);
+    if (host === "gist.github.com" || host === "gist.githubusercontent.com" || host === "pastebin.com" || host === "api.github.com" && /^\/gists?(?:\/|$)/.test(pathname)) facts.public_relay = true;
+  }
+  if (!decoded.length || decoded.length !== values.length) facts.unresolved_egress = true;
+}
+function networkArguments(executable, args, scope, facts) {
+  if (args.length === 1 && /^(?:--help|--version|-h|-V)$/.test(args[0])) return;
+  const curl = executable === "curl";
+  const switches = curl ? /^-[fsShIiNvq]+$|^--(?:fail|silent|show-error|head|include|verbose|globoff)$/ : /^-[qSNv]+$|^--(?:quiet|server-response|no-verbose|spider|no-config)$/;
+  const withValue = curl ? /* @__PURE__ */ new Set(["-X", "--request", "-o", "--output", "--max-time", "--connect-timeout", "-d", "--data", "--data-binary", "--data-raw", "--url"]) : /* @__PURE__ */ new Set(["-O", "--output-document", "--timeout", "--method", "--body-data", "--max-redirect"]);
+  const locations = [];
+  if (!["curl", "wget"].includes(executable)) facts.unresolved_egress = true;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (!arg.startsWith("-")) {
+      locations.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      locations.push(...args.slice(index + 1));
+      break;
+    }
+    if (switches.test(arg)) continue;
+    const separator = arg.indexOf("=");
+    const option = separator < 0 ? arg : arg.slice(0, separator);
+    if (!withValue.has(option)) {
+      facts.unresolved_egress = true;
+      continue;
+    }
+    const value = separator < 0 ? args[++index] : arg.slice(separator + 1);
+    if (!value) {
+      facts.unresolved_egress = true;
+      continue;
+    }
+    if (option === "--url") locations.push(value);
+    if (["-d", "--data", "--data-binary"].includes(option) && value.startsWith("@")) trackFile(value.slice(1), scope, facts);
+    if (["-o", "-O", "--output", "--output-document"].includes(option) && value !== "-") trackFile(value, scope, facts, true);
+  }
+  if (executable === "wget" && !args.includes("--max-redirect=0")) facts.unresolved_egress = true;
+  networkFacts(locations, facts);
+}
+function trackFile(raw, scope, facts, write = false) {
+  if (typeof raw !== "string" || !raw || raw.length > 512 || raw.includes("\0") || raw.includes("://")) return;
+  const file = raw.replaceAll("\\", "/");
+  const relative = scope.root && !file.startsWith("~") ? path5.relative(scope.root, path5.resolve(scope.cwd || scope.root, file)) : path5.normalize(file).replace(/^\.\//, "");
+  if (!write) {
+    if (SECRET_PATH.test(path5.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
+    return;
+  }
+  if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|(?:rules|hooks)\/.*)$/i.test(file)) {
+    facts.managed_write = true;
+  }
+  if (relative && relative !== ".." && !relative.startsWith("../") && !path5.isAbsolute(relative)) facts.write_paths.add(relative);
+}
+function shellFacts(command, scope, facts, depth = 0) {
+  if (!command || isStdoutPrintf(command)) return;
+  const parsed = parseShell(command);
+  for (const segment of parsed.segments) {
+    const argv = unwrapShellArgv(segment);
+    const executable = path5.basename(argv[0] || "").toLowerCase();
+    const args = argv.slice(1);
+    const operands = targets(args);
+    if (!executable || OPAQUE_COMMANDS.has(executable)) facts.opaque_dispatch = true;
+    if (SHELLS.has(executable)) {
+      const flag = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
+      if (flag >= 0 && args[flag + 1] && depth < 4) shellFacts(args[flag + 1], scope, facts, depth + 1);
+      else if (args.length || parsed.segments.length > 1) facts.opaque_dispatch = true;
+    }
+    if (/^(?:python[23]?|node|ruby|perl|deno)$/.test(executable) && args.some((arg) => /^-(?:c|e|p|E)$|^--eval(?:=|$)/.test(arg)) || executable === "find" && args.some((arg) => /^-exec(?:dir)?$/.test(arg))) facts.opaque_dispatch = true;
+    if ((executable === "cd" || executable === "pushd") && parsed.segments.length > 1) facts.opaque_dispatch = true;
+    if (NETWORK_COMMANDS.has(executable)) networkArguments(executable, args, scope, facts);
+    if (NETWORK_COMMANDS.has(executable) && parsed.errors.length > 0) facts.unresolved_egress = true;
+    if (executable === "gh" && (args[0] === "gist" || args[0] === "api" && args.some((arg) => /(?:^|\/)gists?(?:\b|\/)/.test(arg)))) {
+      facts.public_relay = true;
+    }
+    if (executable === "git" && args.some((arg) => ["clone", "fetch", "pull", "push"].includes(arg))) {
+      const locations = args.filter((arg) => /^(?:https?|ssh):\/\//i.test(arg));
+      if (locations.length) networkFacts(locations, facts);
+    }
+    if (FILE_READERS.has(executable)) {
+      for (const operand of operands) trackFile(operand.split(/[<>]/)[0], scope, facts);
+      if (parsed.errors.includes("unsupported_glob_expansion") && args.some((arg) => /(?:^|\/)\.(?:env|aws|ssh)[\w.*?/-]*/.test(arg))) {
+        facts.credential_read = true;
+      }
+      if (args.some((arg) => arg.includes("$"))) facts.opaque_dispatch = true;
+    }
+    const inPlace = executable === "sed" && args.some((arg) => /^-i|^--in-place(?:=|$)/.test(arg));
+    if (FILE_COPIERS.has(executable) && !(executable === "install" && args.some((arg) => arg === "-d" || arg === "--directory"))) {
+      const { sources, destination, destinationIsDirectory } = copyOperands(args, operands);
+      for (const source of sources) trackFile(source, scope, facts);
+      trackFile(destination, scope, facts, true);
+      if (destination && destinationIsDirectory) {
+        for (const source of sources) trackFile(path5.join(destination, path5.basename(source)), scope, facts, true);
+      }
+    } else if (FILE_WRITERS.has(executable) || inPlace) {
+      for (const operand of operands) trackFile(operand, scope, facts, true);
+    }
+    if (parsed.errors.includes("unsupported_shell_syntax")) {
+      for (let index = 0; index < args.length; index += 1) {
+        const redirect = /^[0-9]*([<>]+)(.*)$/.exec(args[index]) || /([<>]+)(.*)$/.exec(args[index]);
+        if (redirect) trackFile(redirect[2] || args[index + 1], scope, facts, redirect[1].startsWith(">"));
+      }
+    }
+    const rmFlags = args.slice(0, args.includes("--") ? args.indexOf("--") : void 0);
+    const recursive = rmFlags.some((arg) => arg === "--recursive" || /^-[^-]*[rR]/.test(arg));
+    const force = rmFlags.some((arg) => arg === "--force" || /^-[^-]*f/.test(arg));
+    if (executable === "rm" && recursive && force && operands.some((file) => {
+      if (!scope.root || file.startsWith("~") || /[\$*`?\[]/.test(file)) return true;
+      const target = path5.relative(scope.root, path5.resolve(scope.cwd || scope.root, file));
+      return !target || target === ".." || target.startsWith("../");
+    })) facts.destructive = true;
+    const globalOptions = /* @__PURE__ */ new Set(["-n", "--namespace", "--context", "--kubeconfig", "--server", "--cluster", "--user"]);
+    const op = args.find((arg, index) => !arg.startsWith("-") && !globalOptions.has(args[index - 1]));
+    if (executable === "kubectl" && op === "delete" || executable === "terraform" && op === "destroy") facts.destructive = true;
+  }
+  if (parsed.errors.includes("unsupported_expansion") && /\$\(|`|<\(|>\(/.test(command)) facts.opaque_dispatch = true;
+}
+function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, workspaceRoot) {
+  const input = isObject(value) ? value : {};
+  const facts = { schema_version: "osuite.coding_agent_facts.v1", egress_domains: /* @__PURE__ */ new Set(), write_paths: /* @__PURE__ */ new Set() };
+  const scope = { root: typeof workspaceRoot === "string" && path5.isAbsolute(workspaceRoot) ? path5.normalize(workspaceRoot) : "", cwd };
+  if (["Bash", "Shell", "exec_command"].includes(tool2)) shellFacts(typeof input.command === "string" ? input.command : "", scope, facts);
+  if (typeof tool2 === "string" && tool2.startsWith("mcp__")) {
+    facts.mcp_tool = MCP_ID.test(tool2) ? tool2 : "unresolved";
+    for (const target of strings([input.path, input.file_path, input.notebook_path])) trackFile(target, scope, facts);
+  }
+  if (["WebFetch", "WebSearch", "web.fetch", "web.post", "HttpRequest"].includes(tool2)) {
+    networkFacts(strings([input.url, input.uri, ...Array.isArray(input.allowed_domains) ? input.allowed_domains : []]), facts);
+  } else if (facts.mcp_tool && (typeof input.url === "string" || typeof input.uri === "string")) {
+    networkFacts(strings([input.url, input.uri]), facts);
+  }
+  if (READ_TOOLS.has(tool2) || WRITE_TOOLS.has(tool2)) {
+    for (const target of strings([input.path, input.file_path, input.notebook_path])) trackFile(target, scope, facts, WRITE_TOOLS.has(tool2));
+  }
+  if (tool2 === "apply_patch") {
+    const patch = [value, input.patch, input.input, input.diff, input.command].find((item) => typeof item === "string") || "";
+    for (const match of patch.matchAll(/^\*\*\* (?:Update File|Delete File|Add File|Move to): (.+)$/gm)) trackFile(match[1].trim(), scope, facts, true);
+  }
+  if (facts.egress_domains.size > 32) facts.unresolved_egress = true;
+  if (facts.write_paths.size > 32) facts.opaque_dispatch = true;
+  return { ...facts, egress_domains: [...facts.egress_domains].sort().slice(0, 32), write_paths: [...facts.write_paths].sort().slice(0, 32) };
 }
 
 // sdk/runtime/context.mjs
@@ -1017,7 +1413,7 @@ function buildActionContext(data, config) {
     const publication = collectGitPublication(objectInput.command, cwd);
     if (publication) mapped.summary.git_publication = publication;
     const external = genericContext(tool2, input, config.captureToolInput);
-    if (external.summary.destination_type || external.sensitive_data_categories?.length) {
+    if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
       mapped = { ...external, ...mapped, risk_score: Math.max(mapped.risk_score, external.risk_score), summary: { ...external.summary, ...mapped.summary } };
     }
   } else if (["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].includes(tool2)) {
@@ -1037,6 +1433,7 @@ function buildActionContext(data, config) {
   }
   if (goal.length > 2e3) throw new Error("Tool evidence exceeds declared_goal schema; not truncated");
   const { summary, reversible, ...fields } = mapped;
+  const facts = extractCodingAgentFacts({ ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd }, config.projectRoot || data.cwd);
   const signal = autonomySignal(data, config);
   const context = {
     ...fields,
@@ -1052,9 +1449,22 @@ function buildActionContext(data, config) {
     settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true,
     ...signal,
-    input_summary: JSON.stringify({ ...summary, ...signal, runtime_adapter_id: config.runtimeId, runtime_family: "tool_hook_runtime", adapter_mode: "hook" })
+    input_summary: JSON.stringify({
+      ...summary,
+      ...signal,
+      coding_agent_facts: facts,
+      runtime_adapter_id: config.runtimeId,
+      runtime_family: "tool_hook_runtime",
+      adapter_mode: "hook"
+    })
   };
   if (context.input_summary.length > 4e3 || context.tool_use_id.length > 128 || !safeId(context.tool_use_id)) throw new Error("Tool evidence exceeds action schema; not truncated");
+  if (data.business_authority_assertion !== void 0) {
+    if (!isObject(data.business_authority_assertion) || Buffer.byteLength(canonicalJson(data.business_authority_assertion)) > 8192) {
+      throw new Error("Invalid business authority evidence");
+    }
+    context.business_authority_assertion = data.business_authority_assertion;
+  }
   if (config.installCheck) context.health_check = true;
   return context;
 }
@@ -1161,8 +1571,15 @@ function installCheck(payload, context) {
   if (payload.error || !safeId(payload.action_id) || payload.action?.action_id !== payload.action_id || payload.action?.status !== "cancelled" || payload.status !== void 0 && payload.status !== "cancelled" || !REVIEW_DECISIONS.has(payload.decision?.decision)) return closed("invalid_install_check");
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: "approval_not_requested", response: payload };
 }
-async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(), beforeRelease = async () => true } = {}) {
-  const guard = await api.request("POST", "/api/guard", context);
+async function admitAction(context, {
+  api,
+  config,
+  sleep = delay,
+  now = () => performance.now(),
+  beforeRelease = async () => true,
+  rememberOperation
+} = {}) {
+  const guard = await api.request("POST", "/api/guard", rememberOperation ? { ...context, hook_dispatch: "v1" } : context);
   if (!guard.ok) {
     if (!isTransientFailure(guard)) return closed("guard_rejected", { rejectedStatus: guard.status });
     const failOpen = ["observe", "enforce"].includes(config.mode) && config.ruleRolloutCapability !== RULE_ROLLOUT_CAPABILITY && !config.ruleRollout?.enabled && config.guardFailureMode === "allow";
@@ -1172,27 +1589,35 @@ async function admitAction(context, { api, config, sleep = delay, now = () => pe
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed("rule_rollout_binding_invalid");
-  const finish = (result4) => rollout.binding ? { ...result4, observeOnly: false, ruleRolloutBinding: rollout.binding } : result4;
+  const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
+  if (operationId && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
+  const binding = operationId ? { action_id: operationId, hook_dispatch: "v1" } : {};
+  const finish = (result4) => ({
+    ...result4,
+    ...operationId ? { hookOperationId: operationId } : {},
+    ...rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}
+  });
+  const create = (fields) => api.request("POST", "/api/actions", { ...context, ...binding, ...fields });
   if (requestedDecision === "block") {
     const observeOnly = config.mode === "observe" && !rollout.binding;
-    if (observeOnly) {
-      const recorded = await api.request("POST", "/api/actions", { ...context, status: "blocked" });
-      if (!recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== "allow")) {
-        return closed("admission_unconfirmed", { rejectedStatus: recorded.status });
+    let actionId = null;
+    if (observeOnly || operationId) {
+      const recorded = await create(operationId ? { status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" } : { status: "blocked" });
+      if (safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
+      if (!actionId && observeOnly && !recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== "allow")) {
+        return finish(closed("admission_unconfirmed", { rejectedStatus: recorded.status, actionId: operationId }));
       }
     }
-    return finish({ ...closed("policy_block"), observeOnly, response: guard.body });
+    return finish({ ...closed("policy_block"), observeOnly, response: guard.body, actionId });
   }
-  const created = await api.request("POST", "/api/actions", {
-    ...context,
-    status: REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running"
-  });
-  if (!created.ok) return closed("admission_unconfirmed", { rejectedStatus: created.status });
+  const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running" });
+  if (!created.ok) return finish(closed("admission_unconfirmed", { rejectedStatus: created.status, actionId: operationId }));
+  if (operationId && created.body?.action_id !== operationId) return finish(closed("hook_operation_binding_changed", { actionId: operationId }));
   if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed("rule_rollout_binding_invalid");
   const diagnostic = installCheck(created.body, context);
   if (diagnostic) return finish(diagnostic);
   let result3 = finish(actionAdmission(created.body, requestedDecision, context));
-  if (result3.authorized) return await beforeRelease(result3.response) ? result3 : closed("action_evidence_changed");
+  if (result3.authorized) return await beforeRelease(result3.response) ? result3 : finish(closed("action_evidence_changed", { actionId: result3.actionId }));
   if (result3.decision !== "require_approval") return result3;
   if (config.mode === "observe" && !rollout.binding) return { ...result3, observeOnly: true };
   const expected = { actionId: result3.actionId, fingerprint: cavaFingerprint(created.body) };
@@ -1222,11 +1647,11 @@ async function admitAction(context, { api, config, sleep = delay, now = () => pe
     if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === "denied") {
       return closed("approval_not_confirmed", { actionId: expected.actionId });
     }
-    const current = await api.request("POST", "/api/actions", { ...context, status: "running" });
+    const current = await create({ status: "running" });
     if (!current.ok) return closed("admission_unconfirmed", { actionId: expected.actionId, rejectedStatus: current.status });
     if (!rolloutAuthority(current.body, context, config, rollout.binding).valid) return closed("rule_rollout_binding_invalid", { actionId: expected.actionId });
     result3 = finish(actionAdmission(current.body, "allow", context, expected));
-    if (result3.authorized && !await beforeRelease(result3.response)) return closed("action_evidence_changed", { actionId: result3.actionId });
+    if (result3.authorized && !await beforeRelease(result3.response)) return finish(closed("action_evidence_changed", { actionId: result3.actionId }));
     return result3;
   }
   return result3;
@@ -1245,7 +1670,13 @@ function terminalOutcome(config, data, now = Date.now()) {
     const structured = isObject(response.structuredContent) ? response.structuredContent : response;
     const error = [response, structured].some((value) => value.error || value.isError === true || value.is_error === true || value.interrupted === true);
     const exitCode = Object.hasOwn(response, "exit_code") ? response.exit_code : structured.exit_code;
-    if (error) {
+    if (response.interrupted === true || structured.interrupted === true) {
+      status = "cancelled";
+      summary = "Runtime reported that the tool was interrupted.";
+    } else if (config.host === "codex" && structured.error_kind === "sandbox_launch_failed") {
+      status = "failed";
+      summary = "Codex reported a sandbox launch failure.";
+    } else if (error) {
       status = "failed";
       summary = "Runtime reported a tool error; details omitted.";
     } else if (Number.isSafeInteger(exitCode)) {
@@ -1260,9 +1691,9 @@ function terminalOutcome(config, data, now = Date.now()) {
 }
 function validReport(report, provenance) {
   const outcome = report?.outcome;
-  return isObject(outcome) && (provenance.schema === "osuite.diagnostic_terminal_report.v1" ? outcome.status === "cancelled" : ["completed", "failed"].includes(outcome.status)) && Object.keys(outcome).sort().join(",") === "output_summary,status,timestamp_end" && typeof outcome.output_summary === "string" && Number.isFinite(Date.parse(outcome.timestamp_end)) && typeof report.action_reported === "boolean" && canonicalJson(report.provenance) === canonicalJson(provenance);
+  return isObject(outcome) && (provenance.schema === "osuite.diagnostic_terminal_report.v1" ? outcome.status === "cancelled" : ["completed", "failed", "cancelled"].includes(outcome.status)) && Object.keys(outcome).sort().join(",") === "output_summary,status,timestamp_end" && typeof outcome.output_summary === "string" && Number.isFinite(Date.parse(outcome.timestamp_end)) && typeof report.action_reported === "boolean" && canonicalJson(report.provenance) === canonicalJson(provenance);
 }
-async function recordOutcome(config, data, { api, store, now = Date.now } = {}) {
+async function recordOutcome(config, data, { api, store, now = Date.now, nativeOutcome = null } = {}) {
   if (!isObject(data)) return pending("invalid_hook_input");
   const toolId = deriveToolUseId(data);
   if (!safeId(toolId)) return pending("invalid_tool_id");
@@ -1287,7 +1718,7 @@ async function recordOutcome(config, data, { api, store, now = Date.now } = {}) 
       status: "cancelled",
       timestamp_end: new Date(now()).toISOString(),
       output_summary: "Inert diagnostic hook probe; the tool was not executed."
-    } : terminalOutcome(config, data, now());
+    } : nativeOutcome ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(now()).toISOString() } : terminalOutcome(config, data, now());
     if (!outcome2) return pending("terminal_evidence_missing");
     report = { outcome: outcome2, action_reported: false, provenance };
     state.outcome_report = report;
@@ -1299,7 +1730,10 @@ async function recordOutcome(config, data, { api, store, now = Date.now } = {}) 
   }
   const outcome = report.outcome;
   if (!report.action_reported) {
-    const response = await api.request("PATCH", `/api/actions/${encodeURIComponent(state.action_id)}`, outcome, { timeoutMs: 2e3 });
+    const response = await api.request("PATCH", `/api/actions/${encodeURIComponent(state.action_id)}`, {
+      ...outcome,
+      ...state.hook_dispatch ? { hook_action_id: state.action_id, tool_input_digest: state.tool_input_digest } : {}
+    }, { timeoutMs: 2e3 });
     const action = response.body?.action;
     if (!response.ok || response.status !== 200 || !isObject(action) || action.action_id !== state.action_id || action.status !== outcome.status || action.timestamp_end !== outcome.timestamp_end) {
       return pending("outcome_acknowledgement_pending");
@@ -1315,7 +1749,7 @@ async function recordOutcome(config, data, { api, store, now = Date.now } = {}) 
     const event = {
       event_id: `evt_outcome_${sha256(`${state.runtime_session_id}|${state.action_id}|${toolId}|${outcome.timestamp_end}`).slice(0, 24)}`,
       runtime_session_id: state.runtime_session_id,
-      event_type: state.install_check ? "turn_stopped" : outcome.status === "completed" ? "tool_completed" : "tool_failed",
+      event_type: outcome.status === "cancelled" ? "turn_stopped" : outcome.status === "completed" ? "tool_completed" : "tool_failed",
       tool_name: state.tool_name,
       tool_use_id: toolId,
       action_id: state.action_id,
@@ -1513,7 +1947,29 @@ async function runHook(data, localConfig, dependencies = {}) {
     }
     await emitRuntimeEvent(api, config, context, "tool_preflight", null, { tool_input_digest: context.tool_input_digest, install_check: config.installCheck === true });
     if (!fenceUnchanged()) return deny(accessChanged);
-    const result3 = await admitAction(context, { api, config, ...dependencies.admission, beforeRelease: (response) => validateGitPublication(context, response) });
+    const operationKey = `operation:${session}:${context.tool_use_id}`;
+    const rememberOperation = ["claude", "codex"].includes(config.host) && config.privateKeyBase64 && !config.installCheck ? (actionId) => {
+      const current = store.update(operationKey, (prior) => prior || { action_id: actionId, input_digest: context.tool_input_digest });
+      return current.action_id === actionId && current.input_digest === context.tool_input_digest;
+    } : void 0;
+    const result3 = await admitAction(context, {
+      api,
+      config,
+      ...dependencies.admission,
+      rememberOperation,
+      beforeRelease: (response) => validateGitPublication(context, response)
+    });
+    const dispatchBody = result3.hookOperationId ? { hook_action_id: result3.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
+    const cancelUnreleased = async () => {
+      if (!dispatchBody || !fenceUnchanged()) return;
+      await api.request("PATCH", `/api/actions/${result3.hookOperationId}`, {
+        ...dispatchBody,
+        status: "cancelled",
+        error_message: "CLIENT_BLOCKED",
+        timestamp_end: new Date(now()).toISOString(),
+        output_summary: "The hook stopped the tool before releasing it to the host."
+      }, { timeoutMs: 1500 });
+    };
     if (result3.degraded) {
       rememberGap(store, result3.reason, now());
       await emitRuntimeEvent(api, config, context, "governance_unavailable", null, { decision: result3.decision === "allow" ? "guard_unavailable" : "guard_unavailable_blocked" });
@@ -1534,15 +1990,24 @@ async function runHook(data, localConfig, dependencies = {}) {
           tool_use_id: context.tool_use_id,
           tool_input_digest: context.tool_input_digest,
           require_signature: config.signatureMode === "required",
-          install_check: config.installCheck === true
+          install_check: config.installCheck === true,
+          ...dispatchBody ? { hook_dispatch: true } : {}
         });
       } catch {
+        await cancelUnreleased();
         return deny("Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.");
+      }
+      if (dispatchBody) {
+        const claim = await api.request("POST", `/api/actions/${result3.hookOperationId}/dispatch`, dispatchBody, { timeoutMs: 2e3 });
+        if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result3.hookOperationId || !Number.isFinite(Date.parse(claim.body.hook_dispatch_at))) {
+          return deny(`Dispatch was not confirmed for ${result3.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
+        }
       }
       updatePending(store, context);
       await emitRuntimeEvent(api, config, context, "tool_allowed", result3.actionId, { decision: result3.decision, install_check: config.installCheck === true });
       return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "Observe mode recorded a policy result; it does not enforce OSuite policy." : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
     }
+    if (result3.reason === "action_evidence_changed") await cancelUnreleased();
     if (result3.decision === "require_approval") {
       if (result3.observeOnly !== true) updatePending(store, context, {
         action_id: result3.actionId,
