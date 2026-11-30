@@ -137,12 +137,15 @@ export async function runHook(data, localConfig, dependencies = {}) {
     const checkedNote = message => fenceUnchanged() ? note(message) : pre ? deny(accessChanged) : note(accessChanged);
     const config = { ...applyPosture(localConfig, remote.posture), ruleRollout: remote.ruleRollout,
       orgId: remote.orgId || localConfig.orgId };
+    const postureEvidence = { local_mode: localConfig.mode, effective_mode: config.mode,
+      source: remote.source, scope: remote.scope || null, valid_until: remote.validUntil || null,
+      revision: remote.revision, fallback: remote.source === 'unavailable' ? config.guardFailureMode : null };
     api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
     if (event === 'Stop') {
       const stopped = await stopHook(data, config, api, store, fenceUnchanged);
       return fenceUnchanged() ? stopped : note(accessChanged);
     }
-    if (remote.blocked) return pre ? deny('Verified runtime posture is unavailable or expired. Execution is blocked; reconnect or restore access.')
+    if (remote.blocked) return pre ? deny('POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.')
       : note('Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.');
     if (!pre && event !== 'SessionStart' && event !== 'SessionEnd') return note('Unsupported hook event; no execution decision was made.');
     const session = await openSession(api, config, data, store, now());
@@ -156,7 +159,8 @@ export async function runHook(data, localConfig, dependencies = {}) {
       rememberGap(store, 'posture_unavailable', now());
       return checkedNote('Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.');
     }
-    await emitRuntimeEvent(api, config, context, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest, install_check: config.installCheck === true });
+    await emitRuntimeEvent(api, config, context, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest,
+      install_check: config.installCheck === true, runtime_posture: postureEvidence });
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
     const rememberOperation = ['claude', 'codex'].includes(config.host) && config.privateKeyBase64 && !config.installCheck
@@ -164,6 +168,10 @@ export async function runHook(data, localConfig, dependencies = {}) {
         const current = store.update(operationKey, prior => prior || { action_id: actionId, input_digest: context.tool_input_digest });
         return current.action_id === actionId && current.input_digest === context.tool_input_digest;
       } : undefined;
+    if (rememberOperation && config.mode === 'observe' && remote.source === 'remote' && !remote.ruleRollout?.enabled) {
+      context.hook_observation = { runtime_id: config.runtimeId, provider: config.provider ?? null,
+        local_mode: localConfig.mode, valid_until: remote.validUntil, revision: remote.revision };
+    }
     const result = await admitAction(context, { api, config, ...dependencies.admission, rememberOperation,
       beforeRelease: response => validateGitPublication(context, response) });
     const dispatchBody = result.hookOperationId ? { hook_action_id: result.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
@@ -176,7 +184,9 @@ export async function runHook(data, localConfig, dependencies = {}) {
     };
     if (result.degraded) {
       rememberGap(store, result.reason, now());
-      await emitRuntimeEvent(api, config, context, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked' });
+      await emitRuntimeEvent(api, config, context, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked',
+        phase: result.phase || 'guard', retry_same_operation: result.retrySameOperation === true,
+        retry_after_seconds: result.retryAfterSeconds ?? null });
       return result.decision === 'allow' ? checkedNote('Not governed: the guard is unavailable and this verified posture explicitly allows availability fallback. No authorization or completion is claimed.')
         : deny('Guard unavailable. Verified policy requires blocking this call.');
     }
@@ -185,7 +195,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, context, 'install_check_policy_result', null, { decision: result.decision, approval_state: 'not_requested', install_check: true });
       return deny('Install check: policy would require human approval. No request was sent to reviewers and no tool was executed.');
     }
-    if (result.authorized) {
+    if (result.authorized || result.observeRecorded) {
       try {
         store.write(`action:${context.tool_use_id}`, { schema: 'osuite.node_action.v1', action_id: result.actionId,
           runtime_session_id: session, tool_name: data.tool_name, tool_use_id: context.tool_use_id,
@@ -203,7 +213,9 @@ export async function runHook(data, localConfig, dependencies = {}) {
         }
       }
       updatePending(store, context);
-      await emitRuntimeEvent(api, config, context, 'tool_allowed', result.actionId, { decision: result.decision, install_check: config.installCheck === true });
+      await emitRuntimeEvent(api, config, context, 'tool_allowed', result.actionId, { decision: result.observeRecorded ? 'observed_dispatch' : result.decision,
+        ...(result.observeRecorded ? { observe_only: true, policy_recommendation: result.decision } : {}),
+        approval_required: false, install_check: config.installCheck === true });
       return checkedNote(config.mode === 'observe' && !result.ruleRolloutBinding ? 'Observe mode recorded a policy result; it does not enforce OSuite policy.' : result.decision === 'warn' ? 'OSuite authorized this call with a policy warning.' : '');
     }
     if (result.reason === 'action_evidence_changed') await cancelUnreleased();
@@ -214,7 +226,8 @@ export async function runHook(data, localConfig, dependencies = {}) {
       return result.observeOnly === true ? checkedNote('Observe mode: this call would require human approval; it is not authorized by a reviewer.')
         : deny(`Human approval is still required for action ${result.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
     }
-    await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason });
+    await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
+      phase: result.phase || null, retry_same_operation: result.retrySameOperation === true, retry_after_seconds: result.retryAfterSeconds ?? null });
     return result.observeOnly === true ? checkedNote('Observe mode: OSuite policy would block this call. It is not authorized by OSuite.')
       : deny(`OSuite policy did not authorize this exact action (${result.reason}). Do not retry automatically.`);
   } catch {

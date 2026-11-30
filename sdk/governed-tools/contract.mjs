@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
+import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, usdMinorToMajor, validUsdMapping } from './amount.mjs';
 
 export const CALL_SCHEMA = 'osuite.native_tool_call.v1';
 export const COVERAGE = 'wrapped-call-only';
@@ -12,18 +13,19 @@ const recoveryMessages = Object.freeze({
   read_business_result: 'This operation already completed. Read the original result from your application store; OSuite retains its digest, not the full output. Do not send the tool call again.',
   reconcile_without_resend: 'Keep the operation ID and journal. Read the existing action and resource evidence with an authorized operator; an unknown or mismatched result is not proof that nothing executed. Do not resend.',
   restore_connection: 'Restore the correct connection and current credentials, then read status for the same operation ID. Do not replace its ID or clear its journal to work around rejection.',
+  retry_same_operation: 'Wait for Studio to recover or until the retry delay elapses. Use the same operation ID and unchanged input.',
   repair_journal: 'Preserve the journal and stop new sends. Ask an operator to inspect storage permissions, capacity and verified backups; never reinitialize a missing journal on the restart path.',
   check_current_authority: 'Keep the same operation ID and arguments. A call must pass fresh authority checks before execution; this local status is not permission to execute.',
   stop: 'This operation is denied, expired or cancelled. Stop and consult the policy owner. Changing its ID is not a way to bypass that decision.',
   inspect_configuration: 'Check the supported runtime, input, mapping and connection configuration. Keep any existing operation ID and journal; do not automatically repeat a possibly sent call.',
 });
 
-function recoveryGuidance(code, state) {
+function recoveryGuidance(code, state, details) {
   let nextStep;
   if (code === 'ALREADY_COMPLETED' || (state === 'completed' && code !== 'BINDING_MISMATCH')) nextStep = 'read_business_result';
   else if (['OUTCOME_UNKNOWN', 'UNCERTAIN', 'BINDING_MISMATCH', 'CONFLICT'].includes(code)) nextStep = 'reconcile_without_resend';
   else if (code?.startsWith('JOURNAL_')) nextStep = 'repair_journal';
-  else if (code === 'CURRENT_AUTHORITY_UNAVAILABLE') nextStep = 'restore_connection';
+  else if (code === 'CURRENT_AUTHORITY_UNAVAILABLE') nextStep = details?.retrySameOperation ? 'retry_same_operation' : 'restore_connection';
   else if (['POLICY_DENIED', 'APPROVAL_EXPIRED', 'CANCELLED'].includes(code)
     || ['denied', 'expired', 'cancelled'].includes(state)) nextStep = 'stop';
   else if (code === 'AWAITING_APPROVAL' || (!code && state === 'held')) nextStep = 'review_same_operation';
@@ -37,17 +39,18 @@ function recoveryGuidance(code, state) {
 }
 
 export class GovernedToolError extends Error {
-  constructor(code, status = null) {
-    const recovery = recoveryGuidance(code, status?.state);
+  constructor(code, status = null, details = null) {
+    const recovery = recoveryGuidance(code, status?.state, details);
     super(`OSuite ${code}: ${recovery.message}`);
     this.name = 'GovernedToolError';
     this.code = code;
     this.status = status === null ? null : Object.freeze({ ...status, recovery });
     this.retryAutomatically = false;
     this.recovery = recovery;
+    if (details) this.details = Object.freeze({ ...details });
   }
 }
-export function reject(code, status) { throw new GovernedToolError(code, status); }
+export function reject(code, status, details) { throw new GovernedToolError(code, status, details); }
 
 // Validate descriptors before reading values: JSON.stringify alone can invoke
 // accessors/toJSON or quietly change undefined, non-finite numbers and arrays.
@@ -122,6 +125,24 @@ function describe(binding, args) {
   return value;
 }
 
+function nativeAmount(binding, native, description, inputDigest) {
+  if (!binding.amount) return null;
+  if (!validUsdMapping(binding.amount)) reject('INVALID_MAPPING');
+  let owner = native.arguments;
+  for (const key of binding.amount.path.slice(0, -1)) {
+    owner = owner && Object.hasOwn(owner, key) ? owner[key] : null;
+  }
+  const field = binding.amount.path.at(-1);
+  const value = owner && Object.hasOwn(owner, field) ? owner[field] : null;
+  // A binding may also describe non-financial variants. A monetary policy
+  // independently requires evidence before any of those variants can execute.
+  if (value == null || value === 0) return null;
+  if (usdMinorToMajor(value) === null || !agreesWithUsdAmount(owner, value)
+      || !agreesWithUsdAmount(native.arguments, value) || !agreesWithUsdAmount(description.input_summary, value)) reject('INVALID_AMOUNT');
+  return { schema_version: NATIVE_AMOUNT_SCHEMA, mapping: binding.amount, value,
+    tool_name: native.name, binding_revision: binding.revision, input_digest: inputDigest };
+}
+
 export function makeInvocation({ config, namespace, bindings, operationId, params }) {
   const scope = scopeFor(config, namespace);
   if (!id(operationId)) reject('INVALID_OPERATION_ID');
@@ -135,7 +156,11 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   // The historical Hook helper normalizes null to {}. Native calls must retain
   // every JSON value exactly, including that distinction.
   const inputDigest = sha256(canonicalJson({ tool_name: native.name, tool_input: native.arguments }));
+  const amount = nativeAmount(binding, native, description, inputDigest);
   const bindingDigest = sha256(canonicalJson({ name: native.name, revision: binding.revision, description,
+    ...(binding.amount ? { amountMapping: binding.amount } : {}),
+    ...(binding.ownerReceipt ? { nativeResource: binding.ownerReceipt.resource } : {}),
+    ...(binding.delegation ? { delegationRequired: true } : {}),
     ...(binding.recovery ? { recovery: { revision: binding.recovery.revision,
       resourceId: binding.recovery.resourceId, contract: binding.recovery.contract } } : {}) }));
   const identity = sha256(canonicalJson([scope, operationId]));
@@ -145,6 +170,8 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   if (inputSummary.length > 4000) reject('INVALID_MAPPING');
   const context = jsonSnapshot({ ...description, input_summary: inputSummary, action_id: actionId,
     agent_id: config.agentId, runtime_session_id: sessionId, tool_use_id: toolUseId,
+    ...(amount ? { native_amount: { ...amount, binding_digest: bindingDigest } } : {}),
+    ...(binding.ownerReceipt ? { native_resource: { ...binding.ownerReceipt.resource, input_digest: inputDigest } } : {}),
     tool_input_digest: inputDigest, runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper' });
   return Object.freeze({ params: native, context, marker, record: Object.freeze({ scope, operationId,
     inputDigest, bindingDigest, contextDigest: sha256(canonicalJson(context)), actionId, sessionId, toolUseId }) });
@@ -173,6 +200,9 @@ export function matchesStoredAction(payload, record, config) {
       && envelope.action_id === record.actionId && envelope.org_id === config.orgId && envelope.agent_id === config.agentId
       && envelope.runtime_session_id === record.sessionId && envelope.tool_use_id === record.toolUseId
       && (!Object.hasOwn(envelope, 'tool_input_digest') || envelope.tool_input_digest === record.inputDigest)
+      && (!record.nativeAmount || canonicalJson(envelope.native_amount) === canonicalJson(record.nativeAmount))
+      && (!record.nativeResource || canonicalJson(envelope.native_resource) === canonicalJson(record.nativeResource))
+      && (!record.delegationDigest || envelope.business_authority?.assertion_digest === record.delegationDigest)
       && matchesStoredSummary(action.input_summary, record) && matchesStoredSummary(envelope.input_summary, record);
   } catch { return false; }
 }

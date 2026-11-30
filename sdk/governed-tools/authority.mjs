@@ -1,26 +1,35 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson, createApiClient } from '../runtime/protocol.mjs';
-import { resolveRemotePosture } from '../runtime/posture.mjs';
+import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
+import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
 import { matchesStoredAction, reject } from './contract.mjs';
 
 const receiptWindow = Object.freeze({ headersTimeoutMs: 2500, timeoutMs: 5000 });
 
+function failureDetails(phase, response, mayHaveRegistered = false) {
+  return {
+    phase, httpStatus: response?.status || null, cause: response?.error || 'authority_evidence_unconfirmed',
+    retryAfterSeconds: response?.retryAfterSeconds ?? null,
+    retrySameOperation: !mayHaveRegistered && (isTransientFailure(response) || response?.status === 429),
+  };
+}
+
 export function createStudioAuthority(config, journalPath) {
   const responseLimits = { maxResponseBytes: 1048576 };
   const baseApi = createApiClient(config, responseLimits);
   const store = createStateStore({ ...config, stateDir: path.join(path.dirname(journalPath), 'posture') });
+  let currentRead;
 
-  async function current(aborted) {
-    let remote;
+  async function readCurrent() {
+    let remote, lastResponse;
     const deadline = performance.now() + 2000;
     for (let attempt = 0; attempt < 6; attempt++) {
-      if (aborted()) reject('ABORTED');
       let readStatus = null;
       remote = await resolveRemotePosture(config, { store, api: { async request(method, endpoint, ...args) {
         const response = await baseApi.request(method, endpoint, ...args);
+        lastResponse = response;
         if (method === 'GET') readStatus = response.status;
         return response;
       } } });
@@ -40,11 +49,22 @@ export function createStudioAuthority(config, journalPath) {
         || !['enforce', 'strict'].includes(remote.posture.mode)
         || remote.posture.require_assumption_capture !== false
         || remote.posture.require_signature !== true || remote.posture.on_guard_unavailable !== 'block') {
-      reject('CURRENT_AUTHORITY_UNAVAILABLE');
+      reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('posture', lastResponse));
     }
     const effective = { ...config, mode: remote.posture.mode, guardFailureMode: 'block', signatureMode: 'required',
       approvalWaitMs: 0, ruleRollout: remote.ruleRollout };
-    return { api: createApiClient(effective, responseLimits), effective };
+    return { api: createApiClient(effective, responseLimits), effective, fence: remote.rejectionFence };
+  }
+
+  async function current(aborted) {
+    if (aborted()) reject('ABORTED');
+    // A single live read can serve overlapping invocations of this scope.
+    // The next invocation after it settles must start another remote read.
+    currentRead ??= readCurrent().finally(() => { currentRead = null; });
+    const value = await currentRead;
+    if (aborted()) reject('ABORTED');
+    if (!rejectionFenceUnchanged(config, store, value.fence)) reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('posture'));
+    return value;
   }
 
   async function read(record) {
@@ -56,6 +76,9 @@ export function createStudioAuthority(config, journalPath) {
 
   async function admit(invocation, journal, owner, aborted) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
+      nativeAmount: invocation.context.native_amount,
+      nativeResource: invocation.context.native_resource,
+      delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
       ...(invocation.recovery ? { recovery: invocation.recovery } : {}) };
     const phase = record.state === 'held' ? 'redeeming' : 'requesting';
     const { api, effective } = await current(aborted);
@@ -68,7 +91,7 @@ export function createStudioAuthority(config, journalPath) {
     const actualSession = session.body?.session || session.body?.runtime_session;
     if (!session.ok || actualSession?.runtime_session_id !== record.sessionId
         || actualSession?.org_id !== config.orgId || actualSession?.agent_id !== config.agentId
-        || actualSession?.runtime_adapter_id !== config.runtimeId) reject('CURRENT_AUTHORITY_UNAVAILABLE');
+        || actualSession?.runtime_adapter_id !== config.runtimeId) reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('runtime_session', session));
     let claimed = false, requestStartedAt = null;
     const claim = () => {
       if (claimed) reject('OUTCOME_UNKNOWN');
@@ -85,11 +108,15 @@ export function createStudioAuthority(config, journalPath) {
           const registering = method === 'POST' && endpoint === '/api/actions';
           if (registering) { claim(); requestStartedAt = performance.now(); }
           const response = await api.request(method, endpoint, body, registering ? receiptWindow : options);
+          if (endpoint === '/api/guard' && !response.ok) {
+            reject(response.status === 403 && invocation.context.business_authority_assertion ? 'DELEGATION_REJECTED' : 'CURRENT_AUTHORITY_UNAVAILABLE',
+              null, failureDetails('guard', response));
+          }
           if (registering) {
             if (!response.ok || !matchesStoredAction(response.body, record, config)
                 || !cavaFingerprint(response.body)) {
               settle(phase === 'redeeming' ? 'uncertain_redemption' : 'uncertain_request');
-              reject('OUTCOME_UNKNOWN');
+              reject('OUTCOME_UNKNOWN', null, failureDetails('action_registration', response, true));
             }
           }
           return response;
@@ -136,5 +163,11 @@ export function createStudioAuthority(config, journalPath) {
       && typeof response.body.action?.timestamp_end === 'string';
   }
 
-  return { admit, read, report };
+  async function closeOwnerOutcome(record, receipt) {
+    const response = await baseApi.request('POST', `/api/actions/${encodeURIComponent(record.actionId)}/resource-confirmation`,
+      { agent_id: config.agentId, native_owner_receipt: receipt }, receiptWindow);
+    return response.ok && response.body.action_id === record.actionId ? response.body.owner_receipt : null;
+  }
+
+  return { admit, read, report, closeOwnerOutcome };
 }

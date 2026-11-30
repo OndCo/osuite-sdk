@@ -144,11 +144,13 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   const guard = await api.request('POST', '/api/guard', rememberOperation ? { ...context, hook_dispatch: 'v1' } : context);
   if (!guard.ok) {
     // Rejection, bad evidence and unknown errors are not availability failures.
-    if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status });
+    if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status,
+      phase: 'guard', retrySameOperation: guard.status === 429, retryAfterSeconds: guard.retryAfterSeconds });
     const failOpen = ['observe', 'enforce'].includes(config.mode)
       && config.ruleRolloutCapability !== RULE_ROLLOUT_CAPABILITY && !config.ruleRollout?.enabled
       && config.guardFailureMode === 'allow';
-    return { ...closed('guard_unavailable'), decision: failOpen ? 'allow' : 'block', degraded: true };
+    return { ...closed('guard_unavailable'), decision: failOpen ? 'allow' : 'block', degraded: true,
+      phase: 'guard', retrySameOperation: !failOpen, retryAfterSeconds: guard.retryAfterSeconds };
   }
   const requestedDecision = guard.body?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
@@ -163,6 +165,18 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     ...(rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}),
   });
   const create = fields => api.request('POST', '/api/actions', { ...context, ...binding, ...fields });
+  if (context.hook_observation) {
+    if (!operationId || config.mode !== 'observe' || rollout.binding) return finish(closed('observation_posture_unconfirmed'));
+    const observed = await create({ status: 'running' });
+    const action = observed.body?.action;
+    if (!observed.ok || action?.status !== 'running' || action.timestamp_end != null
+        || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision
+        || !matchesAction(observed.body, context, { actionId: operationId })) {
+      return finish(closed('observation_registration_unconfirmed', { actionId: operationId, rejectedStatus: observed.status }));
+    }
+    return finish({ authorized: false, observeOnly: true, observeRecorded: true, actionId: operationId,
+      decision: observed.body.decision?.decision, response: observed.body });
+  }
   if (requestedDecision === 'block') {
     // Observation still persists the would-block result, but never calls it authority.
     const observeOnly = config.mode === 'observe' && !rollout.binding;
@@ -179,7 +193,8 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     return finish({ ...closed('policy_block'), observeOnly, response: guard.body, actionId });
   }
   const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running' });
-  if (!created.ok) return finish(closed('admission_unconfirmed', { rejectedStatus: created.status, actionId: operationId }));
+  if (!created.ok) return finish(closed('admission_unconfirmed', { rejectedStatus: created.status, actionId: operationId,
+    phase: 'action_registration', retrySameOperation: false, retryAfterSeconds: created.retryAfterSeconds }));
   if (operationId && created.body?.action_id !== operationId) return finish(closed('hook_operation_binding_changed', { actionId: operationId }));
   if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed('rule_rollout_binding_invalid');
   const diagnostic = installCheck(created.body, context);

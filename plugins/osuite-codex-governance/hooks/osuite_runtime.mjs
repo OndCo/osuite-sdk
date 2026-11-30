@@ -113,8 +113,10 @@ function createApiClient(config, {
           timer = setTimeout(() => controller.abort(), Math.max(1, totalMs - elapsed));
         }
         if (status < 200 || status >= 300) {
+          const retryAfter = response.headers?.get("retry-after");
+          const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || "") && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           await response.body?.cancel();
-          return { ok: false, status, error: "http_error" };
+          return { ok: false, status, error: "http_error", ...retryAfterSeconds !== null ? { retryAfterSeconds } : {} };
         }
         const reader = response.body?.getReader();
         if (!reader) return { ok: false, status, error: "invalid_response" };
@@ -745,6 +747,8 @@ async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
           source: "remote",
           posture: document.posture,
           revision: document.revision,
+          validUntil: document.valid_until,
+          scope: response.body.scope,
           ruleRollout: document.rule_rollout,
           orgId: document.org_id,
           rejectionFence
@@ -765,6 +769,7 @@ async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
       source: "cache",
       posture,
       revision: cached.revision,
+      validUntil: cached.valid_until,
       ruleRollout: cached.rule_rollout,
       orgId: cached.org_id,
       rejectionFence
@@ -1581,9 +1586,21 @@ async function admitAction(context, {
 } = {}) {
   const guard = await api.request("POST", "/api/guard", rememberOperation ? { ...context, hook_dispatch: "v1" } : context);
   if (!guard.ok) {
-    if (!isTransientFailure(guard)) return closed("guard_rejected", { rejectedStatus: guard.status });
+    if (!isTransientFailure(guard)) return closed("guard_rejected", {
+      rejectedStatus: guard.status,
+      phase: "guard",
+      retrySameOperation: guard.status === 429,
+      retryAfterSeconds: guard.retryAfterSeconds
+    });
     const failOpen = ["observe", "enforce"].includes(config.mode) && config.ruleRolloutCapability !== RULE_ROLLOUT_CAPABILITY && !config.ruleRollout?.enabled && config.guardFailureMode === "allow";
-    return { ...closed("guard_unavailable"), decision: failOpen ? "allow" : "block", degraded: true };
+    return {
+      ...closed("guard_unavailable"),
+      decision: failOpen ? "allow" : "block",
+      degraded: true,
+      phase: "guard",
+      retrySameOperation: !failOpen,
+      retryAfterSeconds: guard.retryAfterSeconds
+    };
   }
   const requestedDecision = guard.body?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
@@ -1598,6 +1615,22 @@ async function admitAction(context, {
     ...rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}
   });
   const create = (fields) => api.request("POST", "/api/actions", { ...context, ...binding, ...fields });
+  if (context.hook_observation) {
+    if (!operationId || config.mode !== "observe" || rollout.binding) return finish(closed("observation_posture_unconfirmed"));
+    const observed = await create({ status: "running" });
+    const action = observed.body?.action;
+    if (!observed.ok || action?.status !== "running" || action.timestamp_end != null || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision || !matchesAction(observed.body, context, { actionId: operationId })) {
+      return finish(closed("observation_registration_unconfirmed", { actionId: operationId, rejectedStatus: observed.status }));
+    }
+    return finish({
+      authorized: false,
+      observeOnly: true,
+      observeRecorded: true,
+      actionId: operationId,
+      decision: observed.body.decision?.decision,
+      response: observed.body
+    });
+  }
   if (requestedDecision === "block") {
     const observeOnly = config.mode === "observe" && !rollout.binding;
     let actionId = null;
@@ -1611,7 +1644,13 @@ async function admitAction(context, {
     return finish({ ...closed("policy_block"), observeOnly, response: guard.body, actionId });
   }
   const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running" });
-  if (!created.ok) return finish(closed("admission_unconfirmed", { rejectedStatus: created.status, actionId: operationId }));
+  if (!created.ok) return finish(closed("admission_unconfirmed", {
+    rejectedStatus: created.status,
+    actionId: operationId,
+    phase: "action_registration",
+    retrySameOperation: false,
+    retryAfterSeconds: created.retryAfterSeconds
+  }));
   if (operationId && created.body?.action_id !== operationId) return finish(closed("hook_operation_binding_changed", { actionId: operationId }));
   if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed("rule_rollout_binding_invalid");
   const diagnostic = installCheck(created.body, context);
@@ -1927,12 +1966,21 @@ async function runHook(data, localConfig, dependencies = {}) {
       ruleRollout: remote.ruleRollout,
       orgId: remote.orgId || localConfig.orgId
     };
+    const postureEvidence = {
+      local_mode: localConfig.mode,
+      effective_mode: config.mode,
+      source: remote.source,
+      scope: remote.scope || null,
+      valid_until: remote.validUntil || null,
+      revision: remote.revision,
+      fallback: remote.source === "unavailable" ? config.guardFailureMode : null
+    };
     api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
     if (event === "Stop") {
       const stopped = await stopHook(data, config, api, store, fenceUnchanged);
       return fenceUnchanged() ? stopped : note(accessChanged);
     }
-    if (remote.blocked) return pre ? deny("Verified runtime posture is unavailable or expired. Execution is blocked; reconnect or restore access.") : note("Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.");
+    if (remote.blocked) return pre ? deny("POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.") : note("Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.");
     if (!pre && event !== "SessionStart" && event !== "SessionEnd") return note("Unsupported hook event; no execution decision was made.");
     const session = await openSession(api, config, data, store, now());
     if (!fenceUnchanged()) return pre ? deny(accessChanged) : note(accessChanged);
@@ -1945,13 +1993,26 @@ async function runHook(data, localConfig, dependencies = {}) {
       rememberGap(store, "posture_unavailable", now());
       return checkedNote("Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.");
     }
-    await emitRuntimeEvent(api, config, context, "tool_preflight", null, { tool_input_digest: context.tool_input_digest, install_check: config.installCheck === true });
+    await emitRuntimeEvent(api, config, context, "tool_preflight", null, {
+      tool_input_digest: context.tool_input_digest,
+      install_check: config.installCheck === true,
+      runtime_posture: postureEvidence
+    });
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
     const rememberOperation = ["claude", "codex"].includes(config.host) && config.privateKeyBase64 && !config.installCheck ? (actionId) => {
       const current = store.update(operationKey, (prior) => prior || { action_id: actionId, input_digest: context.tool_input_digest });
       return current.action_id === actionId && current.input_digest === context.tool_input_digest;
     } : void 0;
+    if (rememberOperation && config.mode === "observe" && remote.source === "remote" && !remote.ruleRollout?.enabled) {
+      context.hook_observation = {
+        runtime_id: config.runtimeId,
+        provider: config.provider ?? null,
+        local_mode: localConfig.mode,
+        valid_until: remote.validUntil,
+        revision: remote.revision
+      };
+    }
     const result3 = await admitAction(context, {
       api,
       config,
@@ -1972,7 +2033,12 @@ async function runHook(data, localConfig, dependencies = {}) {
     };
     if (result3.degraded) {
       rememberGap(store, result3.reason, now());
-      await emitRuntimeEvent(api, config, context, "governance_unavailable", null, { decision: result3.decision === "allow" ? "guard_unavailable" : "guard_unavailable_blocked" });
+      await emitRuntimeEvent(api, config, context, "governance_unavailable", null, {
+        decision: result3.decision === "allow" ? "guard_unavailable" : "guard_unavailable_blocked",
+        phase: result3.phase || "guard",
+        retry_same_operation: result3.retrySameOperation === true,
+        retry_after_seconds: result3.retryAfterSeconds ?? null
+      });
       return result3.decision === "allow" ? checkedNote("Not governed: the guard is unavailable and this verified posture explicitly allows availability fallback. No authorization or completion is claimed.") : deny("Guard unavailable. Verified policy requires blocking this call.");
     }
     await flushGap(api, config, context, store);
@@ -1980,7 +2046,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, context, "install_check_policy_result", null, { decision: result3.decision, approval_state: "not_requested", install_check: true });
       return deny("Install check: policy would require human approval. No request was sent to reviewers and no tool was executed.");
     }
-    if (result3.authorized) {
+    if (result3.authorized || result3.observeRecorded) {
       try {
         store.write(`action:${context.tool_use_id}`, {
           schema: "osuite.node_action.v1",
@@ -2004,7 +2070,12 @@ async function runHook(data, localConfig, dependencies = {}) {
         }
       }
       updatePending(store, context);
-      await emitRuntimeEvent(api, config, context, "tool_allowed", result3.actionId, { decision: result3.decision, install_check: config.installCheck === true });
+      await emitRuntimeEvent(api, config, context, "tool_allowed", result3.actionId, {
+        decision: result3.observeRecorded ? "observed_dispatch" : result3.decision,
+        ...result3.observeRecorded ? { observe_only: true, policy_recommendation: result3.decision } : {},
+        approval_required: false,
+        install_check: config.installCheck === true
+      });
       return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "Observe mode recorded a policy result; it does not enforce OSuite policy." : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
     }
     if (result3.reason === "action_evidence_changed") await cancelUnreleased();
@@ -2019,7 +2090,13 @@ async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, context, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
       return result3.observeOnly === true ? checkedNote("Observe mode: this call would require human approval; it is not authorized by a reviewer.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
     }
-    await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_block" : "block", reason: result3.reason });
+    await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
+      decision: result3.observeOnly === true ? "observe_would_block" : "block",
+      reason: result3.reason,
+      phase: result3.phase || null,
+      retry_same_operation: result3.retrySameOperation === true,
+      retry_after_seconds: result3.retryAfterSeconds ?? null
+    });
     return result3.observeOnly === true ? checkedNote("Observe mode: OSuite policy would block this call. It is not authorized by OSuite.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
   } catch {
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");

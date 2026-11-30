@@ -46,6 +46,7 @@ export function makeRecoveryInvocation(parent, adapter) {
   const inputSummary = JSON.stringify(summary);
   if (inputSummary.length > 4000) reject('INVALID_MAPPING');
   const context = jsonSnapshot({ ...parent.context, input_summary: inputSummary,
+    ...(parent.context.native_amount ? { native_amount: { ...parent.context.native_amount, binding_digest: bindingDigest } } : {}),
     action_id: actionId, runtime_session_id: sessionId, tool_use_id: toolUseId });
   const invocation = Object.freeze({ params: parent.params, context, marker, recovery: linkage,
     record: Object.freeze({ ...original, scope, actionId, sessionId, toolUseId, bindingDigest,

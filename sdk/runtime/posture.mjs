@@ -232,7 +232,7 @@ export async function resolveRemotePosture(config, { api, store, now = Date.now(
       entry = cacheEntry(saved, config, now); cached = entry?.document;
       if (rejectionFenceUnchanged(config, store, rejectionFence) && cached && canonicalJson(cached) === canonicalJson(document)) {
         return { available: true, blocked: false, source: 'remote', posture: document.posture, revision: document.revision,
-          ruleRollout: document.rule_rollout, orgId: document.org_id, rejectionFence };
+          validUntil: document.valid_until, scope: response.body.scope, ruleRollout: document.rule_rollout, orgId: document.org_id, rejectionFence };
       }
     } catch {
       const posture = offlinePosture(offlinePosture(localPosture(config), readEntry(store, config, now)?.document?.posture), document.posture);
@@ -246,7 +246,7 @@ export async function resolveRemotePosture(config, { api, store, now = Date.now(
       && validNegotiation(cached, config, now)) {
     if (capable && !matchesAcknowledgement(cached, acknowledged)) return { available: false, blocked: true, source: 'unavailable', posture, revision: cached.revision };
     return { available: true, blocked: false, source: 'cache', posture, revision: cached.revision,
-      ruleRollout: cached.rule_rollout, orgId: cached.org_id, rejectionFence };
+      validUntil: cached.valid_until, ruleRollout: cached.rule_rollout, orgId: cached.org_id, rejectionFence };
   }
   return { available: false, blocked: rejected || fenced || entry?.rejected === true || capable || posture.mode !== 'observe',
     source: 'unavailable', posture, revision: cached?.revision || null, rejectionFence };

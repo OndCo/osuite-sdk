@@ -102,8 +102,10 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
           timer = setTimeout(() => controller.abort(), Math.max(1, totalMs - elapsed));
         }
         if (status < 200 || status >= 300) {
+          const retryAfter = response.headers?.get('retry-after');
+          const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || '') && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           await response.body?.cancel();
-          return { ok: false, status, error: 'http_error' };
+          return { ok: false, status, error: 'http_error', ...(retryAfterSeconds !== null ? { retryAfterSeconds } : {}) };
         }
         const reader = response.body?.getReader();
         if (!reader) return { ok: false, status, error: 'invalid_response' };

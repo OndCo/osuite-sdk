@@ -85,6 +85,66 @@ the mapping, not that the mapping is semantically complete. Studio still owns
 the allow/hold/deny decision. Do not put secrets in `input_summary`: that bounded
 description is sent to Studio even though full native arguments stay local.
 
+For a USD tool that takes integer cents, configure the binding with
+`amount: { currency: 'USD', unit: 'minor', path: ['amount_cents'] }`. `path`
+selects a field in the original JSON arguments and can include nested keys.
+The wrapper signs the integer cents, field path, mapping revision and native
+input digest in both governance requests. Studio uses this evidence for
+`amount_usd` threshold policies. `input_summary` can display the amount. If it
+also specifies `amount_cents`, `amount_usd` or `currency`, the values must agree
+with the mapping. Tool variants without a positive amount can run only when
+their policies permit an action without amount evidence. Whole-CAD refunds
+continue to use the exact `refund.create` mapping.
+
+### Reconcile With The Resource Owner
+
+Bind `ownerReceipt: { resourceId, publicKey, query }` to the tool. `publicKey`
+is the resource owner's Ed25519 SPKI DER encoded as base64. A workspace admin
+pins the same key for `resourceId` in the `NATIVE_RESOURCE_OWNERS` setting,
+an array of `{ resource_id, public_key }` entries. The owner should keep its
+signing key separate from OSuite and the executing agent.
+
+After a dropped reply or restart, call `tools.reconcile(operationId, params)`
+with the same operation and arguments. `query` receives `operationId`, a
+timeout signal and the signed receipt scope (`org_id`, `action_id`,
+`input_digest`, `resource_id`, `key_id`). It performs the resource owner's
+authenticated lookup and returns `{ claims, signature }`. The claims contain
+that scope, `schema_version: 'osuite.native_owner_receipt.v1'`, `receipt_id`,
+UTC `observed_at`, `complete: true`, `final: true` and `outcome` (`committed`
+or `absent`). The signature is base64 Ed25519 over the schema version, a newline
+and the canonical JSON claims. An `absent` receipt requires a complete scoped
+read and a fence against a later submission for that action. The SDK returns
+`unknown` while the receipt is incomplete, untrusted or unavailable. The
+journal continues to prevent a second execution.
+
+Studio's `GET /api/proof/export?format=native&action_id=…` returns a signed
+native proof. Use `from` and `to` in UTC in place of `action_id` for a cohort
+and `format=native-checkpoint` for its independently obtained checkpoint.
+The window includes registered, verified native actions by creation time.
+Studio reads `OSUITE_NATIVE_PROOF_SIGNING_KEY` and
+`OSUITE_NATIVE_CHECKPOINT_SIGNING_KEY` as separately provisioned base64
+Ed25519 PKCS8 DER keys. Give the reviewer the public keys through a trusted
+channel along with the pinned owner keys. `verifyNativeProofCohort` from
+`osuite/native-proof` verifies the signed records and checkpoint offline and
+counts committed, absent and unknown outcomes.
+
+### Delegated Calls
+
+Set `delegation: async intent => issuer.authorize(intent)` on a native tool
+binding. The callback receives the frozen tool parameters, action and input
+commitments and runtime scope. An authenticated workspace issuer supplies an
+`osuite.business_authority.v2` assertion bound to the initiating user, tenant,
+planner, executing agent, executor credential, resource principal and grant.
+Reuse that assertion when resuming the same held operation.
+
+Studio checks the issuer and current grant on both admission requests. Each
+issuer in `BUSINESS_AUTHORITY_ISSUERS` can list `grants` with its active grant
+IDs, expiry, authorized principals, action scope and eligible reviewer roles.
+List the native agent IDs that require v2 assertions in
+`NATIVE_DELEGATION_REQUIRED_FOR`. For offline verification of delegated proofs,
+include the trusted issuer public keys in `roots.issuers` as entries with
+`id`, `org_id` and `public_key`.
+
 Use a separately enrolled SDK/MCP identity with a current signing key. A Hook
 credential is not interchangeable with an SDK credential. The new `sdk`/`mcp`
 posture endpoint must be deployed server-side. Older servers fail explicitly;

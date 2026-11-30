@@ -1036,6 +1036,13 @@ export async function runHookCheck({
   const nodeHook = /\bosuite_pretool\.mjs\b/.test(installation.pretool.command);
   const preflightModes = seen.filter((event) => event.event_type === 'tool_preflight')
     .map((event) => event.payload?.hook_mode).filter((mode) => ['observe', 'enforce', 'strict'].includes(mode));
+  const postureEvent = seen.find(event => event.event_type === 'tool_preflight' && event.payload?.runtime_posture);
+  if (postureEvent) {
+    const observed = postureEvent.payload.runtime_posture;
+    const approval = seen.find(event => ['tool_requires_approval', 'install_check_policy_result'].includes(event.event_type));
+    state.posture = { ...observed, approval_required: Boolean(approval && observed.effective_mode !== 'observe') };
+    steps.push({ ok: true, label: 'Runtime posture', detail: JSON.stringify(state.posture) });
+  }
   const observing = (!preflightModes.length && credentials.hookMode === 'observe') || seen.some((event) => (
     event.payload?.hook_mode === 'observe' || event.payload?.observe_only === true
     || String(event.payload?.decision || '').startsWith('observe_')
