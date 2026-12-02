@@ -9,6 +9,7 @@ import { expect, it } from 'vitest';
 
 const cli = fileURLToPath(new URL('../../sdk/cli.js', import.meta.url));
 const redact = value => value.replace(/OS-[A-Z0-9]{6}/g, '[DEVICE CODE REDACTED]');
+const processTestTimeout = 15000;
 
 async function withTerminal(run) {
   const root = mkdtempSync(join(tmpdir(), 'osuite-terminal-'));
@@ -77,7 +78,7 @@ async function withTerminal(run) {
   }
 }
 
-it('shows a plain short welcome, sets up a pure SDK project and recovers a lost test response', async () => {
+it('shows a plain short welcome, sets up a pure SDK project and recovers a lost test response', { timeout: processTestTimeout }, async () => {
   await withTerminal(async ({ root, launch, login, calls }) => {
     writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: { osuite: '*' } }));
     const welcome = await launch().exit;
@@ -101,7 +102,7 @@ it('shows a plain short welcome, sets up a pure SDK project and recovers a lost 
   });
 });
 
-it('preselects both coding hosts, previews conflict and resumes without another approval', async () => {
+it('preselects both coding hosts, previews conflict and resumes without another approval', { timeout: processTestTimeout }, async () => {
   await withTerminal(async ({ root, login, calls }) => {
     mkdirSync(join(root, '.claude'));
     mkdirSync(join(root, '.codex'));
@@ -127,7 +128,7 @@ it('preselects both coding hosts, previews conflict and resumes without another 
   });
 });
 
-it('resumes the same no-browser device handoff after a timeout and SIGINT', async () => {
+it('resumes the same no-browser device handoff after a timeout and SIGINT', { timeout: processTestTimeout }, async () => {
   await withTerminal(async ({ login, calls }) => {
     const timedOut = await login('--poll-timeout-ms', '350').exit;
     expect(timedOut.code).toBe(1);

@@ -270,9 +270,9 @@
     {
       "path": "__tests__/unit/sdk-onboarding-p0.test.js",
       "source": "__tests__/unit/sdk-onboarding-p0.test.js",
-      "size": 8127,
+      "size": 8260,
       "mode": 420,
-      "sha256": "768c8bc1d77cda95d38c0fbd3caeb0b32cedd7a2704718cb28764756be3c0482"
+      "sha256": "e5d5055c22af3dad30ac420415f6bceec7732b8d7f72186615dc4b09021ba4ee"
     },
     {
       "path": "__tests__/unit/sdk-package-contract.test.js",
