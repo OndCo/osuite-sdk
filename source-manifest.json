@@ -268,6 +268,13 @@
       "sha256": "2c5d3a874e10f71648cfc3b9c939ad329bdc543b7e8f27fb18168353d6f3b36d"
     },
     {
+      "path": "__tests__/unit/sdk-onboarding-p0.test.js",
+      "source": "__tests__/unit/sdk-onboarding-p0.test.js",
+      "size": 8127,
+      "mode": 420,
+      "sha256": "768c8bc1d77cda95d38c0fbd3caeb0b32cedd7a2704718cb28764756be3c0482"
+    },
+    {
       "path": "__tests__/unit/sdk-package-contract.test.js",
       "source": "__tests__/unit/sdk-package-contract.test.js",
       "size": 1751,
@@ -494,9 +501,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 35238,
+      "size": 36299,
       "mode": 420,
-      "sha256": "849d711d6e36dd4731c303eb473d9511053787f5c286c16cb812ae472d811f09"
+      "sha256": "2dd0723a0ccaeb802c812b17f89f18287150ab1d76d1fe51362b19461452b706"
     },
     {
       "path": "sdk/activationMetrics.js",
@@ -515,9 +522,9 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 90806,
+      "size": 93883,
       "mode": 493,
-      "sha256": "102dbf8074d6b38edd777c73239f4c36212acb2d7877274559242f1737d1532d"
+      "sha256": "a2feb434d01c4a0a7a2cb7007143622e5ea1eb144604850849c52fc073b54800"
     },
     {
       "path": "sdk/codexExec.mjs",
@@ -851,9 +858,9 @@
     {
       "path": "sdk/installationIdentity.js",
       "source": "sdk/installationIdentity.js",
-      "size": 6675,
+      "size": 6733,
       "mode": 420,
-      "sha256": "e744eccbbccbf4db26c350d65ab51984fb75ca74cd1d73063bd134fceec1493c"
+      "sha256": "e59f881e14ad91e772bda2a84d6fddc9fc23ff92cfa73ce5e1c60e38b4c827fa"
     },
     {
       "path": "sdk/legacy/index-v1.cjs",
@@ -893,9 +900,16 @@
     {
       "path": "sdk/nativeDoctor.mjs",
       "source": "sdk/nativeDoctor.mjs",
-      "size": 4954,
+      "size": 5194,
       "mode": 420,
-      "sha256": "44997282d3251bf4dd3dac23c605fbbe4a25970515a8ff94a0aa3ff9c3702338"
+      "sha256": "45878533a6ab89a394afbd57c44e6fb5a6699b56f0739306b4f09b9a93e125f3"
+    },
+    {
+      "path": "sdk/onboardingCli.js",
+      "source": "sdk/onboardingCli.js",
+      "size": 28084,
+      "mode": 420,
+      "sha256": "2ad43a2688d316aab096dfff33707da3c663ca4ae18e06abbe1024961cc3d328"
     },
     {
       "path": "sdk/osuite.js",
@@ -907,16 +921,16 @@
     {
       "path": "sdk/package.json",
       "source": "sdk/package.json",
-      "size": 2088,
+      "size": 2112,
       "mode": 420,
-      "sha256": "125e5ac032105fa333dbf846c0155767eff854b01e8ff4a278d154a73f79f72c"
+      "sha256": "225260bea03de24c227226923ef31723fbc49b4ee7d07fc29dac776e74bcfcb6"
     },
     {
       "path": "sdk/projectHooks.js",
       "source": "sdk/projectHooks.js",
-      "size": 57249,
+      "size": 58533,
       "mode": 420,
-      "sha256": "52dcfed117ae142da22d48a8b6bff3743401a9a6bc6b3add3b500e5853627881"
+      "sha256": "bb06b88e96b05adff413bab777350befe893ed9982b9d6ad9947e5e0d905aa7d"
     },
     {
       "path": "sdk/reviewSurface.js",

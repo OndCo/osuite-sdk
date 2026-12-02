@@ -1,0 +1,469 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline/promises';
+import { acquireCredentialLock, readCredentialFile, removeCredentialFile, writeCredentialFile } from './credentials.js';
+import { credentialDigest, getInstallationIdentity, SDK_ENV_PATH, TERMINAL_ENV_PATH } from './installationIdentity.js';
+import { buildNodeRuntimeBootstrap, findHookInstallations, installProjectFile, planProjectFile, resolveProjectPath } from './projectHooks.js';
+import { createApiClient, validatedBaseUrl } from './runtime/protocol.mjs';
+
+const hosts = ['claude', 'codex'];
+const labels = { claude: 'Claude Code', codex: 'Codex', sdk: 'SDK' };
+const demoEnv = '.osuite/demo/.env';
+const endpoint = '/api/onboarding/first-decision';
+const colors = { active: '\x1b[36m', done: '\x1b[32m', attention: '\x1b[33m', failed: '\x1b[31m' };
+const marks = { done: '✓ Done', attention: '! Needs attention', failed: '× Failed' };
+const safeText = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 600);
+const plain = () => !process.stdout.isTTY || Object.hasOwn(process.env, 'NO_COLOR');
+
+function status(kind, message) {
+  const label = marks[kind];
+  console.log(`${plain() ? label : `${colors[kind]}${label}\x1b[0m`}  ${safeText(message)}`);
+}
+
+function current(message) {
+  const line = safeText(message);
+  const width = line.length + 4;
+  if (plain() || (process.stdout.columns || 80) < width) { console.log(line); return; }
+  console.log(`${colors.active}┌${'─'.repeat(width - 2)}┐\n│ ${line} │\n└${'─'.repeat(width - 2)}┘\x1b[0m`);
+}
+
+function failure(code, message) {
+  return Object.assign(new Error(message), { code, publicOnboardingError: true });
+}
+
+export function showOnboardingError(error, command) {
+  const reason = error.publicOnboardingError ? error.message : 'Could not finish this step. Check the Studio address and local project files.';
+  status('failed', reason);
+  console.log(`Next  osuite ${error.code === 'NOT_CONNECTED' ? 'login' : command}${command === 'demo' ? ' (resume the local sample)' : ''}`);
+}
+
+function statePath(envPath) { return `${envPath}.onboarding.json`; }
+
+function readState(root, envPath) {
+  const raw = readCredentialFile(root, statePath(envPath), { maxBytes: 65536 });
+  if (!raw) return null;
+  try {
+    const state = JSON.parse(raw);
+    if (state?.version === 1 && state.lanes?.sdk && validatedBaseUrl(state.baseUrl) === state.baseUrl) return state;
+  } catch { /* Protected state is never printed. */ }
+  throw failure('STATE', 'The saved setup could not be read. Inspect the protected onboarding state in this project.');
+}
+
+function projectFile(root, relativePath) {
+  const filename = resolveProjectPath(root, relativePath);
+  const stat = fs.statSync(filename, { throwIfNoEntry: false });
+  return stat?.isFile() && stat.size <= 1048576 ? filename : null;
+}
+
+export function detectProjectRuntimes(root) {
+  const has = relative => Boolean(projectFile(root, relative));
+  let pkg;
+  const manifest = projectFile(root, 'package.json');
+  try { if (manifest) pkg = JSON.parse(fs.readFileSync(manifest, 'utf8')); } catch { /* Invalid manifest is not SDK evidence. */ }
+  return {
+    claude: ['CLAUDE.md', '.claude/CLAUDE.md', '.claude/settings.json', '.claude/settings.local.json'].some(has),
+    codex: ['.codex/config.toml', '.codex/hooks.json', '.codex/AGENTS.md'].some(has),
+    sdk: ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].some(key => Object.hasOwn(pkg?.[key] || {}, 'osuite')),
+  };
+}
+
+function requestedHosts(args, detected, sample) {
+  if (sample || args['skip-config']) return [];
+  if (!args.runtimes) return hosts.filter(runtime => detected[runtime]);
+  if (typeof args.runtimes !== 'string') throw failure('OPTIONS', 'Use --runtimes claude,codex or --runtimes sdk.');
+  const wanted = args.runtimes.split(',');
+  if (wanted.some(runtime => !Object.hasOwn(labels, runtime))) throw failure('OPTIONS', 'Use --runtimes claude,codex or --runtimes sdk.');
+  return hosts.filter(runtime => wanted.includes(runtime));
+}
+
+const scopeEnv = { claude: '.claude/.env', codex: '.codex/.env' };
+
+function previewRuntime(root, runtime, lane, sharedDigest) {
+  try {
+    const { files } = buildNodeRuntimeBootstrap(runtime, {}, { projectRoot: root });
+    const entries = Object.entries(files).map(([file, contents]) => ({ contents, ...planProjectFile(root, file, contents) }));
+    const installation = findHookInstallations(root, [runtime], { diagnose: true })[0];
+    const blocked = entries.some(entry => ['error', 'kept'].includes(entry.status) || entry.conflicts?.length)
+      || (installation?.hostEnabled === false && installation?.disabledReasons?.length > 0);
+    const existingEnv = readCredentialFile(root, scopeEnv[runtime], { maxBytes: 65536 });
+    const digest = credentialDigest(existingEnv);
+    const credentialsConflict = digest !== null && digest !== lane?.envDigest && digest !== sharedDigest && !lane?.credential;
+    return { entries, blocked: blocked || credentialsConflict, credentialsConflict };
+  } catch { return { entries: [], blocked: true, unreadable: true }; }
+}
+
+function syncSharedCredential(root, runtime, lane, envPath) {
+  const body = readCredentialFile(root, envPath);
+  const live = readCredentialFile(root, scopeEnv[runtime]);
+  if (live !== null && live !== body && credentialDigest(live) !== lane.envDigest) {
+    throw failure('CREDENTIAL_CONFLICT', 'The project credential changed after review.');
+  }
+  if (body !== live) writeCredentialFile(root, scopeEnv[runtime], body);
+  lane.envDigest = credentialDigest(body);
+}
+
+function writePreview(runtime, preview) {
+  if (!preview) return;
+  if (preview.credentialsConflict) console.log(`     ! ${scopeEnv[runtime]} has existing credentials. Review this runtime's connection before retrying.`);
+  if (preview.unreadable) console.log(`     ! Could not safely read the ${labels[runtime]} project files.`);
+  const entries = preview.entries.filter(entry => ['created', 'merged', 'kept', 'error'].includes(entry.status));
+  const configs = entries.filter(entry => entry.kind || ['kept', 'error'].includes(entry.status));
+  for (const entry of configs) {
+    console.log(`     ${entry.status === 'created' ? '+' : entry.status === 'merged' ? '~' : '!'} ${entry.relativePath}`);
+    for (const hook of entry.added || []) console.log(`       + ${typeof hook === 'string' ? safeText(hook) : hook.event + ' OSuite Hook'}`);
+    for (const hook of entry.migrated || []) console.log(`       ~ ${hook.event} OSuite Hook`);
+    if (entry.conflicts?.length || ['kept', 'error'].includes(entry.status)) console.log('       ! Resolve the existing configuration before applying this runtime.');
+  }
+  const scripts = entries.length - configs.length;
+  if (scripts) console.log(`     + ${scripts} packaged files in .${runtime}/`);
+}
+
+function sdkSteps() {
+  console.log('  SDK wrapper for Node.js');
+  console.log('    1. Install the project dependency with npm install osuite.');
+  console.log(`    2. On Node 24 start with node --env-file=${TERMINAL_ENV_PATH} your-agent.mjs.`);
+  console.log('    3. Import createGovernedTools from osuite/governed-tools. Bind your tool name and arguments to a private journal,');
+  console.log('       then call tools.run(operationId, { name, arguments: args }, ({ arguments: input }) => originalTool(input)).');
+  console.log('       Keep the operation ID across retries. See node_modules/osuite/GOVERNED_TOOLS.md for the config and journal setup.');
+}
+
+async function confirm(prompt, args) {
+  if (args.yes) return true;
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try { return ['', 'y', 'yes'].includes((await terminal.question(`${prompt} [Y/n] `)).trim().toLowerCase()); }
+  finally { terminal.close(); }
+}
+
+async function selectRuntimeChanges(ready, args) {
+  if (args.yes) return ready;
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await terminal.question(`Apply Hook changes? Enter for all, choose ${ready.join(',')} or n to pause: `)).trim().toLowerCase();
+    if (!answer || answer === 'y' || answer === 'yes') return ready;
+    const selected = answer.split(',').map(value => value.trim());
+    return selected.every(runtime => ready.includes(runtime)) ? [...new Set(selected)] : null;
+  } finally { terminal.close(); }
+}
+
+async function waitForApproval(run) {
+  if (plain()) return run();
+  let tick = 0;
+  const frames = ['⠋', '⠙', '⠹', '⠸'];
+  const timer = setInterval(() => process.stdout.write(`\r${colors.active}${frames[tick++ % frames.length]}\x1b[0m Waiting for Studio…`), 140);
+  try { return await run(); }
+  finally { clearInterval(timer); if (tick) process.stdout.write('\r\x1b[2K'); }
+}
+
+function apiFromEnv(root, envPath, deps) {
+  const env = deps.parseEnvBody(readCredentialFile(root, envPath, { maxBytes: 65536 }) || '');
+  if (!validatedBaseUrl(env.OSUITE_BASE_URL) || !env.OSUITE_API_KEY || !env.OSUITE_PRIVATE_KEY_BASE64 || !env.OSUITE_ORG_ID) {
+    throw failure('NOT_CONNECTED', 'Connect this project before recording a test.');
+  }
+  return { baseUrl: env.OSUITE_BASE_URL, orgId: env.OSUITE_ORG_ID, api: createApiClient({
+    baseUrl: env.OSUITE_BASE_URL, apiKey: env.OSUITE_API_KEY,
+    privateKeyBase64: env.OSUITE_PRIVATE_KEY_BASE64, signatureMode: 'required',
+  }, { timeoutMs: 15000 }) };
+}
+
+function testResponse(result, { orgId, actionId, sample }) {
+  const receipt = result.body?.receipt;
+  if (!result.ok || receipt?.action_id !== actionId || receipt.workspace?.id !== orgId || receipt.sample !== sample
+    || typeof receipt.reason !== 'string' || typeof receipt.decision !== 'string') {
+    throw failure('TEST', `Test receipt could not be confirmed${result.status ? ` (HTTP ${result.status})` : ''}. Retry to recover the same action.`);
+  }
+  return receipt;
+}
+
+export async function runOnboardingTest(args, deps, { sample = false } = {}) {
+  const root = process.cwd();
+  const envPath = sample ? demoEnv : TERMINAL_ENV_PATH;
+  const { api, orgId, baseUrl } = apiFromEnv(root, envPath, deps);
+  const pendingPath = `${envPath}.test.json`;
+  const release = acquireCredentialLock(root, pendingPath);
+  try {
+    const saved = readCredentialFile(root, pendingPath, { maxBytes: 4096 });
+    const run = saved ? JSON.parse(saved) : { orgId, baseUrl, actionId: `act_test_${randomUUID()}` };
+    if (run.orgId !== orgId || run.baseUrl !== baseUrl || !/^act_test_[a-f0-9-]{36}$/.test(run.actionId)) {
+      throw failure('TEST_STATE', 'The pending test belongs to a different connection. Inspect the original workspace before retrying.');
+    }
+    if (!saved) writeCredentialFile(root, pendingPath, `${JSON.stringify(run)}\n`);
+    current('3/3  Record test decision');
+    const response = await api.request('POST', endpoint, { operation: 'test', action_id: run.actionId });
+    const receipt = testResponse(response, { orgId, actionId: run.actionId, sample });
+    removeCredentialFile(root, pendingPath);
+    const decision = { allow: 'Allowed', warn: 'Allowed with warnings', block: 'Blocked', require_approval: 'Review required',
+      require_dual_approval: 'Dual review required', simulate_first: 'Simulation required' }[receipt.decision] || 'Recorded';
+    status('done', `Test decision recorded · ${decision}`);
+    console.log(`  Action ID   ${receipt.action_id}`);
+    console.log(`  Workspace   ${safeText(receipt.workspace.name)} (${safeText(orgId)})`);
+    console.log(`  Source      ${sample ? 'Local demo sample' : 'CLI test'}`);
+    console.log(`  Reason      ${safeText(receipt.reason)}`);
+    const query = sample ? '' : `?${new URLSearchParams({ orgId })}`;
+    console.log(`  Studio      ${baseUrl}/decisions/${receipt.action_id}${query}`);
+    console.log(`  Replay      ${baseUrl}/replay/${receipt.action_id}${query}`);
+    return receipt;
+  } finally { release(); }
+}
+
+export function onboardingWelcome() {
+  const root = process.cwd();
+  console.log('OSuite');
+  try {
+    const state = readState(root, TERMINAL_ENV_PATH);
+    if (state?.lanes.sdk.envDigest && state.lanes.sdk.envDigest === credentialDigest(readCredentialFile(root, TERMINAL_ENV_PATH))) {
+      status('done', `Connected to ${state.workspace.name}`);
+      console.log(state.configured ? 'Next  osuite test' : 'Next  osuite login   Resume runtime setup');
+    } else if (state) {
+      status('attention', 'Setup in progress');
+      console.log('Next  osuite login   Resume this project');
+    } else if ([SDK_ENV_PATH, ...Object.values(scopeEnv)].some(file => readCredentialFile(root, file) !== null)) {
+      status('attention', 'Existing runtime credentials found');
+      console.log('Next  osuite login   Set up terminal access for this project');
+    } else {
+      console.log('Connect this project and record your first decision.');
+      console.log('Next  osuite login');
+    }
+  } catch {
+    status('attention', 'Check the saved project connection');
+    console.log('Next  osuite login');
+  }
+  console.log('Help  osuite --help');
+}
+
+async function deliver({ lane, state, envPath, root, args, deps, save, terminal }) {
+  if (lane.envDigest) return;
+  const scope = { baseUrl: state.baseUrl, runtime: lane.runtime, agentId: lane.agentId };
+  const currentBody = () => readCredentialFile(root, envPath, { maxBytes: 65536 });
+  const validateLive = () => {
+    const body = currentBody();
+    if (credentialDigest(body) !== lane.before && !(lane.credential && body === deps.formatEnvBody(lane.credential.env))) {
+      throw failure('CREDENTIAL_CONFLICT', `Existing credentials changed in ${envPath}. Review the file before resuming.`);
+    }
+  };
+  if (!lane.credential) {
+    validateLive();
+    const request = lane.request;
+    const poll = () => deps.pollDeviceConnect({
+      ...scope, deviceCode: request.device_code, pollToken: request.poll_token,
+      intervalMs: 750, timeoutMs: Math.min(600000, Number(args['poll-timeout-ms']) || (terminal ? 600000 : 12000)),
+      protocolVersion: 2, onboarding: true,
+    });
+    const credential = terminal ? await waitForApproval(poll) : await poll();
+    if (!credential) throw failure('WAIT_TIMEOUT', terminal ? 'Timed out at browser approval. The handoff is saved.' : 'Runtime approval is still pending. Resume in the original approval tab.');
+    deps.assertConnectionCredentialScope(credential, scope);
+    if (typeof credential.org_id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(credential.org_id)
+      || (state.workspace?.id && credential.org_id !== state.workspace.id)) throw failure('WORKSPACE', 'Studio approved a different workspace. Check the original authorization.');
+    credential.env.OSUITE_ORG_ID = credential.org_id;
+    lane.credential = credential;
+    save();
+  }
+  deps.assertConnectionCredentialScope(lane.credential, scope);
+  validateLive();
+  if (terminal) console.log('  Browser approved. Confirming the saved connection with Studio…');
+  await deps.finalizeDeviceConnect({ credential: lane.credential, session: lane.request, base_url: state.baseUrl }, null, validateLive);
+  validateLive();
+  const body = deps.formatEnvBody(lane.credential.env);
+  writeCredentialFile(root, envPath, body);
+  lane.envDigest = credentialDigest(body);
+  delete lane.request;
+  delete lane.credential;
+  save();
+}
+
+function handoffLink(session, baseUrl) {
+  const link = new URL(session.verification_uri_complete);
+  if (link.origin !== baseUrl || link.pathname !== '/connect' || link.search !== '?source=login'
+    || link.hash !== `#code=${session.user_code}` || !/^OS-[A-Z0-9]{6}$/.test(session.user_code)) {
+    throw failure('HANDOFF', 'Studio returned an invalid authorization link.');
+  }
+  return link.href;
+}
+
+export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
+  const root = process.cwd();
+  const envPath = sample ? demoEnv : TERMINAL_ENV_PATH;
+  const command = sample ? 'demo' : 'login';
+  const releases = [];
+  try {
+    releases.push(acquireCredentialLock(root, envPath));
+    let state = readState(root, envPath);
+    const baseUrl = validatedBaseUrl(args['base-url'] || state?.baseUrl || (sample ? 'http://127.0.0.1:3000' : deps.baseUrl));
+    if (!baseUrl || new URL(baseUrl).origin !== baseUrl || (sample && !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(baseUrl).hostname))) {
+      throw failure('STUDIO_URL', sample ? 'Demo needs a loopback Studio URL.' : 'Use a Studio HTTPS origin or a loopback HTTP origin.');
+    }
+    if (state && state.baseUrl !== baseUrl) throw failure('STUDIO_CHANGED', 'This project has a saved setup for a different Studio. Resume with its original URL.');
+    const save = () => writeCredentialFile(root, statePath(envPath), `${JSON.stringify(state)}\n`);
+    const detected = sample ? {} : detectProjectRuntimes(root);
+    const wanted = state?.wanted || requestedHosts(args, detected, sample);
+    for (const runtime of wanted) releases.push(acquireCredentialLock(root, scopeEnv[runtime]));
+    if (!state || state.renew) {
+      const primaryEnv = readCredentialFile(root, envPath);
+      const old = state?.lanes.sdk;
+      const before = credentialDigest(primaryEnv);
+      if (primaryEnv !== null && before !== (old?.envDigest || old?.before)) {
+        throw failure('CREDENTIAL_CONFLICT', `A credential already exists in ${envPath}. Restore the setup state or use a clean project.`);
+      }
+      // A coding-only project can use one of its Hook identities for CLI receipts.
+      // This leaves two key slots sufficient for a dual-host starter workspace.
+      const primary = old?.runtime || (!sample && !detected.sdk && !String(args.runtimes || '').split(',').includes('sdk')
+        ? wanted.find(runtime => readCredentialFile(root, scopeEnv[runtime]) === null) : null) || 'sdk';
+      const identity = getInstallationIdentity(root, envPath, primary);
+      const lanes = { sdk: { runtime: primary, agentId: identity.agent_id, before } };
+      const requests = [];
+      for (const runtime of wanted) {
+        if (state?.lanes[runtime]?.envDigest) {
+          lanes[runtime] = state.lanes[runtime];
+          continue;
+        }
+        if (state?.skipped?.includes(runtime)) continue;
+        if (runtime === primary) {
+          lanes[runtime] = { runtime, agentId: identity.agent_id, shared: true };
+          continue;
+        }
+        if (readCredentialFile(root, scopeEnv[runtime]) !== null) continue;
+        const host = getInstallationIdentity(root, scopeEnv[runtime], runtime);
+        requests.push({ runtime, agent_id: host.agent_id, installation_id: host.installation_id });
+        lanes[runtime] = { runtime, agentId: host.agent_id, before: null };
+      }
+      current('1/3  Connect terminal');
+      console.log(`  Project   ${safeText(path.basename(root))}`);
+      console.log(`  Studio    ${baseUrl}`);
+      const session = await deps.startDeviceConnect({ baseUrl, runtime: primary, agentId: identity.agent_id, installationId: identity.installation_id,
+        onboarding: true, sample, requests, expectedOrgId: state?.workspace?.id,
+        previousKey: primaryEnv ? deps.parseEnvBody(primaryEnv).OSUITE_API_KEY : undefined });
+      handoffLink(session, baseUrl);
+      if (session.protocol_version !== 2 || session.sample !== sample || !Array.isArray(session.runtime_requests)) {
+        throw failure('PROTOCOL', 'This Studio does not support the terminal setup protocol.');
+      }
+      for (const request of session.runtime_requests) {
+        if (!hosts.includes(request.runtime) || lanes[request.runtime]?.agentId !== request.agent_id || lanes[request.runtime].request
+          || !request.device_code || !request.poll_token) throw failure('PROTOCOL', 'Studio returned an unexpected runtime binding.');
+        lanes[request.runtime].request = request;
+      }
+      if (requests.some(({ runtime }) => !lanes[runtime].request)) throw failure('PROTOCOL', 'Studio omitted a requested runtime binding.');
+      const { device_code, poll_token } = session;
+      lanes.sdk.request = { device_code, poll_token };
+      state = { version: 1, baseUrl, wanted, sample, lanes, link: handoffLink(session, baseUrl), code: session.user_code,
+        connectionId: session.connection_id, workspace: state?.workspace, skipped: state?.skipped || [] };
+      save();
+    } else if (!state.lanes.sdk.envDigest) current('1/3  Resume terminal connection');
+
+    if (!state.lanes.sdk.envDigest) {
+      console.log(`  Open     ${baseUrl}/connect?source=login`);
+      console.log(`  Device code  ${state.code}`);
+      if (deps.shouldOpenBrowser(args)) deps.openInBrowser(state.link);
+      console.log('  Approve this terminal in Studio. Press Ctrl+C to pause.');
+      try { await deliver({ lane: state.lanes.sdk, state, envPath, root, args, deps, save, terminal: true }); }
+      catch (error) {
+        if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND'].includes(error.code)
+          && (!state.lanes.sdk.credential || error.code === 'DEVICE_CONNECT_EXPIRED')) {
+          state.renew = true;
+          save();
+        }
+        throw error;
+      }
+    }
+
+    if (state.lanes.sdk.envDigest !== credentialDigest(readCredentialFile(root, envPath))) {
+      throw failure('CREDENTIAL_CONFLICT', `Saved credentials changed in ${envPath}. Review them before resuming.`);
+    }
+    const { api, orgId } = apiFromEnv(root, envPath, deps);
+    const connection = await api.request('GET', `${endpoint}?runtimes=1`);
+    if (!connection.ok || connection.body.workspace?.id !== orgId || connection.body.connection_id !== state.connectionId) {
+      if (sample && [401, 403].includes(connection.status)) {
+        removeCredentialFile(root, envPath);
+        removeCredentialFile(root, statePath(envPath));
+        throw failure('DEMO_RESET', 'The local Demo session was reset. Run osuite demo again for a new sample.');
+      }
+      throw failure('CONNECTION_NOT_CONFIRMED', 'Studio could not confirm this saved connection.');
+    }
+    state.workspace = connection.body.workspace;
+    delete state.code;
+    delete state.link;
+    save();
+    status('done', `1/3  Connected to ${state.workspace.name}${sample ? ' · Sample' : ''}`);
+
+    if (!sample) {
+      current('2/3  Configure this project');
+      const primaryHost = state.lanes[state.lanes.sdk.runtime];
+      if (primaryHost?.shared && primaryHost.installed) {
+        syncSharedCredential(root, primaryHost.runtime, primaryHost, envPath);
+        save();
+      }
+      const previews = Object.fromEntries(wanted.filter(runtime => !state.lanes[runtime]?.installed && !state.skipped?.includes(runtime))
+        .map(runtime => [runtime, previewRuntime(root, runtime, state.lanes[runtime], state.lanes[runtime]?.shared ? state.lanes.sdk.envDigest : undefined)]));
+      for (const runtime of [...hosts, 'sdk']) {
+        const selected = runtime === 'sdk' ? detected.sdk || args.runtimes?.includes('sdk') : wanted.includes(runtime);
+        console.log(`  [${selected ? 'x' : ' '}] ${labels[runtime]}${selected && runtime !== 'sdk' ? ' · Add project Hook' : ''}`);
+        writePreview(runtime, previews[runtime]);
+      }
+      const ready = wanted.filter(runtime => previews[runtime] && !previews[runtime].blocked
+        && (state.lanes[runtime]?.request || state.lanes[runtime]?.envDigest || state.lanes[runtime]?.shared));
+      const approvedFor = (runtime, entry) => state.lanes[runtime].approvedPlan?.[entry.relativePath];
+      const alreadyReviewed = ready.filter(runtime => previews[runtime].entries.every(entry => {
+        const previous = approvedFor(runtime, entry);
+        return previous && (previous.before === entry.before || previous.after === entry.before)
+          && (entry.status === 'unchanged' || previous.after === credentialDigest(String(entry.body)));
+      }));
+      const toReview = ready.filter(runtime => !alreadyReviewed.includes(runtime));
+      const selected = toReview.length ? await selectRuntimeChanges(toReview, args) : [];
+      if (selected === null) status('attention', 'Runtime changes are pending. Resume with osuite login or pass --yes after review.');
+      if (selected) {
+        state.skipped = [...new Set([...(state.skipped || []), ...toReview.filter(runtime => !selected.includes(runtime))])];
+        for (const runtime of selected) {
+          state.lanes[runtime].approvedPlan = Object.fromEntries(previews[runtime].entries.map(entry => [entry.relativePath,
+            { before: entry.before, after: entry.status === 'unchanged' ? entry.before : credentialDigest(String(entry.body)) }]));
+        }
+        save();
+      }
+      if (wanted.some(runtime => previews[runtime] && !previews[runtime].blocked && !state.lanes[runtime])) {
+        state.renew = true;
+        save();
+        status('attention', 'Runtime conflict resolved. Run osuite login again to authorize the remaining runtime.');
+      }
+      for (const runtime of [...alreadyReviewed, ...(selected || [])]) {
+        const lane = state.lanes[runtime];
+        try {
+          if (lane.shared) {
+            syncSharedCredential(root, runtime, lane, envPath);
+            save();
+          } else await deliver({ lane, state, envPath: scopeEnv[runtime], root, args, deps, save, terminal: false });
+          for (const entry of previews[runtime].entries) installProjectFile(root, entry.relativePath, entry.contents, { expectedDigest: entry.before });
+          lane.installed = true;
+          save();
+        } catch (error) {
+          if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND', 'RUNTIME_APPROVAL_FAILED'].includes(error.code)) {
+            state.renew = true;
+            save();
+          }
+          status('attention', `${labels[runtime]} setup paused. ${error.publicOnboardingError ? error.message : 'Review the project files and resume with osuite login.'}`);
+        }
+      }
+      for (const runtime of hosts.filter(runtime => wanted.includes(runtime))) {
+        const lane = state.lanes[runtime];
+        const evidence = connection.body.runtimes?.[runtime];
+        console.log(`  ${labels[runtime]}  Files written: ${lane?.installed ? 'yes' : state.skipped?.includes(runtime) ? 'skipped' : 'pending'}  ·  Host loaded: ${evidence?.host_loaded ? 'yes' : 'unconfirmed'}  ·  Test action: ${evidence?.action_recorded ? 'recorded' : 'pending'}`);
+        if (lane?.installed && runtime === 'codex') console.log('     Open Codex in this project and review the OSuite entries in /hooks to confirm host trust.');
+        if (lane?.installed && !evidence?.action_recorded) console.log(`     After opening ${labels[runtime]} here, ask it to run a read-only project command such as git status.`);
+      }
+      if (detected.sdk || wanted.length === 0 || args.runtimes?.includes('sdk')) sdkSteps();
+      if (state.lanes.sdk.runtime === 'sdk') console.log(`  SDK  Files written: credential saved  ·  Wrapper: ${connection.body.runtimes?.sdk?.action_recorded ? 'verified by a recorded action' : 'awaiting an application action'}`);
+    }
+
+    if (sample || wanted.every(runtime => state.lanes[runtime]?.installed || state.skipped?.includes(runtime))) {
+      if (!connection.body.configured) {
+        const progress = await api.request('POST', endpoint, { operation: 'configured' });
+        if (!progress.ok || !progress.body.configured) throw failure('CONFIGURED', 'Studio could not confirm runtime setup. Resume this project to retry.');
+      }
+      state.configured = true;
+      save();
+      status('done', '2/3  Runtime setup recorded');
+    } else status('attention', '2/3  Some project runtime changes still need attention. Resume with osuite login.');
+
+    if (sample || args.test || (!args['no-test'] && await confirm('Run test now?', { yes: false }))) await runOnboardingTest(args, deps, { sample });
+    else console.log(`Next  osuite ${command === 'demo' ? 'demo' : 'test'}`);
+  } finally { releases.reverse().forEach(release => release()); }
+}

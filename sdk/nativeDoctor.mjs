@@ -1,6 +1,6 @@
 import { createPrivateKey } from 'node:crypto';
 import { inspectCredentialFile, readCredentialFile } from './credentials.js';
-import { MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH, parseInstallationIdentity, readMcpMigration } from './installationIdentity.js';
+import { MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH, TERMINAL_ENV_PATH, parseInstallationIdentity, readMcpMigration } from './installationIdentity.js';
 import { loadRuntimeConfig } from './runtime/config.mjs';
 import { createApiClient, safeId, validatedBaseUrl } from './runtime/protocol.mjs';
 import { resolveRemotePosture } from './runtime/posture.mjs';
@@ -26,8 +26,10 @@ function parse(raw) {
 
 export function loadNativeDoctorConfig({ projectRoot = process.cwd(), runtime, shellEnv = process.env }) {
   if (!['sdk', 'mcp'].includes(runtime)) fail('INVALID_RUNTIME_OPTIONS');
-  const envPath = runtime === 'mcp' ? MCP_ENV_PATH : SDK_ENV_PATH;
   try {
+    const legacy = runtime === 'sdk' ? inspectCredentialFile(projectRoot, SDK_ENV_PATH) : null;
+    const envPath = runtime === 'mcp' ? MCP_ENV_PATH : !legacy.safe || legacy.exists
+      || !inspectCredentialFile(projectRoot, TERMINAL_ENV_PATH).exists ? SDK_ENV_PATH : TERMINAL_ENV_PATH;
     const files = [envPath, `${envPath}.identity.json`, `${envPath}.connect.json`, `${envPath}.connect.lock`, MCP_MIGRATION_PATH];
     const checks = files.map(file => inspectCredentialFile(projectRoot, file));
     if (checks.some(check => !check.safe)) fail('UNSAFE_CREDENTIALS');

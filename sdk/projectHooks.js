@@ -535,9 +535,10 @@ function writeFile(absolute, body) {
  * Install one bootstrap file. Settings files are merged; OSuite's own files
  * are created, left alone when identical, and replaced only with --force.
  */
-export function installProjectFile(projectRoot, relativePath, body, { force = false } = {}) {
+export function planProjectFile(projectRoot, relativePath, body, { force = false } = {}) {
   const absolute = resolveProjectPath(projectRoot, relativePath);
   const existing = readIfExists(absolute);
+  const before = existing === null ? null : crypto.createHash('sha256').update(existing).digest('hex');
   const kind = MERGED_FILES[relativePath];
 
   if (kind) {
@@ -548,21 +549,40 @@ export function installProjectFile(projectRoot, relativePath, body, { force = fa
     } catch (error) {
       merge = { status: 'error', error: `OSuite template could not be read (${error.message})` };
     }
-    if (merge.status === 'created' || merge.status === 'merged') writeFile(absolute, merge.body);
-    const { body: _body, ...report } = merge;
-    return { relativePath, kind, ...report };
+    return { relativePath, kind, before, ...merge };
   }
 
   if (existing === null) {
-    writeFile(absolute, body);
-    return { relativePath, status: 'created' };
+    return { relativePath, before, body, status: 'created' };
   }
-  if (existing === String(body ?? '')) return { relativePath, status: 'unchanged' };
+  if (existing === String(body ?? '')) return { relativePath, before, status: 'unchanged' };
   if (force) {
-    writeFile(absolute, body);
-    return { relativePath, status: 'replaced' };
+    return { relativePath, before, body, status: 'replaced' };
   }
-  return { relativePath, status: 'kept' };
+  return { relativePath, before, status: 'kept' };
+}
+
+export function installProjectFile(projectRoot, relativePath, body, options = {}) {
+  const { before, body: proposed, ...report } = planProjectFile(projectRoot, relativePath, body, options);
+  const reviewed = Object.hasOwn(options, 'expectedDigest');
+  if (reviewed && before !== options.expectedDigest) {
+    throw new Error(`Project file changed after the preview: ${relativePath}`);
+  }
+  if (!['created', 'merged', 'replaced'].includes(report.status)) return report;
+  const absolute = resolveProjectPath(projectRoot, relativePath);
+  if (!reviewed) { writeFile(absolute, proposed); return report; }
+
+  // Interruptions during a reviewed install must leave complete files.
+  const temporary = path.join(path.dirname(absolute), `.osuite-hook-${crypto.randomUUID()}.tmp`);
+  fs.mkdirSync(path.dirname(absolute), { recursive: true });
+  try {
+    const mode = fs.statSync(absolute, { throwIfNoEntry: false })?.mode ?? 0o644;
+    fs.writeFileSync(temporary, proposed, { flag: 'wx', mode });
+    if (resolveProjectPath(projectRoot, relativePath) !== absolute
+      || planProjectFile(projectRoot, relativePath, body, options).before !== before) throw new Error(`Project file changed during installation: ${relativePath}`);
+    fs.renameSync(temporary, absolute);
+  } finally { fs.rmSync(temporary, { force: true }); }
+  return report;
 }
 
 export function installBlockers(results = []) {

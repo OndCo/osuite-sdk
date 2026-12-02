@@ -10,10 +10,11 @@ import { runTryFlow } from './tryFlow.js';
 import { runDoctorWithMeasurement } from './activationMetrics.js';
 import { auditCodexTrust, codexExecArguments, inspectCodexTrust } from './codexTrust.mjs';
 import { runCodexExec } from './codexExec.mjs';
+import { onboardingWelcome, runOnboardingLogin, runOnboardingTest, showOnboardingError } from './onboardingCli.js';
 import {
   credentialDigest, getInstallationIdentity, migrateMcpInstallation, parseInstallationIdentity,
   readInstallationBundle, readInstallationIdentity, readMcpMigration,
-  MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH,
+  MCP_ENV_PATH, MCP_MIGRATION_PATH, SDK_ENV_PATH, TERMINAL_ENV_PATH,
 } from './installationIdentity.js';
 import {
   CREDENTIAL_PATHS, acquireCredentialLock, inspectCredentialFile,
@@ -59,7 +60,7 @@ const GIT_OBSERVATION_RISKS = {
 const PUBLIC_FILE_HOST_HINTS = ['transfer.sh', 'file.io', 'tmpfiles.org', '0x0.st', 'ufile.io', 'gofile.io', 'wetransfer.com'];
 const SECURITY_CONTROL_WEAKENING_RE = /(\bspctl\b[\s\S]*(--master-disable|--global-disable|--disable)|\bcsrutil\b[\s\S]*\bdisable\b|Set-MpPreference[\s\S]*Disable(?:RealtimeMonitoring|BehaviorMonitoring|IOAVProtection)[\s\S]*(true|\$true|1)|netsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off|\bsystemctl\b[\s\S]*\b(stop|disable|mask)\b[\s\S]*(auditd|falcon|crowdstrike|osquery|defender|mdatp|sentinel|carbonblack|firewalld|ufw)|\bufw\b[\s\S]*\bdisable\b)/i;
 const DEFAULT_BASE_URL = 'https://studio.osuite.ai';
-const CLI_CREDENTIAL_PATHS = [...CREDENTIAL_PATHS, MCP_ENV_PATH];
+const CLI_CREDENTIAL_PATHS = [...CREDENTIAL_PATHS, MCP_ENV_PATH, TERMINAL_ENV_PATH];
 const PROJECT_BOOTSTRAPS = {
   codex: {
     label: 'Codex hook runtime',
@@ -112,7 +113,7 @@ const RUNTIME_COVERAGE_TIERS = [
 ];
 
 function useColor() {
-  return !process.env.NO_COLOR && process.stdout.isTTY !== false;
+  return !Object.hasOwn(process.env, 'NO_COLOR') && process.stdout.isTTY === true;
 }
 
 function c(value, color) {
@@ -139,7 +140,7 @@ function parseEnvBody(body = '') {
 
 function loadProjectEnvironment() {
   // Enrollment selects one whole runtime bundle, never a merged global env.
-  if (['connect', 'codex'].includes(process.argv[2]) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
+  if (!process.argv[2] || ['connect', 'codex', 'login', 'test', 'demo'].includes(process.argv[2]) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
   for (const relativePath of [...CLI_CREDENTIAL_PATHS, '.env']) {
     let body;
     try { body = readCredentialFile(process.cwd(), relativePath, { maxBytes: 65536 }); }
@@ -151,7 +152,7 @@ function loadProjectEnvironment() {
 }
 
 function parseArgs(argv) {
-  const [command = 'help', ...rest] = argv;
+  const [command = '', ...rest] = argv;
   const args = { _: [] };
   for (let index = 0; index < rest.length; index += 1) {
     const token = rest[index];
@@ -375,12 +376,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postJson(url, body) {
+async function postJson(url, body, timeoutMs = 15000) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body || {}),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(timeoutMs),
     redirect: 'error',
   });
   const text = await response.text();
@@ -395,7 +396,7 @@ async function postJson(url, body) {
   return { response, payload };
 }
 
-async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId }) {
+async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId, onboarding, sample, requests, expectedOrgId }) {
   const { response, payload } = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/start`, {
     runtime,
     agent_id: agentId,
@@ -404,8 +405,17 @@ async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, inst
     protocol_version: 2,
     client_version: pkg.version,
     ...(previousKey ? { previous_key: previousKey } : {}),
+    ...(onboarding ? { onboarding: true, sample_only: Boolean(sample), runtime_requests: requests || [] } : {}),
+    ...(expectedOrgId ? { expected_org_id: expectedOrgId } : {}),
   });
   if (!response.ok) {
+    if (onboarding) {
+      const reasons = {
+        DEVICE_CONNECT_V2_DISABLED: 'Studio has not enabled terminal enrollment. Check Setup Status or ask your workspace administrator.',
+        LOCAL_DEMO_REQUIRED: 'Use osuite demo with a loopback Studio running in local Demo mode.',
+      };
+      throw Object.assign(new Error(reasons[payload.code] || `Could not start terminal enrollment (HTTP ${response.status}).`), { publicOnboardingError: true });
+    }
     throw new Error(payload.error || `Unable to start browser handoff: HTTP ${response.status}`);
   }
   if (!payload.device_code || !payload.poll_token || !payload.user_code) {
@@ -441,7 +451,7 @@ function openInBrowser(url) {
   }
 }
 
-async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, intervalMs, protocolVersion = 1 }) {
+async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, intervalMs, protocolVersion = 1, onboarding = false }) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
     let result;
@@ -449,7 +459,7 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
       result = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/poll`, {
         device_code: deviceCode,
         poll_token: pollToken,
-      });
+      }, onboarding ? Math.max(1, Math.min(15000, deadline - Date.now())) : 15000);
     } catch (error) {
       if (protocolVersion !== 2) throw error;
       await sleep(Math.max(10, intervalMs));
@@ -473,14 +483,19 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
       continue;
     }
     if (response.status === 410 || payload.status === 'expired') {
-      const error = new Error('The connect code expired before it was approved. Run osuite connect again for a new code.');
+      const error = new Error(onboarding ? 'The device code expired. Run the same command to get a new code.' : 'The connect code expired before it was approved. Run osuite connect again for a new code.');
       error.code = 'DEVICE_CONNECT_EXPIRED';
+      error.publicOnboardingError = onboarding;
       throw error;
+    }
+    if (onboarding && payload.status === 'declined') {
+      throw Object.assign(new Error('Studio could not reserve credentials for this runtime. Check the workspace API key limit.'), { code: 'RUNTIME_APPROVAL_FAILED', publicOnboardingError: true });
     }
     if (response.status === 409 || payload.status === 'consumed') {
       throw new Error(payload.error || 'Browser handoff was already consumed.');
     }
     if (response.status === 404) {
+      if (onboarding) throw Object.assign(new Error('Studio could not find the saved handoff. Rerun to request a new device code.'), { code: 'DEVICE_CONNECT_NOT_FOUND', publicOnboardingError: true });
       throw new Error('Browser handoff was not found. Run osuite connect again.');
     }
     throw new Error(payload.error || `Unable to finish browser handoff: HTTP ${response.status}`);
@@ -507,15 +522,16 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
         throw new Error('Studio did not confirm this saved connection. The recovery journal was left unchanged; retry the same osuite connect command.');
       }
       if (!result.payload.active) {
-        removeCredentialFile(process.cwd(), journalPath);
+        if (journalPath) removeCredentialFile(process.cwd(), journalPath);
         throw new Error('Saved connection was superseded or revoked. It was not installed over the current credentials. Run osuite connect again for a fresh connection.');
       }
       return;
     }
     if (result && result.response.status < 500) {
       if (result.response.status === 410) {
-        removeCredentialFile(process.cwd(), journalPath);
-        throw new Error('Saved connection expired before finalization. Existing credentials were not changed; run osuite connect again.');
+        if (journalPath) removeCredentialFile(process.cwd(), journalPath);
+        throw Object.assign(new Error(journalPath ? 'Saved connection expired before finalization. Existing credentials were not changed; run osuite connect again.'
+          : 'The saved approval expired before confirmation. Rerun to obtain a new device code.'), { code: 'DEVICE_CONNECT_EXPIRED', publicOnboardingError: !journalPath });
       }
       throw new Error(`Connection was not finalized (HTTP ${result.response.status}). The recovery journal is saved; rerun the same osuite connect command to resume.`);
     }
@@ -765,6 +781,9 @@ function printHelp() {
   write(c(`OSuite CLI v${pkg.version}`, ANSI.dim));
   write('');
   write(c('Useful commands', ANSI.bold));
+  write('  osuite login [--no-browser]           Connect this project and configure detected runtimes');
+  write('  osuite test                          Record a test decision in the connected workspace');
+  write('  osuite demo [--base-url URL]          Record a labeled sample in a loopback Demo Studio');
   write('  osuite doctor                         Check connection, then run the project hook with a sample call');
   write('  osuite doctor --runtime sdk|mcp        Check only that native connection; never run project hooks');
   write('  osuite doctor --controlled-transfers  Read strict profile capabilities only (Node 24; --runtime sdk|mcp)');
@@ -1868,6 +1887,7 @@ async function main() {
   const { command, args } = parseArgs(process.argv.slice(2));
 
   if (command === 'codex') return managedCodexExec(process.argv.slice(3));
+  if (!command) return onboardingWelcome();
   if (['help', '--help', '-h'].includes(command)) return printHelp();
   if (['version', '--version', '-v'].includes(command)) return write(pkg.version);
   if (CONTROLLED_TRANSFER_CLI) return controlledTransferCommand(command, args);
@@ -1913,6 +1933,25 @@ async function main() {
   if (command === 'external') return external(args);
   if (command === 'connect') return connect(args._[0] || 'auto', args);
   if (command === 'init') return init(args._[0] || 'generic', args);
+  if (['login', 'test', 'demo'].includes(command)) {
+    if (args.help || args._.includes('-h')) return printHelp();
+    const sample = command === 'demo';
+    const deps = { startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
+      parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
+    const onInterrupt = () => {
+      write(`\nSetup paused. Run osuite ${command} again to resume.`);
+      process.exit(130);
+    };
+    process.once('SIGINT', onInterrupt);
+    try {
+      if (command === 'test') await runOnboardingTest(args, deps);
+      else await runOnboardingLogin(args, deps, { sample });
+    } catch (error) {
+      showOnboardingError(error, command);
+      process.exitCode = 1;
+    } finally { process.removeListener('SIGINT', onInterrupt); }
+    return;
+  }
 
   write(`Unknown command: ${command}`);
   write('');

@@ -6,6 +6,7 @@ import { prepareCredentialFile, readCredentialFile, removeCredentialFile, writeC
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PREFIX = { codex: 'codex-runtime', claude: 'claude-code-runtime', cursor: 'cursor-runtime', mcp: 'mcp-runtime', sdk: 'sdk-runtime' };
 export const SDK_ENV_PATH = '.osuite/.env';
+export const TERMINAL_ENV_PATH = '.osuite/terminal/.env';
 export const MCP_ENV_PATH = '.osuite/mcp/.env';
 export const MCP_MIGRATION_PATH = '.osuite/.env.migrate-mcp.json';
 const BUNDLE_FILES = { env: '', identity: '.identity.json', journal: '.connect.json' };

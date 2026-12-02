@@ -23,6 +23,29 @@ npm install osuite
 
 ### Connect And Verify
 
+With Studio's acknowledged terminal enrollment enabled, start from your project directory.
+
+```bash
+osuite login
+osuite test
+```
+
+Use `osuite login --no-browser` to enter the displayed code in Studio from another device.
+Run the same command after a timeout or interruption to resume. Project markers
+preselect Claude Code and Codex. Use `--runtimes claude,codex` to specify the
+hosts directly, or `--runtimes sdk` for an SDK-only project. For piped runs,
+`--yes` applies the previewed changes and `--test` records the initial test.
+Codex still requires you to review project Hook trust in `/hooks`.
+
+The project SDK can load its signed credentials from `.osuite/terminal/.env`.
+Follow [Native Tool Compatibility](GOVERNED_TOOLS.md) to wrap your tool callback
+and verify the application path. `osuite test` records a policy evaluation for
+a fixed test action without running the callback.
+
+For an isolated sample, start `npm run demo -- --serve` in a Studio checkout
+and run `osuite demo` from your terminal. Demo data belongs to that loopback
+Studio process.
+
 For a checked-out SDK source tree, run from the project you want to connect:
 
 ```bash
