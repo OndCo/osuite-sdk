@@ -101,7 +101,8 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
           clearTimeout(timer);
           timer = setTimeout(() => controller.abort(), Math.max(1, totalMs - elapsed));
         }
-        if (status < 200 || status >= 300) {
+        const ok = status >= 200 && status < 300;
+        if (!ok && !(status === 403 && options.readForbiddenBody === true)) {
           const retryAfter = response.headers?.get('retry-after');
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || '') && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           await response.body?.cancel();
@@ -129,7 +130,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
           return { ok: false, status, error: 'timeout' };
         }
         if (!isObject(parsed)) return { ok: false, status, error: 'invalid_response' };
-        return { ok: true, status, body: parsed };
+        return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: 'http_error' };
       } catch (error) {
         return { ok: false, status, error: status ? 'invalid_response' : controller.signal.aborted ? 'timeout'
           : transientTransport(error) ? 'transport_failure' : 'request_failed' };

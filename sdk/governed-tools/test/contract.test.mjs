@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { canonicalJson, sha256 } from '../../runtime/protocol.mjs';
 
 const moduleUrl = new URL('../contract.mjs', import.meta.url);
 async function contract() {
@@ -94,6 +95,20 @@ test('persisted record contains commitments rather than private arguments or des
   assert.equal(JSON.stringify(input.record).includes(secret), false);
   assert.equal(JSON.stringify(input.record).includes('Append a ledger record'), false);
   assert.equal(JSON.parse(input.context.input_summary).osuite_native_call.input_digest, input.record.inputDigest);
+});
+
+test('binds a nested business key without retaining its native value', async () => {
+  const { makeInvocation } = await contract();
+  const name = 'ledger.append';
+  const call = { name, arguments: { wire: { amount_cents: 4999, request_id: 'native-business-identifier' } } };
+  const result = makeInvocation({ config, namespace: 'billing', operationId: 'append-amount', params: call,
+    bindings: { [name]: { revision: 'v1', describe: () => ({ action_type: 'api', declared_goal: 'Append a ledger record' }),
+      amount: { currency: 'USD', unit: 'minor', path: ['wire', 'amount_cents'] }, businessKey: { path: ['wire', 'request_id'] } } } });
+  assert.deepEqual(result.context.native_amount.business_key, {
+    path: ['wire', 'request_id'], value_digest: sha256(canonicalJson(call.arguments.wire.request_id)),
+  });
+  assert.equal(result.context.native_amount.value, 4999);
+  assert.equal(JSON.stringify(result.context).includes(call.arguments.wire.request_id), false);
 });
 
 async function storedInvocation() {

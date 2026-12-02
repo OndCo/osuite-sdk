@@ -5,6 +5,7 @@ import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/postur
 import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
 import { matchesStoredAction, reject } from './contract.mjs';
+import { nativeAmountIssue } from './amount.mjs';
 
 const receiptWindow = Object.freeze({ headersTimeoutMs: 2500, timeoutMs: 5000 });
 
@@ -107,12 +108,27 @@ export function createStudioAuthority(config, journalPath) {
           if (aborted()) reject('ABORTED');
           const registering = method === 'POST' && endpoint === '/api/actions';
           if (registering) { claim(); requestStartedAt = performance.now(); }
-          const response = await api.request(method, endpoint, body, registering ? receiptWindow : options);
-          if (endpoint === '/api/guard' && !response.ok) {
-            reject(response.status === 403 && invocation.context.business_authority_assertion ? 'DELEGATION_REJECTED' : 'CURRENT_AUTHORITY_UNAVAILABLE',
-              null, failureDetails('guard', response));
+          const guardRequest = endpoint === '/api/guard';
+          const response = await api.request(method, endpoint, body, {
+            ...(registering ? receiptWindow : options), readForbiddenBody: registering || guardRequest,
+          });
+          if (guardRequest) {
+            const issue = nativeAmountIssue(response.body?.code) || nativeAmountIssue(invocation.context.native_amount_issue);
+            if (issue && (!response.ok || invocation.context.native_amount_issue)) {
+              reject(issue.code, null, { ...failureDetails('guard', response), cause: issue.code,
+                ...(issue.code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? { retrySameOperation: true } : {}) });
+            }
+            if (!response.ok) {
+              reject(response.status === 403 && invocation.context.business_authority_assertion ? 'DELEGATION_REJECTED' : 'CURRENT_AUTHORITY_UNAVAILABLE',
+                null, failureDetails('guard', response));
+            }
           }
           if (registering) {
+            if (response.status === 403 && response.body?.decision?.decision === 'block'
+                && response.body.action?.status === 'blocked' && matchesStoredAction(response.body, record, config)) {
+              const code = nativeAmountIssue(response.body.decision.code)?.code || 'POLICY_DENIED';
+              if (settle('denied')) reject(code, null, { ...failureDetails('action_registration', response), cause: code });
+            }
             if (!response.ok || !matchesStoredAction(response.body, record, config)
                 || !cavaFingerprint(response.body)) {
               settle(phase === 'redeeming' ? 'uncertain_redemption' : 'uncertain_request');
@@ -132,8 +148,10 @@ export function createStudioAuthority(config, journalPath) {
       if (result.authorized) return { phase, dispatchDeadline: requestStartedAt + receiptWindow.timeoutMs, response: result.response,
         ruleExpiresAt: result.ruleRolloutBinding?.expires_at ?? null };
       if (result.reason === 'policy_block') {
+        const issue = nativeAmountIssue(result.response?.code);
+        if (issue?.code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE') reject(issue.code, null, { phase: 'guard', retrySameOperation: true });
         if (!claimed) claim();
-        settle('denied'); reject('POLICY_DENIED');
+        settle('denied'); reject(issue?.code || 'POLICY_DENIED');
       }
       if (result.decision === 'require_approval' && result.response?.action?.status === 'pending_approval') {
         if (!settle('held', { fingerprint: cavaFingerprint(result.response) })) reject('OUTCOME_UNKNOWN');

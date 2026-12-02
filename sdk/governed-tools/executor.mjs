@@ -7,7 +7,6 @@ import { OperationJournal } from './journal.mjs';
 import { createStudioAuthority } from './authority.mjs';
 import { GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
-import { validUsdMapping } from './amount.mjs';
 import { ownerReceiptKey, verifyOwnerReceipt } from './owner-receipt.mjs';
 
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
@@ -60,9 +59,13 @@ function registrySnapshot(bindings) {
         || typeof fields.describe.value !== 'function' || types.isProxy(fields.describe.value)) reject('INVALID_MAPPING');
     let amount;
     if (fields.amount) {
-      if (!Object.hasOwn(fields.amount, 'value')) reject('INVALID_MAPPING');
-      try { amount = jsonSnapshot(fields.amount.value, 1024); } catch { reject('INVALID_MAPPING'); }
-      if (!validUsdMapping(amount)) reject('INVALID_MAPPING');
+      if (!Object.hasOwn(fields.amount, 'value')) reject('NATIVE_AMOUNT_UNSUPPORTED');
+      try { amount = jsonSnapshot(fields.amount.value, 1024); } catch { reject('NATIVE_AMOUNT_UNSUPPORTED'); }
+    }
+    let businessKey;
+    if (fields.businessKey) {
+      if (!Object.hasOwn(fields.businessKey, 'value')) reject('NATIVE_AMOUNT_KEY_INVALID');
+      try { businessKey = jsonSnapshot(fields.businessKey.value, 1024); } catch { reject('NATIVE_AMOUNT_KEY_INVALID'); }
     }
     const receipt = fields.ownerReceipt;
     const delegation = fields.delegation?.value;
@@ -81,7 +84,7 @@ function registrySnapshot(bindings) {
       ownerReceipt = Object.freeze({ resource: Object.freeze({ resource_id: resourceId, key_id: signer.id }), publicKey, query });
     }
     Object.defineProperty(result, name, { value: Object.freeze({ revision: fields.revision.value,
-      describe: fields.describe.value, amount, ownerReceipt, delegation, recovery: recoveryAdapter(fields.recovery) }), enumerable: true });
+      describe: fields.describe.value, amount, businessKey, ownerReceipt, delegation, recovery: recoveryAdapter(fields.recovery) }), enumerable: true });
   }
   return Object.freeze(result);
 }

@@ -286,14 +286,14 @@
       "source": "scripts/sdk-release/template/package-lock.json",
       "size": 53252,
       "mode": 420,
-      "sha256": "536b9e72731d2955a55aacdb7ad5f0c7249f8f6e84270dc08dbfe2b5f0e90731"
+      "sha256": "543ac51ee2c31ebdc1feb2cfa23a1044a96c9cb0911280ab330a12913049b815"
     },
     {
       "path": "package.json",
       "source": "scripts/sdk-release/template/package.json",
       "size": 1363,
       "mode": 420,
-      "sha256": "a0684d5525e81ab410c9f9ee6fc95adf75f94242ab236a61c2ca880d95b7e9b5"
+      "sha256": "ccb99d62665972303fed206c598a0594a93b91b038d5576701d6196ea409e840"
     },
     {
       "path": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",
@@ -480,9 +480,9 @@
     {
       "path": "sdk/GOVERNED_TOOLS.md",
       "source": "sdk/GOVERNED_TOOLS.md",
-      "size": 20202,
+      "size": 21992,
       "mode": 420,
-      "sha256": "a93560b278b4c7f0525ad40ee23a20f6432f15b0a47ad0ecf293f085841c0fd7"
+      "sha256": "075b849aa5cefc5ed3a45bee13698bfca33d46e20686e47f19a37a869bbe7606"
     },
     {
       "path": "sdk/LICENSE",
@@ -683,23 +683,23 @@
     {
       "path": "sdk/governed-tools/amount.mjs",
       "source": "sdk/governed-tools/amount.mjs",
-      "size": 1064,
+      "size": 3051,
       "mode": 420,
-      "sha256": "74591fb682ce8b9e405892255deca48211fde89cfb1fd5efe85d19de7d991bae"
+      "sha256": "6ffc30a04f811fbb58f590fd15dcd7b30b9835f1a221663976458a432fced87f"
     },
     {
       "path": "sdk/governed-tools/authority.mjs",
       "source": "sdk/governed-tools/authority.mjs",
-      "size": 10433,
+      "size": 11739,
       "mode": 420,
-      "sha256": "f515b56bdffe4a9aff4fd2637093986e85f48afd0988c9c7464a38c7f24959cb"
+      "sha256": "d43df42e95feb18e2536a7c1edd9f2a55b2a6a61c0db30d97797aaf3ada8bdbc"
     },
     {
       "path": "sdk/governed-tools/contract.mjs",
       "source": "sdk/governed-tools/contract.mjs",
-      "size": 15065,
+      "size": 16477,
       "mode": 420,
-      "sha256": "8dd965031a991ac6d952ef7f0fda693c35fd4c5d806b7d985ba402f8104bd54e"
+      "sha256": "20dd2e44fd4bde36c106456d941ca23bb8c5fc0109e23074daf9ca97018bd4b7"
     },
     {
       "path": "sdk/governed-tools/examples/native-client.mjs",
@@ -711,9 +711,9 @@
     {
       "path": "sdk/governed-tools/executor.mjs",
       "source": "sdk/governed-tools/executor.mjs",
-      "size": 22577,
+      "size": 22769,
       "mode": 420,
-      "sha256": "d3eab92e80236314053e5b66084f1909ebcd64e89906d0d1897cb2a37691c8f1"
+      "sha256": "d17e1d6b4ec89c4ce2c55ac997f587f2ba455e8a03d4f92e7ef535d97d43d923"
     },
     {
       "path": "sdk/governed-tools/journal.mjs",
@@ -753,16 +753,16 @@
     {
       "path": "sdk/governed-tools/test/contract.test.mjs",
       "source": "sdk/governed-tools/test/contract.test.mjs",
-      "size": 10793,
+      "size": 11838,
       "mode": 420,
-      "sha256": "0c5f2ce546dc556627dfa45e0331edf9efbe62cf5b3a863bf087dd47bc8875c4"
+      "sha256": "082fcb914b2abd34bbd852b72aec972008d682f4c72569ae3c5e25f9f247b5a6"
     },
     {
       "path": "sdk/governed-tools/test/executor.test.mjs",
       "source": "sdk/governed-tools/test/executor.test.mjs",
-      "size": 23308,
+      "size": 24555,
       "mode": 420,
-      "sha256": "52afccb3a24b74b94bbc42ce9b54aee806872d509a56a84d51892e2440003369"
+      "sha256": "3b76359645b857ecc11a129a9b6bf6173a8b7d8dd701dcde447648f9527e4705"
     },
     {
       "path": "sdk/governed-tools/test/journal.test.mjs",
@@ -837,9 +837,9 @@
     {
       "path": "sdk/governed-tools/test/studio.fixture.mjs",
       "source": "sdk/governed-tools/test/studio.fixture.mjs",
-      "size": 7945,
+      "size": 8018,
       "mode": 420,
-      "sha256": "d551208a9c3e6e8d992108d2cb1ce43194617edfc6be53a6ff33ef5589ae828b"
+      "sha256": "cce7e3124a1e0077fe84d68fa091299cbb3bddd3a1f4833f0ed52057ca98b3ec"
     },
     {
       "path": "sdk/index.cjs",
@@ -909,7 +909,7 @@
       "source": "sdk/package.json",
       "size": 2088,
       "mode": 420,
-      "sha256": "616a876b9f4ec2bc1d7a895c8d41b837246c03ddb9222f3da13137166f173d0f"
+      "sha256": "125e5ac032105fa333dbf846c0155767eff854b01e8ff4a278d154a73f79f72c"
     },
     {
       "path": "sdk/projectHooks.js",
@@ -1005,9 +1005,9 @@
     {
       "path": "sdk/runtime/protocol.mjs",
       "source": "sdk/runtime/protocol.mjs",
-      "size": 7468,
+      "size": 7602,
       "mode": 420,
-      "sha256": "7882306262e5e6214b0938346f8479560e75ad394344a660e2950ecd42ecd73a"
+      "sha256": "894dae5abe3e358e574d6ab7f207393f346e8730088c6b1c93a7578173225525"
     },
     {
       "path": "sdk/runtime/shell.mjs",

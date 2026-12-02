@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
-import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, usdMinorToMajor, validUsdMapping } from './amount.mjs';
+import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, nativeAmountIssue, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
 
 export const CALL_SCHEMA = 'osuite.native_tool_call.v1';
 export const COVERAGE = 'wrapped-call-only';
@@ -21,6 +21,11 @@ const recoveryMessages = Object.freeze({
 });
 
 function recoveryGuidance(code, state, details) {
+  const amountIssue = nativeAmountIssue(code);
+  if (amountIssue) {
+    return Object.freeze({ nextStep: code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? 'retry_same_operation' : 'inspect_configuration',
+      preserveOperationId: true, message: `${amountIssue.reason} ${amountIssue.configuration_hint}` });
+  }
   let nextStep;
   if (code === 'ALREADY_COMPLETED' || (state === 'completed' && code !== 'BINDING_MISMATCH')) nextStep = 'read_business_result';
   else if (['OUTCOME_UNKNOWN', 'UNCERTAIN', 'BINDING_MISMATCH', 'CONFLICT'].includes(code)) nextStep = 'reconcile_without_resend';
@@ -47,7 +52,8 @@ export class GovernedToolError extends Error {
     this.status = status === null ? null : Object.freeze({ ...status, recovery });
     this.retryAutomatically = false;
     this.recovery = recovery;
-    if (details) this.details = Object.freeze({ ...details });
+    const hint = nativeAmountIssue(code)?.configuration_hint;
+    if (details || hint) this.details = Object.freeze({ ...details, ...(hint ? { configurationHint: hint } : {}) });
   }
 }
 export function reject(code, status, details) { throw new GovernedToolError(code, status, details); }
@@ -125,22 +131,34 @@ function describe(binding, args) {
   return value;
 }
 
+function readOwnPath(input, path) {
+  return path.reduce((object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined, input);
+}
+
 function nativeAmount(binding, native, description, inputDigest) {
-  if (!binding.amount) return null;
-  if (!validUsdMapping(binding.amount)) reject('INVALID_MAPPING');
-  let owner = native.arguments;
-  for (const key of binding.amount.path.slice(0, -1)) {
-    owner = owner && Object.hasOwn(owner, key) ? owner[key] : null;
-  }
-  const field = binding.amount.path.at(-1);
-  const value = owner && Object.hasOwn(owner, field) ? owner[field] : null;
+  if (binding.amount === undefined) return {};
+  if (!validUsdMapping(binding.amount)) return { issue: 'NATIVE_AMOUNT_UNSUPPORTED' };
+  const { path } = binding.amount;
+  const owner = readOwnPath(native.arguments, path.slice(0, -1));
+  const value = readOwnPath(owner, path.slice(-1));
   // A binding may also describe non-financial variants. A monetary policy
   // independently requires evidence before any of those variants can execute.
-  if (value == null || value === 0) return null;
-  if (usdMinorToMajor(value) === null || !agreesWithUsdAmount(owner, value)
-      || !agreesWithUsdAmount(native.arguments, value) || !agreesWithUsdAmount(description.input_summary, value)) reject('INVALID_AMOUNT');
-  return { schema_version: NATIVE_AMOUNT_SCHEMA, mapping: binding.amount, value,
+  if (value == null) return {};
+  if (value !== 0 && usdMinorToMajor(value) === null) return { issue: 'NATIVE_AMOUNT_INVALID' };
+  if (!agreesWithUsdAmount(owner, value) || !agreesWithUsdAmount(native.arguments, value)
+      || !agreesWithUsdAmount(description.input_summary, value)) return { issue: 'NATIVE_AMOUNT_CONFLICT' };
+  if (value === 0) return {};
+  const amount = { schema_version: NATIVE_AMOUNT_SCHEMA, mapping: binding.amount, value,
     tool_name: native.name, binding_revision: binding.revision, input_digest: inputDigest };
+  if (binding.businessKey === undefined) return { amount };
+  const keyPath = binding.businessKey?.path;
+  if (!validNativePath(keyPath) || Object.keys(binding.businessKey).length !== 1) return { issue: 'NATIVE_AMOUNT_KEY_INVALID' };
+  const key = readOwnPath(native.arguments, keyPath);
+  const name = keyPath.at(-1);
+  if (!id(key) || [native.arguments, description.input_summary].some(source => source && Object.hasOwn(source, name) && source[name] !== key)) {
+    return { issue: 'NATIVE_AMOUNT_KEY_INVALID' };
+  }
+  return { amount: { ...amount, business_key: { path: keyPath, value_digest: sha256(canonicalJson(key)) } } };
 }
 
 export function makeInvocation({ config, namespace, bindings, operationId, params }) {
@@ -156,9 +174,10 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   // The historical Hook helper normalizes null to {}. Native calls must retain
   // every JSON value exactly, including that distinction.
   const inputDigest = sha256(canonicalJson({ tool_name: native.name, tool_input: native.arguments }));
-  const amount = nativeAmount(binding, native, description, inputDigest);
+  const { amount, issue } = nativeAmount(binding, native, description, inputDigest);
   const bindingDigest = sha256(canonicalJson({ name: native.name, revision: binding.revision, description,
-    ...(binding.amount ? { amountMapping: binding.amount } : {}),
+    ...(binding.amount === undefined ? {} : { amountMapping: binding.amount }),
+    ...(binding.businessKey === undefined ? {} : { businessKey: binding.businessKey }),
     ...(binding.ownerReceipt ? { nativeResource: binding.ownerReceipt.resource } : {}),
     ...(binding.delegation ? { delegationRequired: true } : {}),
     ...(binding.recovery ? { recovery: { revision: binding.recovery.revision,
@@ -171,6 +190,7 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   const context = jsonSnapshot({ ...description, input_summary: inputSummary, action_id: actionId,
     agent_id: config.agentId, runtime_session_id: sessionId, tool_use_id: toolUseId,
     ...(amount ? { native_amount: { ...amount, binding_digest: bindingDigest } } : {}),
+    ...(issue ? { native_amount_issue: issue } : {}),
     ...(binding.ownerReceipt ? { native_resource: { ...binding.ownerReceipt.resource, input_digest: inputDigest } } : {}),
     tool_input_digest: inputDigest, runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper' });
   return Object.freeze({ params: native, context, marker, record: Object.freeze({ scope, operationId,

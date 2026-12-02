@@ -39,6 +39,32 @@ test('a completed operation never executes twice and never fabricates a cached n
   assert.equal(f.counts.writes, 1); assert.equal(f.counts.actionPosts, 1);
 });
 
+test('reports unsupported amount configuration and never runs it against an older Studio', async t => {
+  const name = params().name;
+  const f = await setup(t, { bindings: { [name]: { ...bindings[name], amount: { currency: 'EUR', unit: 'minor', path: ['amount'] } } } });
+  await assert.rejects(f.tools.run('unsupported', params(), f.write), error => {
+    assert.equal(error.code, 'NATIVE_AMOUNT_UNSUPPORTED');
+    assert.match(error.details.configurationHint, /USD.*minor.*path/);
+    return true;
+  });
+  assert.equal(f.counts.guard, 1);
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
+test('propagates a signed-amount refusal from Studio using a safe local configuration hint', async t => {
+  const f = await setup(t);
+  f.control.guardError = { code: 'NATIVE_AMOUNT_UNSIGNED', configuration_hint: 'arbitrary response text' };
+  await assert.rejects(f.tools.run('unsigned-amount', params(), f.write), error => {
+    assert.equal(error.code, 'NATIVE_AMOUNT_UNSIGNED');
+    assert.match(error.details.configurationHint, /signatureMode/);
+    assert.doesNotMatch(error.message, /arbitrary response text/);
+    return true;
+  });
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
 test('same arguments with different operation IDs are separate intended work', async t => {
   const f = await setup(t);
   await f.tools.run('append-1', params(), f.write);

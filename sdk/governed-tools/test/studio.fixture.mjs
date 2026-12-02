@@ -51,6 +51,7 @@ export async function studioFixture() {
     }
     if (url.pathname === '/api/guard') {
       counts.guard++;
+      if (control.guardError) return send(res, 403, control.guardError);
       return send(res, 200, { decision: control.decision === 'hold' ? 'require_approval' : control.decision });
     }
     if (url.pathname === '/api/actions' && req.method === 'POST') {

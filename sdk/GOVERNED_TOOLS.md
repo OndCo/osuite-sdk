@@ -96,6 +96,43 @@ with the mapping. Tool variants without a positive amount can run only when
 their policies permit an action without amount evidence. Whole-CAD refunds
 continue to use the exact `refund.create` mapping.
 
+Missing, conflicting, unsupported, and unsigned amount evidence has a dedicated
+`NATIVE_AMOUNT_*` code and a configuration hint. Studio shows these refusals in
+**Policies → Rules → Amount rule errors**. The wrapper refuses a call with an
+invalid binding before it can start the native tool. A JavaScript binding that
+cannot be safely copied as JSON produces its configuration error locally.
+
+### Limit The Cumulative Amount Per Request
+
+Add `businessKey: { path: ['request_id'] }` to each related USD tool binding.
+Use the same stable identifier in the native arguments across agents and
+tools for a single business request. Nested paths work when they end in the
+same field name. The signed evidence contains the field path and a digest of
+the value. Supply both bindings before recording the first related action.
+
+Create an `amount_threshold` policy through `POST /api/policies` with the
+following JSON encoded as the `rules` string.
+
+```json
+{
+  "action_types": ["api"],
+  "max_amount_usd": 500,
+  "action": "require_approval",
+  "on_missing": "block",
+  "aggregate": { "key": "request_id", "on_denied": "block" }
+}
+```
+
+Studio reserves an action once and includes completed, in-flight, uncertain
+and pending amounts for the same workspace and business key. A confirmed
+denial or expiry releases the amount. A reservation whose action record has
+been deleted still counts conservatively. Set `on_denied` to `require_approval`
+to route later actions for that key through a new review, or omit it to apply
+only the cumulative cap. Set `action` to `block` for a hard cap. This policy
+requires the direct PostgreSQL connection (`DASHCLAW_DB_DRIVER=postgres`) and
+the current Studio schema. Calls from before the business key was configured
+have no key to associate with a reservation.
+
 ### Reconcile With The Resource Owner
 
 Bind `ownerReceipt: { resourceId, publicKey, query }` to the tool. `publicKey`
