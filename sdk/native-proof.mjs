@@ -1,12 +1,56 @@
 import { sign, verify } from 'node:crypto';
 import { canonicalJson, isObject, sha256 } from './runtime/protocol.mjs';
-import { ownerReceiptKey, verifyOwnerReceipt } from './governed-tools/owner-receipt.mjs';
+import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
+  OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
+import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
+
+export { OWNER_CLOSURE_RECEIPT_SCHEMA, ownerReceiptPayload } from './governed-tools/owner-receipt.mjs';
 
 export const NATIVE_PROOF_TYPE = 'application/vnd.in-toto+json';
 export const NATIVE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint+json';
 export const NATIVE_CHECKPOINT_SCOPE = 'registered_native_tools';
 const hex = /^[0-9a-f]{64}$/;
 const actionId = /^act_[0-9a-f]{64}$/;
+const fail = code => ({ verified: false, code });
+const proofDigest = payload => `sha256:${sha256(canonicalJson(payload))}`;
+
+export function verifyNativeOwnerClosure(bundle, ownerPublicKey) {
+  const exported = bundle?.export_type === 'osuite.proof_export.v1';
+  const proof = exported ? bundle.proof_bundle : bundle;
+  const outcome = proof?.outcome;
+  const { native_owner_closure: closure, native_owner_receipt: receipt, ...priorOutcome } = outcome || {};
+  if (!closure) return fail('OWNER_CLOSURE_MISSING');
+  const envelope = proof.action_envelope;
+  const resource = envelope?.native_resource;
+  let marker;
+  try { marker = JSON.parse(envelope.input_summary)?.osuite_native_call; } catch { return fail('INVALID_OWNER_CLOSURE'); }
+  const scope = { ...resource, org_id: envelope.org_id, action_id: envelope.action_id };
+  if (proof.schema_version !== 'osuite.proof_bundle.v1' || proof.derived_from_legacy
+      || envelope.schema_version !== 'osuite.action_envelope.v1' || envelope.runtime_family !== 'sdk_tool_runtime'
+      || envelope.adapter_mode !== 'sdk_wrapper' || !actionId.test(envelope.action_id || '')
+      || resource?.receipt_schema !== OWNER_CLOSURE_RECEIPT_SCHEMA
+      || marker?.schema_version !== 'osuite.native_tool_call.v1' || marker.input_digest !== resource.input_digest
+      || !verifyOwnerClosure(closure, receipt, scope, ownerPublicKey)) return fail('INVALID_OWNER_CLOSURE');
+  const original = closure.original;
+  const payload = proofManifestPayload(proof);
+  if (original.route_decision !== payload.routeDecision || original.status !== outcome.status
+      || original.status !== payload.execution?.status || original.timestamp_end !== (payload.execution.timestamp_end ?? null)
+      || proof.manifest?.digest !== proofDigest(payload)) return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+  if (exported && (bundle.action_id !== scope.action_id || bundle.org_id !== scope.org_id
+      || bundle.action?.action_id !== scope.action_id || bundle.action?.org_id !== scope.org_id
+      || canonicalJson(ownerClosureObservation(bundle.action, payload.routeDecision)) !== canonicalJson(original))) {
+    return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+  }
+  const prior = { ...payload, outcome: priorOutcome };
+  if (proofDigest(prior) !== closure.previous_proof_digest) {
+    // A later reviewer can append a separate confirmation.
+    const { resource_confirmation: confirmation, ...beforeReview } = priorOutcome;
+    if (confirmation?.source !== 'workspace_reviewer'
+        || proofDigest({ ...prior, outcome: beforeReview }) !== closure.previous_proof_digest) return fail('OWNER_CLOSURE_CHAIN_MISMATCH');
+  }
+  return { verified: true, actionId: scope.action_id, inputDigest: scope.input_digest, outcome: receipt.claims.outcome,
+    resourceReference: receipt.claims.resource_reference };
+}
 
 function pae(type, data) {
   return Buffer.concat([Buffer.from(`DSSEv1 ${Buffer.byteLength(type)} ${type} ${data.length} `), data]);
@@ -67,7 +111,6 @@ function validDelegation(predicate, issuers) {
 }
 
 export function verifyNativeProofCohort(records, roots, checkpoint) {
-  const fail = code => ({ verified: false, code });
   const proofKey = ownerReceiptKey(roots?.proof), checkpointKey = ownerReceiptKey(roots?.checkpoint);
   if (!proofKey || !checkpointKey || proofKey.id === checkpointKey.id || !Array.isArray(roots.owners)) return fail('INVALID_TRUST_ROOTS');
   const opened = open(checkpoint, NATIVE_CHECKPOINT_TYPE, checkpointKey);
@@ -92,14 +135,22 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
     if (seen.has(p.action_id)) return fail('DUPLICATE_RECORD');
     if (!validDelegation(p, roots.issuers)) return fail('INVALID_DELEGATION');
     if (p.outcome === 'unknown') {
-      if (p.owner_receipt !== null) return fail('INVALID_OWNER_RECEIPT');
+      if (p.owner_receipt !== null || p.owner_closure != null) return fail('INVALID_OWNER_RECEIPT');
     } else {
       const resource = p.native_resource;
       const pins = roots.owners.filter(root => root && resource && root.resource_id === resource.resource_id
         && ownerReceiptKey(root.public_key)?.id === resource.key_id);
       if (!resource || resource.input_digest !== p.input_digest || pins.length !== 1 || [proofKey.id, checkpointKey.id].includes(resource.key_id)
-          || p.owner_receipt?.claims?.outcome !== p.outcome || !verifyOwnerReceipt(p.owner_receipt,
-            { ...resource, org_id: p.org_id, action_id: p.action_id }, pins[0].public_key, { startedAt: p.timestamp_start })) return fail('INVALID_OWNER_RECEIPT');
+          || p.owner_receipt?.claims?.outcome !== p.outcome) return fail('INVALID_OWNER_RECEIPT');
+      const scope = { ...resource, org_id: p.org_id, action_id: p.action_id };
+      const publicKey = pins[0].public_key;
+      const valid = resource.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA
+        ? verifyOwnerClosure(p.owner_closure, p.owner_receipt, scope, publicKey)
+          && canonicalJson(p.owner_closure.original) === canonicalJson(ownerClosureObservation({
+            ...p.execution, timestamp_start: p.timestamp_start,
+          }, p.route_decision))
+        : !p.owner_closure && verifyOwnerReceipt(p.owner_receipt, scope, publicKey, { startedAt: p.timestamp_start });
+      if (!valid) return fail('INVALID_OWNER_RECEIPT');
     }
     seen.set(p.action_id, decoded.digest);
     outcomes[p.outcome]++;

@@ -135,28 +135,75 @@ have no key to associate with a reservation.
 
 ### Reconcile With The Resource Owner
 
-Bind `ownerReceipt: { resourceId, publicKey, query }` to the tool. `publicKey`
-is the resource owner's Ed25519 SPKI DER encoded as base64. A workspace admin
-pins the same key for `resourceId` in the `NATIVE_RESOURCE_OWNERS` setting,
-an array of `{ resource_id, public_key }` entries. The owner should keep its
-signing key separate from OSuite and the executing agent.
+Configure the binding before the first run.
 
-After a dropped reply or restart, call `tools.reconcile(operationId, params)`
-with the same operation and arguments. `query` receives `operationId`, a
-timeout signal and the signed receipt scope (`org_id`, `action_id`,
-`input_digest`, `resource_id`, `key_id`). It performs the resource owner's
-authenticated lookup and returns `{ claims, signature }`. The claims contain
-that scope, `schema_version: 'osuite.native_owner_receipt.v1'`, `receipt_id`,
-UTC `observed_at`, `complete: true`, `final: true` and `outcome` (`committed`
-or `absent`). The signature is base64 Ed25519 over the schema version, a newline
-and the canonical JSON claims. An `absent` receipt requires a complete scoped
-read and a fence against a later submission for that action. The SDK returns
-`unknown` while the receipt is incomplete, untrusted or unavailable. The
-journal continues to prevent a second execution.
+```js
+import { OWNER_CLOSURE_RECEIPT_SCHEMA } from 'osuite/native-proof';
 
-Studio's `GET /api/proof/export?format=native&action_id=…` returns a signed
-native proof. Use `from` and `to` in UTC in place of `action_id` for a cohort
-and `format=native-checkpoint` for its independently obtained checkpoint.
+const ownerReceipt = {
+  resourceId: 'billing-ledger',
+  publicKey: ownerPublicKey,
+  schemaVersion: OWNER_CLOSURE_RECEIPT_SCHEMA,
+  query: ({ operationId, signal, ...scope }) => owner.lookup(scope, { signal }),
+};
+
+const result = await tools.reconcile(operationId, unchangedParams);
+```
+
+Add `ownerReceipt` to the tool binding when creating `tools`. Use base64 Ed25519
+SPKI DER for `publicKey`. A workspace admin pins the same key in the workspace
+setting `NATIVE_RESOURCE_OWNERS`. Set its value to a JSON array of
+`{ resource_id, public_key }` entries. Keep the private key on the owner side.
+Use a read credential scoped to the owner ledger. Give offline verifiers the
+public key through a trusted channel.
+
+With this binding, the `run` callback receives `(params, scope)`. Forward the
+frozen scope to the resource and store it with the effect. The scope is
+`org_id`, `action_id`, `input_digest`, `resource_id` and `key_id`. The key ID
+is the SHA-256 digest of the public key's SPKI DER bytes.
+
+Reopen the same journal after a dropped reply or restart. Call `reconcile`
+with the original operation ID and arguments. The SDK checks for a recorded
+owner receipt first. Otherwise it calls `query` once. The query also receives
+`schema_version`, `previous_proof_digest` and `observation_digest` from Studio.
+Pass these through to the owner's lookup along with the scope. The owner may
+look up a receipt or read its ledger within that scope.
+
+The owner returns `{ claims, signature }`. Copy the scope and the three
+additional fields into `claims`. Add `receipt_id`, `observed_at` in UTC ISO
+format with milliseconds, `complete: true`, `final: true`, and `outcome`.
+Set `outcome` to `committed` and include the owner's `resource_reference`.
+Use 1 to 240 letters, digits or characters from `_:/.-` in the reference.
+For `absent`, set `resource_reference` to null. Issue absence only after a
+complete authoritative read and a resource-side fence against delayed writes.
+Use the time of the owner's read for `observed_at`.
+
+Sign the schema version, a newline and canonical JSON of the claims with the
+owner's Ed25519 key. `ownerReceiptPayload(claims)` from `osuite/native-proof`
+builds these bytes. Encode the signature in base64. The owner signs the two
+Studio digests as context for its own resource finding.
+
+Incomplete, invalid and unavailable answers return `outcome: 'unknown'`.
+The lookup has a five-second limit and accepts an optional `signal`.
+Studio also verifies a receipt before accepting it. An acknowledged closure
+returns `outcome`, `ownerReceipt` and `ownerClosure`. The journal retains its
+dispatch fence. Reconcile again to read the persisted closure. A new call to
+`run` with that ID cannot execute the callback. The write-capable `recover`
+API is unavailable for this binding.
+
+Omitting `schemaVersion` keeps the earlier v1 receipt contract. V1 receipts
+remain readable. The v2 contract applies to actions created with the v2 binding.
+
+Download the ordinary proof export with
+`GET /api/proof/export?action_id=…`. Call
+`verifyNativeOwnerClosure(bundle, ownerPublicKey)` from `osuite/native-proof`
+offline. It accepts the export or its `proof_bundle` member. The Studio
+record is tamper-evident. The owner's signature authenticates the scoped
+resource finding and binds it to the earlier proof and the runtime observation.
+
+For the native cohort export, use `GET /api/proof/export?format=native`
+with `from` and `to` in UTC. Use `format=native-checkpoint` to obtain its
+checkpoint separately.
 The window includes registered, verified native actions by creation time.
 Studio reads `OSUITE_NATIVE_PROOF_SIGNING_KEY` and
 `OSUITE_NATIVE_CHECKPOINT_SIGNING_KEY` as separately provisioned base64

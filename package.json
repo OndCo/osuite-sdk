@@ -1,6 +1,6 @@
 {
   "name": "osuite-sdk-source",
-  "version": "2.17.0",
+  "version": "2.18.0",
   "private": true,
   "type": "module",
   "description": "Standalone OSuite SDK and Hook source verification",

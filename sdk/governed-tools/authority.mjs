@@ -184,7 +184,7 @@ export function createStudioAuthority(config, journalPath) {
   async function closeOwnerOutcome(record, receipt) {
     const response = await baseApi.request('POST', `/api/actions/${encodeURIComponent(record.actionId)}/resource-confirmation`,
       { agent_id: config.agentId, native_owner_receipt: receipt }, receiptWindow);
-    return response.ok && response.body.action_id === record.actionId ? response.body.owner_receipt : null;
+    return response.ok && response.body.action_id === record.actionId ? response.body : null;
   }
 
   return { admit, read, report, closeOwnerOutcome };

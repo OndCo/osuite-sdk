@@ -1,4 +1,5 @@
 import { createPrivateKey, randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { types } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
@@ -7,7 +8,7 @@ import { OperationJournal } from './journal.mjs';
 import { createStudioAuthority } from './authority.mjs';
 import { GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
-import { ownerReceiptKey, verifyOwnerReceipt } from './owner-receipt.mjs';
+import { ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
 
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
 const terminalCodes = Object.freeze({ denied: 'POLICY_DENIED', expired: 'APPROVAL_EXPIRED', cancelled: 'CANCELLED' });
@@ -75,13 +76,17 @@ function registrySnapshot(bindings) {
       if (!Object.hasOwn(receipt, 'value') || !receipt.value || types.isProxy(receipt.value)
           || ![Object.prototype, null].includes(Object.getPrototypeOf(receipt.value))) reject('INVALID_MAPPING');
       const properties = Object.getOwnPropertyDescriptors(receipt.value);
-      const expected = ['resourceId', 'publicKey', 'query'];
-      if (Reflect.ownKeys(properties).length !== expected.length
-          || expected.some(key => !Object.hasOwn(properties[key] || {}, 'value'))) reject('INVALID_MAPPING');
-      const { resourceId, publicKey, query } = Object.fromEntries(expected.map(key => [key, properties[key].value]));
+      const required = ['resourceId', 'publicKey', 'query'];
+      if (required.some(key => !Object.hasOwn(properties, key))
+          || Reflect.ownKeys(properties).some(key => ![...required, 'schemaVersion'].includes(key)
+            || !Object.hasOwn(properties[key], 'value'))) reject('INVALID_MAPPING');
+      const { resourceId, publicKey, query, schemaVersion = OWNER_RECEIPT_SCHEMA } = receipt.value;
       const signer = ownerReceiptKey(publicKey);
-      if (!signer || !safeId(resourceId) || resourceId.length > 128 || typeof query !== 'function' || types.isProxy(query)) reject('INVALID_MAPPING');
-      ownerReceipt = Object.freeze({ resource: Object.freeze({ resource_id: resourceId, key_id: signer.id }), publicKey, query });
+      if (!signer || !safeId(resourceId) || resourceId.length > 128 || typeof query !== 'function' || types.isProxy(query)
+          || ![OWNER_RECEIPT_SCHEMA, OWNER_CLOSURE_RECEIPT_SCHEMA].includes(schemaVersion)) reject('INVALID_MAPPING');
+      const resource = Object.freeze({ resource_id: resourceId, key_id: signer.id,
+        ...(schemaVersion === OWNER_CLOSURE_RECEIPT_SCHEMA ? { receipt_schema: schemaVersion } : {}) });
+      ownerReceipt = Object.freeze({ resource, publicKey, query });
     }
     Object.defineProperty(result, name, { value: Object.freeze({ revision: fields.revision.value,
       describe: fields.describe.value, amount, businessKey, ownerReceipt, delegation, recovery: recoveryAdapter(fields.recovery) }), enumerable: true });
@@ -93,6 +98,29 @@ function publicError(error) {
   if (error instanceof GovernedToolError) throw error;
   if (error?.name === 'OperationJournalError' && /^(CONFLICT|JOURNAL_[A-Z_]+)$/.test(error.code)) reject(error.code);
   reject('OUTCOME_UNKNOWN');
+}
+
+async function queryOwner(query, request, callerSignal) {
+  const deadline = new AbortController();
+  const signal = callerSignal ? AbortSignal.any([deadline.signal, callerSignal]) : deadline.signal;
+  const timer = setTimeout(() => deadline.abort(), 5000);
+  let subscription;
+  try {
+    if (signal.aborted) return null;
+    const stopped = new Promise(resolve => { subscription = addAbortListener(signal, () => resolve(null)); });
+    const pending = Promise.resolve().then(() => query(Object.freeze({ ...request, signal })));
+    const receipt = await Promise.race([pending, stopped]);
+    return signal.aborted ? null : jsonSnapshot(receipt, 8192);
+  } catch { return null; }
+  finally {
+    clearTimeout(timer);
+    subscription?.[Symbol.dispose]();
+  }
+}
+
+function ownerScope(resource, orgId, actionId) {
+  const { receipt_schema: _schema, ...scope } = resource;
+  return { ...scope, org_id: orgId, action_id: actionId };
 }
 
 export function createGovernedTools({ config: rawConfig, namespace, journalPath, bindings: rawBindings,
@@ -148,6 +176,10 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
 
   async function perform(invocation, execute, { waitMs, signal, aborted }, recovery = null) {
     const { scope, operationId } = invocation.record;
+    const resource = invocation.context.native_resource;
+    const args = resource?.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA
+      ? [invocation.params, Object.freeze(ownerScope(resource, config.orgId, invocation.record.actionId))]
+      : [invocation.params];
     const local = operationId => {
       const record = journal.get(scope, operationId);
       return record && { ...record, recovery: invocation.recovery, nativeAmount: invocation.context.native_amount,
@@ -225,7 +257,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         reject(aborted() ? 'ABORTED' : 'OUTCOME_UNKNOWN', status(local(operationId)));
       }
       let result, resultDigest = null, state = 'completed', thrown = false;
-      try { result = await execute(invocation.params); }
+      try { result = await execute(...args); }
       catch { thrown = true; state = 'uncertain'; }
       if (!thrown) {
         if (result !== null && typeof result === 'object') {
@@ -276,9 +308,9 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         const parent = makeInvocation({ config, namespace, bindings, operationId, params });
         const settings = runOptions(options);
         if (settings.aborted()) reject('ABORTED');
-        const adapter = bindings[parent.params.name].recovery;
+        const { recovery: adapter, ownerReceipt } = bindings[parent.params.name];
         const record = journal.getBound((await bindDelegation(parent)).record);
-        if (!adapter) reject('RECOVERY_UNSUPPORTED', status(record));
+        if (!adapter || ownerReceipt?.resource.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA) reject('RECOVERY_UNSUPPORTED', status(record));
         if (!record) reject('RECOVERY_UNAVAILABLE');
         if (record.state !== 'uncertain') { stopForState(record); reject('RECOVERY_UNAVAILABLE', status(record)); }
         const { invocation: childInvocation, request } = makeRecoveryInvocation(parent, adapter);
@@ -325,8 +357,10 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           if (terminal) failureCode = terminalCodes[terminal];
         }
         const attempt = recoveryStatus(operationId);
+        const legacyReceipt = observed.body?.owner_receipt?.claims?.schema_version === OWNER_RECEIPT_SCHEMA
+          ? observed.body.owner_receipt : null;
         return Object.freeze({ ...publicStatus(record, config.baseUrl, failureCode), ...(attempt ? { recoveryAttempt: attempt } : {}),
-          ...(observed.body?.owner_receipt ? { ownerReceipt: observed.body.owner_receipt } : {}), remote: Object.freeze({ available: observed.available,
+          ...(legacyReceipt ? { ownerReceipt: legacyReceipt } : {}), remote: Object.freeze({ available: observed.available,
           status: observed.available ? observed.action.status : null, bindingMismatch: observed.mismatch === true }) });
       });
     },
@@ -342,23 +376,34 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         if (settings.aborted()) reject('ABORTED', status(localRecord));
         if (!['dispatching', 'uncertain', 'completed'].includes(localRecord.state)) return unknown;
         const nativeResource = invocation.context.native_resource;
+        const schema = nativeResource.receipt_schema;
         const record = { ...localRecord, nativeResource, nativeAmount: invocation.context.native_amount };
-        const expected = Object.freeze({ ...nativeResource, org_id: config.orgId, action_id: record.actionId });
+        const expected = ownerScope(nativeResource, config.orgId, record.actionId);
         const observed = await authority.read(record);
-        if (!observed.available) return unknown;
-        const valid = receipt => verifyOwnerReceipt(receipt, expected, adapter.publicKey, { startedAt: observed.action.timestamp_start });
-        let receipt = observed.body.owner_receipt;
-        if (!valid(receipt)) {
-          const timeout = AbortSignal.timeout(5000);
-          const signal = settings.signal ? AbortSignal.any([timeout, settings.signal]) : timeout;
-          try { receipt = jsonSnapshot(await adapter.query({ ...expected, operationId, signal }), 8192); }
-          catch { return unknown; }
-          if (signal.aborted || !valid(receipt)) return unknown;
-          const submitted = receipt;
-          receipt = await authority.closeOwnerOutcome(record, submitted);
-          if (!valid(receipt) || receipt.claims.outcome !== submitted.claims.outcome) return unknown;
+        if (!observed.available || settings.aborted()) return unknown;
+        const startedAt = observed.action.timestamp_start;
+        const context = observed.body.owner_closure_context;
+        if (schema && (!/^sha256:[a-f0-9]{64}$/.test(context?.previous_proof_digest || '')
+            || !/^[a-f0-9]{64}$/.test(context?.observation_digest || '') || !Number.isFinite(Date.parse(startedAt)))) return unknown;
+        const queryScope = { ...expected, ...(schema ? { schema_version: schema,
+          previous_proof_digest: context.previous_proof_digest, observation_digest: context.observation_digest } : {}) };
+        const validReceipt = receipt => verifyOwnerReceipt(receipt, queryScope, adapter.publicKey, { startedAt });
+        const validStored = body => schema
+          ? body?.owner_receipt?.claims?.observation_digest === context.observation_digest
+            && body?.owner_closure?.original?.timestamp_start === new Date(startedAt).toISOString()
+            && verifyOwnerClosure(body.owner_closure, body.owner_receipt, expected, adapter.publicKey)
+          : validReceipt(body?.owner_receipt);
+        let body = observed.body;
+        if (!validStored(body)) {
+          const submitted = await queryOwner(adapter.query, { ...queryScope, operationId }, settings.signal);
+          if (!validReceipt(submitted) || settings.aborted()) return unknown;
+          body = await authority.closeOwnerOutcome(record, submitted);
+          if (!validStored(body) || body.owner_receipt.claims.outcome !== submitted.claims.outcome
+              || body.owner_receipt.claims.resource_reference !== submitted.claims.resource_reference
+              || body.owner_receipt.claims.previous_proof_digest !== submitted.claims.previous_proof_digest) return unknown;
         }
-        return Object.freeze({ ...status(localRecord), outcome: receipt.claims.outcome, ownerReceipt: receipt });
+        return Object.freeze({ ...status(localRecord), outcome: body.owner_receipt.claims.outcome, ownerReceipt: body.owner_receipt,
+          ...(schema ? { ownerClosure: body.owner_closure } : {}) });
       });
     },
     close() { if (!closed) { closed = true; if (inFlight === 0) journal.close(); } },

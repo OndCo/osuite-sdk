@@ -4,15 +4,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import { canonicalJson, sha256 } from '../../runtime/protocol.mjs';
+import { buildOwnerClosure, ownerClosureContext, ownerClosureObservation, verifyOwnerReceipt } from '../owner-receipt.mjs';
 
 // A wire-contract fixture, not the Studio policy evaluator. The PostgreSQL
 // qualification suite separately exercises the actual application routes.
-export async function studioFixture() {
+export async function studioFixture({ ownerPublicKey } = {}) {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'osuite-native-'));
   const control = { decision: 'allow', postureMode: 'enforce', signatureRequired: true, revoked: false,
     drop: null, mutate: null, postureUnavailable: false, assumptionCaptureRequired: false };
   const actions = new Map();
+  const confirmations = new Map();
+  const original = action => ownerClosureObservation(action, 'allow');
+  const closureContext = action => ownerClosureContext(`sha256:${sha256(canonicalJson(action))}`, original(action));
   const counts = { guard: 0, actionPosts: 0, creates: 0, reviews: 0, reads: 0, reports: 0, writes: 0, invalidSignatures: 0 };
   const config = { orgId: 'org-native', agentId: 'agent-native', runtimeId: 'sdk', provider: 'sdk',
     apiKey: 'test-only-native-key', privateKeyBase64: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'pem' })).toString('base64'),
@@ -70,7 +74,9 @@ export async function studioFixture() {
           action_envelope: { schema_version: 'osuite.action_envelope.v1', action_id: body.action_id,
             org_id: config.orgId, agent_id: body.agent_id, runtime_session_id: body.runtime_session_id,
             tool_use_id: body.tool_use_id, input_summary: body.input_summary,
+            ...(body.native_resource ? { native_resource: body.native_resource } : {}),
             cava: { fingerprint: sha256(body.tool_input_digest) } },
+          ...(body.native_resource ? { timestamp_start: new Date().toISOString() } : {}),
           timestamp_end: null, approval_redeemed_at: null };
         actions.set(body.action_id, action);
       } else if (action.status !== 'pending_approval') return send(res, 409, { error: 'duplicate' });
@@ -83,11 +89,28 @@ export async function studioFixture() {
       return send(res, reused ? 200 : 201, response);
     }
     if (url.pathname.startsWith('/api/actions/')) {
-      const action = actions.get(decodeURIComponent(url.pathname.split('/').at(-1)));
+      const [, , , id, endpoint] = url.pathname.split('/');
+      const action = actions.get(decodeURIComponent(id));
       if (!action) return send(res, 404, { error: 'missing' });
+      const resource = action.action_envelope.native_resource;
+      const context = resource?.receipt_schema ? closureContext(action) : null;
+      if (req.method === 'POST' && endpoint === 'resource-confirmation') {
+        const receipt = body.native_owner_receipt;
+        const expected = { ...resource, action_id: action.action_id, org_id: action.org_id,
+          ...(context ? { ...context, schema_version: resource.receipt_schema } : {}) };
+        if (!resource || !verifyOwnerReceipt(receipt, expected, ownerPublicKey, { startedAt: action.timestamp_start })) {
+          return send(res, 403, { code: 'OWNER_RECEIPT_INVALID' });
+        }
+        const result = { action_id: action.action_id, owner_receipt: receipt,
+          ...(context ? { owner_closure: buildOwnerClosure(receipt.claims, original(action)) } : {}) };
+        confirmations.set(action.action_id, result);
+        return send(res, 200, result);
+      }
       if (req.method === 'GET') {
         counts.reads++;
         const response = { action_id: action.action_id, action: structuredClone(action),
+          ...(context ? { owner_closure_context: context } : {}),
+          ...confirmations.get(action.action_id),
           approval: { state: action.approved_by ? 'approved' : 'pending' } };
         if (control.mutate) control.mutate(response);
         return send(res, 200, response);
@@ -104,7 +127,7 @@ export async function studioFixture() {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   config.baseUrl = `http://127.0.0.1:${server.address().port}`;
-  return { config, root, journalPath: path.join(root, 'operations.sqlite'), actions, control, counts,
+  return { config, root, journalPath: path.join(root, 'operations.sqlite'), actions, control, counts, confirmations,
     approve() {
       for (const action of actions.values()) if (action.status === 'pending_approval') {
         Object.assign(action, { status: 'running', approval_decision: 'allow', approved_by: 'synthetic-reviewer',

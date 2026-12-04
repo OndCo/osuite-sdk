@@ -1,5 +1,11 @@
 # Evidence-bound native recovery
 
+For read-only closure after a restart, see
+[Reconcile With The Resource Owner](GOVERNED_TOOLS.md#reconcile-with-the-resource-owner).
+Call `reconcile` after reopening the same journal. A v2 owner receipt binding
+allows a read-only lookup and keeps the original dispatch fence. The
+write-capable recovery API below applies to other bindings.
+
 Version 2.14.0 adds the opt-in
 `tools.recover(operationId, unchangedParams, options)` API to
 `createGovernedTools` on Node 24/POSIX. Confirm registry availability with

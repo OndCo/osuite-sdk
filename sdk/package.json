@@ -1,6 +1,6 @@
 {
   "name": "osuite",
-  "version": "2.17.0",
+  "version": "2.18.0",
   "description": "OSuite governed action SDK for AI agents. Approve, replay, prove, and verify runtime decisions.",
   "type": "module",
   "publishConfig": {
@@ -48,6 +48,7 @@
     "governed-tools/examples/*.mjs",
     "GOVERNED_TOOLS.md",
     "GOVERNED_RECOVERY.md",
+    "RELEASE_NOTES.md",
     "business-evidence.mjs",
     "BUSINESS_EVIDENCE.md",
     "controlled-transfers.mjs",
