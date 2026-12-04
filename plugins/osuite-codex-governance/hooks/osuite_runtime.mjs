@@ -84,6 +84,7 @@ function createApiClient(config, {
         }
       }
       const controller = new AbortController();
+      const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
       const totalMs = Math.max(1, Math.min(options.timeoutMs ?? timeoutMs, 3e4));
       const headMs = Math.max(1, Math.min(options.headersTimeoutMs ?? totalMs, totalMs));
       const started = performance.now();
@@ -93,7 +94,7 @@ function createApiClient(config, {
         const response = await fetchImpl(baseUrl + endpoint, {
           method,
           redirect: "manual",
-          signal: controller.signal,
+          signal,
           headers: {
             "content-type": "application/json",
             "x-api-key": config.apiKey,

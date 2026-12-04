@@ -222,7 +222,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
             || !action.approved_by || !action.approved_at) reject('OUTCOME_UNKNOWN', status(record));
       }
       let admitted;
-      try { admitted = await authority.admit(invocation, journal, owner, aborted); }
+      try { admitted = await authority.admit(invocation, journal, owner, aborted, signal); }
       catch (error) {
         if (error instanceof GovernedToolError) throw new GovernedToolError(error.code, status(local(operationId)), error.details);
         reject('OUTCOME_UNKNOWN', status(local(operationId)));

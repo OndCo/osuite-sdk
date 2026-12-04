@@ -46,7 +46,9 @@ function recoveryGuidance(code, state, details) {
 export class GovernedToolError extends Error {
   constructor(code, status = null, details = null) {
     const recovery = recoveryGuidance(code, status?.state, details);
-    super(`OSuite ${code}: ${recovery.message}`);
+    const reason = code === 'POLICY_DENIED' && typeof details?.reason === 'string'
+      ? details.reason.trim().replace(/\s+/g, ' ').slice(0, 1000) : '';
+    super(`OSuite ${code}: ${reason ? `${reason} ` : ''}${recovery.message}`);
     this.name = 'GovernedToolError';
     this.code = code;
     this.status = status === null ? null : Object.freeze({ ...status, recovery });

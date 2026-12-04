@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
+import { canonicalJson, createApiClient, isTransientFailure, MAX_GUARD_WEBHOOK_TIMEOUT_MS, sha256 } from '../runtime/protocol.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
@@ -8,6 +8,20 @@ import { matchesStoredAction, reject } from './contract.mjs';
 import { nativeAmountIssue } from './amount.mjs';
 
 const receiptWindow = Object.freeze({ headersTimeoutMs: 2500, timeoutMs: 5000 });
+const guardTimeoutMs = MAX_GUARD_WEBHOOK_TIMEOUT_MS + 5000;
+
+function registrationWindow(guard) {
+  let budget = guard.webhook_timeout_ms;
+  if (!Number.isFinite(budget) || budget <= 0 || budget > MAX_GUARD_WEBHOOK_TIMEOUT_MS) {
+    // Older Studio versions report callback decisions without a budget.
+    if (!guard.policy_snapshot?.webhook_decisions?.length) return receiptWindow;
+    budget = MAX_GUARD_WEBHOOK_TIMEOUT_MS;
+  }
+  return {
+    headersTimeoutMs: receiptWindow.headersTimeoutMs + budget,
+    timeoutMs: receiptWindow.timeoutMs + budget,
+  };
+}
 
 function failureDetails(phase, response, mayHaveRegistered = false) {
   return {
@@ -75,7 +89,7 @@ export function createStudioAuthority(config, journalPath) {
     return { available: true, body: response.body, action: response.body.action || response.body };
   }
 
-  async function admit(invocation, journal, owner, aborted) {
+  async function admit(invocation, journal, owner, aborted, signal) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
       nativeAmount: invocation.context.native_amount,
       nativeResource: invocation.context.native_resource,
@@ -93,7 +107,8 @@ export function createStudioAuthority(config, journalPath) {
     if (!session.ok || actualSession?.runtime_session_id !== record.sessionId
         || actualSession?.org_id !== config.orgId || actualSession?.agent_id !== config.agentId
         || actualSession?.runtime_adapter_id !== config.runtimeId) reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('runtime_session', session));
-    let claimed = false, requestStartedAt = null;
+    let claimed = false, dispatchDeadline = null;
+    let actionWindow = receiptWindow;
     const claim = () => {
       if (claimed) reject('OUTCOME_UNKNOWN');
       if (aborted()) reject('ABORTED');
@@ -107,12 +122,18 @@ export function createStudioAuthority(config, journalPath) {
         api: { async request(method, endpoint, body, options) {
           if (aborted()) reject('ABORTED');
           const registering = method === 'POST' && endpoint === '/api/actions';
-          if (registering) { claim(); requestStartedAt = performance.now(); }
           const guardRequest = endpoint === '/api/guard';
+          if (registering) {
+            claim();
+            dispatchDeadline = performance.now() + actionWindow.timeoutMs;
+          }
+          if (guardRequest && phase === 'requesting') body = { ...body, native_guard_replay: 'v1' };
+          const window = registering ? actionWindow : guardRequest ? { timeoutMs: guardTimeoutMs, signal } : options;
           const response = await api.request(method, endpoint, body, {
-            ...(registering ? receiptWindow : options), readForbiddenBody: registering || guardRequest,
+            ...window, readForbiddenBody: registering || guardRequest,
           });
           if (guardRequest) {
+            if (aborted()) reject('ABORTED');
             const issue = nativeAmountIssue(response.body?.code) || nativeAmountIssue(invocation.context.native_amount_issue);
             if (issue && (!response.ok || invocation.context.native_amount_issue)) {
               reject(issue.code, null, { ...failureDetails('guard', response), cause: issue.code,
@@ -122,12 +143,14 @@ export function createStudioAuthority(config, journalPath) {
               reject(response.status === 403 && invocation.context.business_authority_assertion ? 'DELEGATION_REJECTED' : 'CURRENT_AUTHORITY_UNAVAILABLE',
                 null, failureDetails('guard', response));
             }
+            actionWindow = registrationWindow(response.body);
           }
           if (registering) {
             if (response.status === 403 && response.body?.decision?.decision === 'block'
                 && response.body.action?.status === 'blocked' && matchesStoredAction(response.body, record, config)) {
               const code = nativeAmountIssue(response.body.decision.code)?.code || 'POLICY_DENIED';
-              if (settle('denied')) reject(code, null, { ...failureDetails('action_registration', response), cause: code });
+              if (settle('denied')) reject(code, null, { ...failureDetails('action_registration', response),
+                cause: code, reason: response.body.decision.reason });
             }
             if (!response.ok || !matchesStoredAction(response.body, record, config)
                 || !cavaFingerprint(response.body)) {
@@ -145,13 +168,14 @@ export function createStudioAuthority(config, journalPath) {
             { actionId: record.actionId, fingerprint: record.fingerprint }).authorized);
         },
       });
-      if (result.authorized) return { phase, dispatchDeadline: requestStartedAt + receiptWindow.timeoutMs, response: result.response,
+      if (result.authorized) return { phase, dispatchDeadline, response: result.response,
         ruleExpiresAt: result.ruleRolloutBinding?.expires_at ?? null };
       if (result.reason === 'policy_block') {
         const issue = nativeAmountIssue(result.response?.code);
         if (issue?.code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE') reject(issue.code, null, { phase: 'guard', retrySameOperation: true });
         if (!claimed) claim();
-        settle('denied'); reject(issue?.code || 'POLICY_DENIED');
+        if (!settle('denied')) reject('OPERATION_BUSY');
+        reject(issue?.code || 'POLICY_DENIED', null, { phase: 'guard', reason: result.response?.reason });
       }
       if (result.decision === 'require_approval' && result.response?.action?.status === 'pending_approval') {
         if (!settle('held', { fingerprint: cavaFingerprint(result.response) })) reject('OUTCOME_UNKNOWN');

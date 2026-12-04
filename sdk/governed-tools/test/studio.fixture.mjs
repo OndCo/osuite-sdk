@@ -55,6 +55,7 @@ export async function studioFixture({ ownerPublicKey } = {}) {
     }
     if (url.pathname === '/api/guard') {
       counts.guard++;
+      if (control.sendGuard) return control.sendGuard(res, body);
       if (control.guardError) return send(res, 403, control.guardError);
       return send(res, 200, { decision: control.decision === 'hold' ? 'require_approval' : control.decision });
     }

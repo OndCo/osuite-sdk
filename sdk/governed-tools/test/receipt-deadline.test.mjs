@@ -58,3 +58,43 @@ test('a redeemed grant expiring while its body is in transit cannot release the 
   assert.equal(f.counts.creates, 1);
   assert.equal(f.counts.writes, 0);
 });
+
+test('a slow Guard refusal reaches the caller with its policy reason', async t => {
+  const f = await studioFixture();
+  t.after(() => f.close());
+  const api = createGovernedTools({ ...f, bindings, namespace: 'guard-timeout', initializeJournal: true });
+  t.after(() => api.close());
+  const reason = 'Owner state: Webhook check timed out.';
+  let guardRequest;
+  f.control.sendGuard = (res, body) => {
+    guardRequest = body;
+    streamReceipt({ head: 2600, bytes: 512 })(res, 200, { decision: 'block', reason });
+  };
+  await assert.rejects(api.run('op-1', params(), f.write), error => {
+    assert.equal(error.code, 'POLICY_DENIED');
+    assert.equal(error.details.reason, reason);
+    assert.ok(error.message.includes(reason));
+    assert.equal(error.status.state, 'denied');
+    return true;
+  });
+  assert.equal(guardRequest.native_guard_replay, 'v1');
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
+test('a lost Studio Guard connection stays prepared and fails closed', async t => {
+  const f = await studioFixture();
+  t.after(() => f.close());
+  const api = createGovernedTools({ ...f, bindings, namespace: 'guard-down', initializeJournal: true });
+  t.after(() => api.close());
+  f.control.sendGuard = res => res.destroy();
+  await assert.rejects(api.run('op-1', params(), f.write), error => {
+    assert.equal(error.code, 'CURRENT_AUTHORITY_UNAVAILABLE');
+    assert.equal(error.details.phase, 'guard');
+    assert.equal(error.status.state, 'prepared');
+    return true;
+  });
+  assert.equal(f.counts.guard, 1);
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});

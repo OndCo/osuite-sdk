@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 
 export const RULE_ROLLOUT_CAPABILITY = 'osuite.scoped_rule_rollout.v1';
+export const MAX_GUARD_WEBHOOK_TIMEOUT_MS = 10000;
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -77,6 +78,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         }
       }
       const controller = new AbortController();
+      const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
       const totalMs = Math.max(1, Math.min(options.timeoutMs ?? timeoutMs, 30000));
       const headMs = Math.max(1, Math.min(options.headersTimeoutMs ?? totalMs, totalMs));
       const started = performance.now();
@@ -84,7 +86,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
       let status = 0;
       try {
         const response = await fetchImpl(baseUrl + endpoint, {
-          method, redirect: 'manual', signal: controller.signal,
+          method, redirect: 'manual', signal,
           headers: { 'content-type': 'application/json', 'x-api-key': config.apiKey,
             ...(config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? { 'x-osuite-runtime-capability': RULE_ROLLOUT_CAPABILITY } : {}),
             ...(config.ruleRollout?.enabled ? { 'x-osuite-rule-rollout-version': String(config.ruleRollout.version) } : {}) },

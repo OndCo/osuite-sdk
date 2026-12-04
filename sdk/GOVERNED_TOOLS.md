@@ -271,6 +271,27 @@ content; do not treat POST/GET hash inequality alone as a failed write. A requir
 capability that this wrapper cannot satisfy must still stop execution; reducing
 that requirement is an administrator's policy decision, not an SDK recovery step.
 
+## Guard and approval options
+
+`run` accepts `waitMs` and `signal`. `waitMs` is the approval wait in
+milliseconds. It defaults to 0 and accepts integers through 600,000. `signal`
+is an optional `AbortSignal`. It can cancel the Guard request or stop an
+approval wait.
+
+The SDK waits up to 15,000 ms for `POST /api/guard`. This covers Studio's
+10,000 ms maximum callback timeout plus 5,000 ms for Studio and the network.
+A callback timeout that blocks returns `POLICY_DENIED` with the reason in
+`error.details.reason`. If Guard is unavailable, the SDK fails closed.
+
+Action registration and approval redemption check policy again. When Guard
+reports a callback, the SDK adds its budget to the registration limits of
+2,500 ms for headers and 5,000 ms for the whole response.
+
+If Guard is cancelled or its response is lost, retry with the same operation
+ID, journal, and input. Studio can return the recorded initial Guard decision.
+The SDK still needs fresh action registration before dispatch. The journal
+prevents a second dispatch for the operation.
+
 ## Connected MCP Client
 
 ```js
@@ -408,9 +429,9 @@ database. Explicit initialization is a provisioning action, not recovery.
 Version 2.11.2 changes the default `journalOptions.busyTimeoutMs`
 from 100 to 1,000 ms; the supported range remains 0-5,000 ms. This is a bounded
 local write-lock budget, not extra approval time or an operation retry policy.
-After the dispatch fence commits, the existing five-second admission-receipt
-age limit is checked again immediately before the callback. An expired receipt
-leaves an uncertain fence; it is never renewed or automatically retried.
+After the dispatch fence commits, the SDK checks the registration deadline
+again immediately before calling the tool. An expired response leaves an
+uncertain fence. The SDK never renews it or retries automatically.
 Do not delete completed or unknown rows
 to make room: they are replay tombstones. Plan scoped lifecycle/retention with
 the operator, retain the WAL correctly, and never share this database over an
