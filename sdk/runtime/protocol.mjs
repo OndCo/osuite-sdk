@@ -1,7 +1,6 @@
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 
 export const RULE_ROLLOUT_CAPABILITY = 'osuite.scoped_rule_rollout.v1';
-export const MAX_GUARD_WEBHOOK_TIMEOUT_MS = 10000;
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -134,6 +133,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         if (!isObject(parsed)) return { ok: false, status, error: 'invalid_response' };
         return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: 'http_error' };
       } catch (error) {
+        if (signal.aborted && !controller.signal.aborted) return { ok: false, status, error: 'aborted' };
         return { ok: false, status, error: status ? 'invalid_response' : controller.signal.aborted ? 'timeout'
           : transientTransport(error) ? 'transport_failure' : 'request_failed' };
       } finally { clearTimeout(timer); }

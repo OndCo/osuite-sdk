@@ -361,9 +361,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 139285,
+      "size": 139391,
       "mode": 420,
-      "sha256": "c4f6170e189175e40c675e500263f517db2607e09ed6cc08bc3d46adf72756d9"
+      "sha256": "0efbee2e55dfcdcf26a6062eb4e7870de591d5ee49025d93643d47585797c22d"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -704,9 +704,9 @@
     {
       "path": "sdk/governed-tools/authority.mjs",
       "source": "sdk/governed-tools/authority.mjs",
-      "size": 12823,
+      "size": 12870,
       "mode": 420,
-      "sha256": "fed498774f1ba8be7c6b2c9878a8a1ce33b60c3eee2ca2f497f4b807705a3946"
+      "sha256": "9845d040fa1eb551c657b5a646be166d49e676a562ca60b299372459ebae7954"
     },
     {
       "path": "sdk/governed-tools/contract.mjs",
@@ -1024,6 +1024,13 @@
       "sha256": "b88465cf085644deb692763a12a378097dbec0d7b3fe3a34bb5260e48b1d4872"
     },
     {
+      "path": "sdk/runtime/guard-timeout.mjs",
+      "source": "sdk/runtime/guard-timeout.mjs",
+      "size": 155,
+      "mode": 420,
+      "sha256": "7c5e0a312b93d65ef464be71f35f24b2876ed88ef931063cb12c38e919f90b4d"
+    },
+    {
       "path": "sdk/runtime/hook.mjs",
       "source": "sdk/runtime/hook.mjs",
       "size": 18474,
@@ -1054,9 +1061,9 @@
     {
       "path": "sdk/runtime/protocol.mjs",
       "source": "sdk/runtime/protocol.mjs",
-      "size": 7746,
+      "size": 7801,
       "mode": 420,
-      "sha256": "1e1016c235af1f9a7545337d43215ef4511befc441b5ddbd12ebae71201e0af5"
+      "sha256": "9ff37948c9269430549e803080adc30e5bfa2ed41bd834f571aa7bc939484a06"
     },
     {
       "path": "sdk/runtime/shell.mjs",

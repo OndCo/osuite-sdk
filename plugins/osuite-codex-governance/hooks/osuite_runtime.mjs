@@ -146,6 +146,7 @@ function createApiClient(config, {
         if (!isObject(parsed)) return { ok: false, status, error: "invalid_response" };
         return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: "http_error" };
       } catch (error) {
+        if (signal.aborted && !controller.signal.aborted) return { ok: false, status, error: "aborted" };
         return { ok: false, status, error: status ? "invalid_response" : controller.signal.aborted ? "timeout" : transientTransport(error) ? "transport_failure" : "request_failed" };
       } finally {
         clearTimeout(timer);

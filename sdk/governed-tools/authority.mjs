@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson, createApiClient, isTransientFailure, MAX_GUARD_WEBHOOK_TIMEOUT_MS, sha256 } from '../runtime/protocol.mjs';
+import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
+import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/guard-timeout.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
