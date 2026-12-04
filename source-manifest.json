@@ -223,7 +223,7 @@
       "source": "__tests__/unit/sdk-credential-storage.test.js",
       "size": 8273,
       "mode": 420,
-      "sha256": "094d5c366980b7a6fd82309c8069ddc2cd0a6e1dc3a4e6d323f3a4d5f9b05be3"
+      "sha256": "34a71d53e2325572733596d3227960eed63fa642d3f5ff3a8b849375e0ed8a39"
     },
     {
       "path": "__tests__/unit/sdk-cursor-cli.test.js",
