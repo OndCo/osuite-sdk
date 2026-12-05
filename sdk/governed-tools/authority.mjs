@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
-import { signNativeRuntimeCall } from '../runtime/native-evidence.mjs';
+import { signNativeRuntimeCall } from './native-evidence.mjs';
 import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/guard-timeout.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';

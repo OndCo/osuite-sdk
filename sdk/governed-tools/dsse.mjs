@@ -1,5 +1,5 @@
 import { createPublicKey, sign, verify } from 'node:crypto';
-import { canonicalJson, isObject, sha256 } from './protocol.mjs';
+import { canonicalJson, isObject, sha256 } from '../runtime/protocol.mjs';
 
 export function exactFields(value, fields) {
   return isObject(value) && Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));

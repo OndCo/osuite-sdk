@@ -10,9 +10,9 @@ import {
   NATIVE_RANGE_PREDICATE, NATIVE_RANGE_CHECKPOINT_TYPE, NATIVE_RANGE_CHECKPOINT_SCHEMA,
   nativeProofRoot, nativeRangeHead, signNativeEvidence, verifyNativeProofCohort, verifyNativeProofPackage, witnessNativeCheckpoint,
 } from '../../sdk/native-proof.mjs';
-import { signNativeRuntimeCall } from '../../sdk/runtime/native-evidence.mjs';
+import { signNativeRuntimeCall } from '../../sdk/governed-tools/native-evidence.mjs';
 import { canonicalJson, sha256 } from '../../sdk/runtime/protocol.mjs';
-import { keyPin } from '../../sdk/runtime/dsse.mjs';
+import { keyPin } from '../../sdk/governed-tools/dsse.mjs';
 import { buildOwnerClosure, OWNER_CLOSURE_RECEIPT_SCHEMA, ownerClosureContext, ownerReceiptPayload } from '../../sdk/governed-tools/owner-receipt.mjs';
 import { proofManifestPayload } from '../../sdk/governed-tools/proof-digest.mjs';
 

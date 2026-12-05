@@ -1,7 +1,7 @@
 import { createPrivateKey, verify } from 'node:crypto';
 import { canonicalJson, isObject, safeId, sha256 } from './runtime/protocol.mjs';
-import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './runtime/dsse.mjs';
-import { verifyNativeRuntimeCall } from './runtime/native-evidence.mjs';
+import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './governed-tools/dsse.mjs';
+import { verifyNativeRuntimeCall } from './governed-tools/native-evidence.mjs';
 import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
   OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';

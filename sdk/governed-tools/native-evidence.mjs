@@ -1,5 +1,5 @@
 import { createPrivateKey } from 'node:crypto';
-import { canonicalJson } from './protocol.mjs';
+import { canonicalJson } from '../runtime/protocol.mjs';
 import { keyPin, openDsse, signDsse } from './dsse.mjs';
 
 export const NATIVE_RUNTIME_TYPE = 'application/vnd.osuite.native-runtime-call+json';
