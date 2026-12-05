@@ -1,5 +1,7 @@
-import { sign, verify } from 'node:crypto';
-import { canonicalJson, isObject, sha256 } from './runtime/protocol.mjs';
+import { createPrivateKey, verify } from 'node:crypto';
+import { canonicalJson, isObject, safeId, sha256 } from './runtime/protocol.mjs';
+import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './runtime/dsse.mjs';
+import { verifyNativeRuntimeCall } from './runtime/native-evidence.mjs';
 import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
   OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
@@ -9,6 +11,13 @@ export { OWNER_CLOSURE_RECEIPT_SCHEMA, ownerReceiptPayload } from './governed-to
 export const NATIVE_PROOF_TYPE = 'application/vnd.in-toto+json';
 export const NATIVE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint+json';
 export const NATIVE_CHECKPOINT_SCOPE = 'registered_native_tools';
+export const NATIVE_RANGE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint.v2+json';
+export const NATIVE_WITNESS_TYPE = 'application/vnd.osuite.witnessed-native-checkpoint.v1+json';
+export const NATIVE_PACKAGE_SCHEMA = 'osuite.native_proof_package.v2';
+export const NATIVE_RANGE_RECORD_SCHEMA = 'osuite.native_proof.v2';
+export const NATIVE_RANGE_CHECKPOINT_SCHEMA = 'osuite.native_checkpoint.v2';
+export const NATIVE_RANGE_PREDICATE = 'https://osuite.ai/attestations/native-tool/v2';
+export const NATIVE_RANGE_LIMIT = 1000;
 const hex = /^[0-9a-f]{64}$/;
 const actionId = /^act_[0-9a-f]{64}$/;
 const fail = code => ({ verified: false, code });
@@ -52,30 +61,14 @@ export function verifyNativeOwnerClosure(bundle, ownerPublicKey) {
     resourceReference: receipt.claims.resource_reference };
 }
 
-function pae(type, data) {
-  return Buffer.concat([Buffer.from(`DSSEv1 ${Buffer.byteLength(type)} ${type} ${data.length} `), data]);
-}
+export { signDsse as signNativeEvidence };
 
-export function signNativeEvidence(payloadType, value, signer) {
-  const payload = Buffer.from(canonicalJson(value));
-  return { payloadType, payload: payload.toString('base64'),
-    signatures: [{ keyid: signer.id, sig: sign(null, pae(payloadType, payload), signer.key).toString('base64') }] };
-}
-
-function open(envelope, payloadType, pin) {
-  if (envelope?.payloadType !== payloadType || typeof envelope.payload !== 'string' || envelope.payload.length > 1500000
-      || !Array.isArray(envelope.signatures) || envelope.signatures.length !== 1) return null;
-  if (!isObject(envelope.signatures[0])) return null;
-  const { keyid, sig } = envelope.signatures[0];
-  if (!pin || keyid !== pin.id || typeof sig !== 'string' || sig.length !== 88) return null;
-  try {
-    const data = Buffer.from(envelope.payload, 'base64'), signature = Buffer.from(sig, 'base64');
-    if (data.toString('base64') !== envelope.payload || signature.length !== 64 || signature.toString('base64') !== sig
-        || !verify(null, pae(payloadType, data), pin.key, signature)) return null;
-    const value = JSON.parse(data);
-    if (!isObject(value) || !Buffer.from(canonicalJson(value)).equals(data)) return null;
-    return { value, digest: sha256(data) };
-  } catch { return null; }
+function openLegacy(envelope, payloadType, pin) {
+  if (!pin) return null;
+  const { payload, signatures, payloadType: type } = envelope || {};
+  if (!Array.isArray(signatures) || signatures.length !== 1) return null;
+  const { keyid, sig } = signatures[0] || {};
+  return openDsse({ payloadType: type, payload, signatures: [{ keyid, sig }] }, payloadType, pin);
 }
 
 export function nativeProofRoot(entries) {
@@ -113,7 +106,7 @@ function validDelegation(predicate, issuers) {
 export function verifyNativeProofCohort(records, roots, checkpoint) {
   const proofKey = ownerReceiptKey(roots?.proof), checkpointKey = ownerReceiptKey(roots?.checkpoint);
   if (!proofKey || !checkpointKey || proofKey.id === checkpointKey.id || !Array.isArray(roots.owners)) return fail('INVALID_TRUST_ROOTS');
-  const opened = open(checkpoint, NATIVE_CHECKPOINT_TYPE, checkpointKey);
+  const opened = openLegacy(checkpoint, NATIVE_CHECKPOINT_TYPE, checkpointKey);
   const scope = opened?.value;
   const from = Date.parse(scope?.from), to = Date.parse(scope?.to);
   if (scope?.schema_version !== 'osuite.native_checkpoint.v1' || scope.scope !== NATIVE_CHECKPOINT_SCOPE
@@ -124,7 +117,7 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
   const seen = new Map();
   const outcomes = { committed: 0, absent: 0, unknown: 0 };
   for (const record of records) {
-    const decoded = open(record?.dsse_envelope, NATIVE_PROOF_TYPE, proofKey);
+    const decoded = openLegacy(record?.dsse_envelope, NATIVE_PROOF_TYPE, proofKey);
     const statement = decoded?.value, p = statement?.predicate, subject = statement?.subject;
     const created = Date.parse(p?.created_at);
     if (!decoded || record.schema_version !== 'osuite.native_proof.v1' || decoded.digest !== record.payload_sha256
@@ -157,4 +150,162 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
   }
   if (nativeProofRoot(seen) !== scope.root) return fail('CHECKPOINT_MISMATCH');
   return { verified: true, count: seen.size, outcomes };
+}
+
+export function validNativeRange(first, last) {
+  return Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first && last - first < NATIVE_RANGE_LIMIT;
+}
+
+function validRangeScope(scope) {
+  return exactFields(scope, ['org_id', 'log_id', 'first_position', 'last_position']) && safeId(scope.org_id)
+    && typeof scope.log_id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(scope.log_id)
+    && validNativeRange(scope.first_position, scope.last_position);
+}
+
+export function nativeRangeHead(records, scope) {
+  let head = sha256(canonicalJson([NATIVE_RANGE_CHECKPOINT_SCHEMA, scope]));
+  for (const record of records) head = sha256(canonicalJson([head, sha256(canonicalJson(record))]));
+  return head;
+}
+
+function openRangeCheckpoint(candidate, pin) {
+  const value = pin && openDsse(candidate, NATIVE_RANGE_CHECKPOINT_TYPE, pin)?.value;
+  if (!exactFields(value, ['schema_version', 'scope', 'count', 'head']) || value.schema_version !== NATIVE_RANGE_CHECKPOINT_SCHEMA
+      || !validRangeScope(value.scope) || typeof value.head !== 'string' || !hex.test(value.head)
+      || value.count !== value.scope.last_position - value.scope.first_position + 1) return null;
+  return value;
+}
+
+function packageRecords(bundles) {
+  if (Array.isArray(bundles)) return bundles;
+  return exactFields(bundles, ['schema_version', 'records']) && bundles.schema_version === NATIVE_PACKAGE_SCHEMA
+    && Array.isArray(bundles.records) ? bundles.records : null;
+}
+
+export function witnessNativeCheckpoint(candidate, { bundles, checkpointPublicKey, witnessPrivateKey, scope } = {}) {
+  const authority = publicKeyPin(checkpointPublicKey, 'ed25519');
+  const checkpoint = openRangeCheckpoint(candidate, authority);
+  if (!checkpoint) throw new Error('INVALID_STUDIO_CHECKPOINT');
+  if (!validRangeScope(scope) || canonicalJson(scope) !== canonicalJson(checkpoint.scope)) throw new Error('CHECKPOINT_SCOPE_MISMATCH');
+  const records = packageRecords(bundles);
+  if (records?.length !== checkpoint.count || nativeRangeHead(records, scope) !== checkpoint.head) throw new Error('CHECKPOINT_HEAD_MISMATCH');
+  const key = witnessPrivateKey?.type === 'private' ? witnessPrivateKey : createPrivateKey(witnessPrivateKey);
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('INVALID_WITNESS_KEY');
+  const witness = keyPin(key);
+  if (authority.id === witness.id) throw new Error('WITNESS_MUST_USE_OWN_KEY');
+  return signDsse(NATIVE_WITNESS_TYPE, candidate, witness);
+}
+
+function checkRuntime(record, envelope, marker, roots) {
+  const signing = envelope.native_runtime_signing;
+  const status = signing?.status ?? 'missing';
+  if (record.runtime_signing !== status) return 'RUNTIME_SIGNING_STATUS_MISMATCH';
+  if (status === 'not_configured' && !signing.dsse_envelope) return 'RUNTIME_SIGNING_NOT_CONFIGURED';
+  const dsse = signing?.dsse_envelope;
+  if (!dsse?.signatures?.length) return 'RUNTIME_SIGNATURE_MISSING';
+  const pins = (roots?.runtimes || []).filter(root => root?.agent_id === envelope.agent_id)
+    .map(root => publicKeyPin(root.public_key, 'rsa')).filter(pin => pin?.id === dsse.signatures[0]?.keyid);
+  const scope = { orgId: envelope.org_id, agentId: envelope.agent_id, actionId: envelope.action_id, marker };
+  if (status !== 'signed' || pins.length !== 1 || !verifyNativeRuntimeCall(dsse, pins[0], scope)) return 'INVALID_RUNTIME_SIGNATURE';
+  return null;
+}
+
+function checkOwner(proof, predicate, roots, authorityIds) {
+  if (!proof.outcome?.native_owner_receipt || !proof.outcome?.native_owner_closure) return fail('OWNER_CLOSURE_MISSING');
+  const { native_resource: resource, business_authority: businessAuthority } = proof.action_envelope;
+  const owners = (roots?.owners || []).filter(root => root?.resource_id === resource?.resource_id
+    && ownerReceiptKey(root.public_key)?.id === resource?.key_id);
+  if (!resource?.key_id || owners.length !== 1 || authorityIds.includes(resource.key_id)) return fail('INVALID_OWNER_KEY');
+  const observation = proof.outcome.native_owner_closure.original;
+  const outcome = verifyNativeOwnerClosure(proof, owners[0].public_key);
+  if (!outcome.verified) return outcome;
+  if (canonicalJson(observation) !== canonicalJson(predicate.observation)) return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+  if (!validDelegation({ ...predicate, timestamp_start: observation.timestamp_start, business_authority: businessAuthority,
+    approval_receipts: proof.approval_receipts }, roots.issuers)) return fail('INVALID_DELEGATION');
+  return outcome;
+}
+
+function checkRecord(record, proofPin, roots, authorityIds) {
+  const reasons = [];
+  const failRecord = code => ({ reasons: [...reasons, code], outcome: 'unknown' });
+  if (!exactFields(record, ['schema_version', 'payload_sha256', 'proof_signing', 'runtime_signing', 'dsse_envelope'])
+      || record.schema_version !== NATIVE_RANGE_RECORD_SCHEMA) return failRecord('INVALID_RECORD');
+  const unsigned = record.proof_signing === 'not_configured';
+  const envelope = record.dsse_envelope;
+  if (unsigned) reasons.push('PROOF_SIGNING_NOT_CONFIGURED');
+  else if (!envelope?.signatures?.length) reasons.push('PROOF_SIGNATURE_MISSING');
+  const opened = unsigned ? openDsse(envelope, NATIVE_PROOF_TYPE) : proofPin && openDsse(envelope, NATIVE_PROOF_TYPE, proofPin);
+  if (!opened || (!unsigned && record.proof_signing !== 'signed')) {
+    return reasons.length ? { reasons, outcome: 'unknown' } : failRecord('INVALID_PROOF_SIGNATURE');
+  }
+  const statement = opened.value;
+  const p = statement.predicate;
+  const proof = p?.proof_bundle;
+  const action = proof?.action_envelope;
+  let marker;
+  try { marker = JSON.parse(action?.input_summary)?.osuite_native_call; } catch { return failRecord('INVALID_RECORD_BINDING'); }
+  if (opened.digest !== record.payload_sha256 || statement._type !== 'https://in-toto.io/Statement/v1'
+      || statement.predicateType !== NATIVE_RANGE_PREDICATE || proof.schema_version !== 'osuite.proof_bundle.v1'
+      || proof.derived_from_legacy || action.runtime_family !== 'sdk_tool_runtime' || action.adapter_mode !== 'sdk_wrapper'
+      || !actionId.test(p.action_id || '') || !safeId(p.agent_id) || !safeId(p.org_id)
+      || action.action_id !== p.action_id || action.agent_id !== p.agent_id || action.org_id !== p.org_id
+      || marker?.schema_version !== 'osuite.native_tool_call.v1'
+      || ![marker.input_digest, marker.binding_digest, marker.operation_digest].every(value => typeof value === 'string' && hex.test(value))
+      || !Array.isArray(statement.subject) || statement.subject.length !== 1 || statement.subject[0]?.name !== p.action_id
+      || proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
+      || `sha256:${statement.subject[0]?.digest?.sha256}` !== proof.manifest.digest) return failRecord('INVALID_RECORD_BINDING');
+  const runtime = checkRuntime(record, action, marker, roots);
+  if (runtime) reasons.push(runtime);
+  const owner = checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, authorityIds);
+  if (!owner.verified) reasons.push(owner.code);
+  return { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position, reasons,
+    outcome: owner.outcome ?? 'unknown' };
+}
+
+export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPublicKey, scope: expectedScope } = {}) {
+  const reasons = [];
+  const proofPin = publicKeyPin(roots?.proof, 'ed25519');
+  const checkpointPin = publicKeyPin(roots?.checkpoint, 'ed25519');
+  const witnessPin = publicKeyPin(witnessPublicKey, 'ed25519');
+  const authorityIds = [proofPin?.id, checkpointPin?.id, witnessPin?.id];
+  const validRoots = new Set(authorityIds).size === 3 && authorityIds.every(Boolean)
+    && Array.isArray(roots?.runtimes) && Array.isArray(roots?.owners);
+  if (!validRoots) reasons.push('INVALID_TRUST_ROOTS');
+  const witnessed = witnessPin && openDsse(checkpoint, NATIVE_WITNESS_TYPE, witnessPin);
+  if (!witnessed) reasons.push('INVALID_WITNESS_SIGNATURE');
+  const claim = witnessed && openRangeCheckpoint(witnessed.value, checkpointPin);
+  if (witnessed && !claim) reasons.push('INVALID_STUDIO_CHECKPOINT');
+  const scope = claim?.scope ?? null;
+  if (scope && expectedScope !== undefined && (!validRangeScope(expectedScope) || canonicalJson(scope) !== canonicalJson(expectedScope))) {
+    reasons.push('CHECKPOINT_SCOPE_MISMATCH');
+  }
+  const records = packageRecords(bundles);
+  if (!records || records.length > NATIVE_RANGE_LIMIT) {
+    return { verified: false, scope, reasons: [...reasons, 'INVALID_PACKAGE'], count: 0, records: [] };
+  }
+  if (claim) {
+    if (records.length !== claim.count) reasons.push('INCOMPLETE_RANGE');
+    try {
+      if (nativeRangeHead(records, scope) !== claim.head) reasons.push('CHECKPOINT_HEAD_MISMATCH');
+    } catch { reasons.push('INVALID_PACKAGE'); }
+  }
+  const seen = new Set();
+  const outcomes = { committed: 0, absent: 0, unknown: 0 };
+  const results = Array.from(records, (record, index) => {
+    let result;
+    try { result = checkRecord(record, proofPin, roots, authorityIds); }
+    catch { result = { reasons: ['INVALID_RECORD'], outcome: 'unknown' }; }
+    const { action_id, org_id, log_id, position, outcome, reasons: issues } = result;
+    if (action_id) {
+      if (seen.has(action_id)) issues.push('DUPLICATE_RECORD');
+      seen.add(action_id);
+      if (scope && (org_id !== scope.org_id || log_id !== scope.log_id || !Number.isSafeInteger(position)
+          || position < scope.first_position || position > scope.last_position)) issues.push('RECORD_OUTSIDE_CHECKPOINT');
+      else if (scope && position !== scope.first_position + index) issues.push('RECORD_OUT_OF_ORDER');
+    }
+    outcomes[outcome]++;
+    return { index, position: position ?? null, action_id: action_id ?? null, outcome, verified: issues.length === 0, reasons: issues };
+  });
+  if (results.some(record => !record.verified)) reasons.push('RECORD_VERIFICATION_FAILED');
+  return { verified: reasons.length === 0, scope, reasons, count: records.length, outcomes, records: results };
 }

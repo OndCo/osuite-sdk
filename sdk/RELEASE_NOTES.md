@@ -1,3 +1,10 @@
+# SDK 2.19.0 release notes
+
+- Export continuous ranges of tamper-evident native records from a Studio with the proof log migration.
+- The runtime adds DSSE evidence for the actor and input. Native packages carry v2 owner findings for committed and absent outcomes.
+- Run `osuite checkpoint witness` in the custodian's own environment. Run `osuite checkpoint verify` with the custodian's public key, checkpoint, and pinned authority keys.
+- Keep using the existing verification functions for older proof formats. See [native proof packages](GOVERNED_TOOLS.md#native-proof-packages-and-independent-checkpoints).
+
 # SDK 2.18.0 release notes
 
 - Reopen the same governed tools journal and call `reconcile` to read an authenticated owner closure.

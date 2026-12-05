@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
+import { signNativeRuntimeCall } from '../runtime/native-evidence.mjs';
 import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/guard-timeout.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';
@@ -99,6 +100,7 @@ export function createStudioAuthority(config, journalPath) {
     const phase = record.state === 'held' ? 'redeeming' : 'requesting';
     const { api, effective } = await current(aborted);
     if (aborted()) reject('ABORTED');
+    const runtimeEvidence = signNativeRuntimeCall(effective, { ...record, operationDigest: sha256(record.operationId) });
     const session = await api.request('POST', '/api/runtime-sessions', {
       runtime_session_id: record.sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
       runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper', client_name: 'osuite/governed-tools',
@@ -128,7 +130,8 @@ export function createStudioAuthority(config, journalPath) {
             claim();
             dispatchDeadline = performance.now() + actionWindow.timeoutMs;
           }
-          if (guardRequest && phase === 'requesting') body = { ...body, native_guard_replay: 'v1' };
+          if (guardRequest || registering) body = { ...body, native_runtime_evidence: runtimeEvidence };
+          if (guardRequest && phase === 'requesting') body.native_guard_replay = 'v1';
           const window = registering ? actionWindow : guardRequest ? { timeoutMs: guardTimeoutMs, signal } : options;
           const response = await api.request(method, endpoint, body, {
             ...window, readForbiddenBody: registering || guardRequest,

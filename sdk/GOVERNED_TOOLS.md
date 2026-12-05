@@ -201,16 +201,112 @@ offline. It accepts the export or its `proof_bundle` member. The Studio
 record is tamper-evident. The owner's signature authenticates the scoped
 resource finding and binds it to the earlier proof and the runtime observation.
 
-For the native cohort export, use `GET /api/proof/export?format=native`
-with `from` and `to` in UTC. Use `format=native-checkpoint` to obtain its
-checkpoint separately.
-The window includes registered, verified native actions by creation time.
-Studio reads `OSUITE_NATIVE_PROOF_SIGNING_KEY` and
-`OSUITE_NATIVE_CHECKPOINT_SIGNING_KEY` as separately provisioned base64
-Ed25519 PKCS8 DER keys. Give the reviewer the public keys through a trusted
-channel along with the pinned owner keys. `verifyNativeProofCohort` from
-`osuite/native-proof` verifies the signed records and checkpoint offline and
-counts committed, absent and unknown outcomes.
+### Native proof packages and independent checkpoints
+
+Use Studio with the native proof log migration and SDK 2.19 or later.
+Configure distinct base64 Ed25519 PKCS8 DER keys in
+`OSUITE_NATIVE_PROOF_SIGNING_KEY` and `OSUITE_NATIVE_CHECKPOINT_SIGNING_KEY`.
+Enroll the runtime RSA identity in the workspace. Configure the resource owner's
+v2 closure adapter. Call `reconcile` to collect its committed or absent finding.
+
+Use a workspace evidence credential for these requests.
+
+| GET `/api/proof/export` query | Result |
+| --- | --- |
+| `format=native-log` | Workspace ID, log UUID, and latest assigned position. |
+| `format=native&first=1&last=100` | Ordered `osuite.native_proof_package.v2` records for an inclusive interval. |
+| `format=native-checkpoint&first=1&last=100` | Studio's checkpoint candidate for the same interval. |
+
+Each workspace log starts at position 1. An action gets a position when its
+insert commits. Earlier actions get positions in creation order during migration.
+Use up to 1,000 positions per request. An export with missing evidence fails.
+An action update can change the record digest while keeping its position. Export
+after the intended owner findings have settled. Freeze the package and the
+checkpoint together.
+
+The Studio candidate is Ed25519 DSSE with payload type
+`application/vnd.osuite.native-checkpoint.v2+json`. Its
+`osuite.native_checkpoint.v2` payload carries `scope`, `count`, and `head`.
+Scope contains `org_id`, `log_id`, `first_position`, and `last_position`.
+The head starts with SHA-256 of canonical JSON `[checkpoint_schema, scope]`.
+For each record in order, hash canonical JSON `[previous_head, record_digest]`.
+The record digest covers the full canonical record, including its DSSE envelope.
+Canonical JSON sorts object keys, preserves array order, and uses UTF-8.
+Hashes and public key fingerprints are lowercase SHA-256 hex.
+
+### Run the witness offline
+
+The custodian controls a separate machine or account and an Ed25519 key.
+Keep the private key in that domain. Give the verifier the witness public key
+through a separate trusted channel. Get Studio, runtime and owner public keys
+from their authorities. Pin them before collecting the package.
+
+Choose the workspace and position interval under the custodian's own procedure.
+Read the log UUID through a workspace evidence credential the custodian controls.
+Save the chosen scope in `scope.json`. Collect `bundles.json` and `candidate.json`
+for those positions. The witness tool checks the pinned Studio signature, the
+chosen scope, and the head over the files it receives. Store its output in the
+custodian's archive. Each output path is written once.
+
+```sh
+umask 077
+openssl genpkey -algorithm Ed25519 -out witness.pem
+openssl pkey -in witness.pem -pubout -out witness.pub.pem
+osuite checkpoint witness --bundles bundles.json --candidate candidate.json \
+  --checkpoint-key studio-checkpoint.pub.pem --scope scope.json \
+  --witness-key witness.pem --out witnessed.json
+```
+
+The witnessed checkpoint is DSSE with payload type
+`application/vnd.osuite.witnessed-native-checkpoint.v1+json`. Its payload is
+the entire Studio candidate, including the Studio signature. The witness states
+which exact range and bytes it observed. A claim about events that never reached
+the log requires the custodian's own intake evidence.
+
+### Verify a package offline
+
+Give the verifier the packages, the authority keys, and the witnessed checkpoint.
+Deliver `witnessed.json` and `witness.pub.pem` from the custodian's archive.
+The optional scope file pins the independently planned range on the verifier too.
+
+```sh
+osuite checkpoint verify --bundles bundles.json --checkpoint witnessed.json \
+  --keys authority-keys.json --witness-key witness.pub.pem --scope scope.json
+```
+
+Use a JSON key file in this shape. Studio and runtime keys can be PEM or base64
+SPKI DER. Owner keys use base64 SPKI DER. Keep old runtime pins for records that
+precede a key rotation. Add `issuers` with `id`, `org_id` and `public_key` for
+delegated records.
+
+```json
+{
+  "proof": "STUDIO_PROOF_PUBLIC_KEY",
+  "checkpoint": "STUDIO_CHECKPOINT_PUBLIC_KEY",
+  "runtimes": [{ "agent_id": "runtime-1", "public_key": "RUNTIME_RSA_PUBLIC_KEY" }],
+  "owners": [{ "resource_id": "refund-ledger", "public_key": "OWNER_ED25519_PUBLIC_KEY" }]
+}
+```
+
+`verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPublicKey, scope })`
+from `osuite/native-proof` returns the same JSON as the CLI. It reports the
+overall result and reasons for each record. The CLI exits with status 1 on
+failure. Studio's records are tamper-evident. The runtime DSSE binds the actor
+and input. Each v2 owner signature binds the workspace, action, resource, and
+input digest to the original observation and proof. A committed finding names the
+resource reference. An absent finding comes from a complete read with a write
+fence in that same scope.
+
+`RUNTIME_SIGNING_NOT_CONFIGURED` means the action had no configured signing
+identity. `RUNTIME_SIGNATURE_MISSING` means the record lacks the runtime DSSE
+evidence. This includes historical native records with only HTTP signatures.
+`PROOF_SIGNING_NOT_CONFIGURED` reports a missing Studio export key.
+The overall result fails if any required signature or owner finding is missing.
+The outcome stays `unknown` when the owner finding cannot be verified.
+
+Existing single-action exports still use `verifyNativeOwnerClosure`. Existing
+`from` and `to` native windows still use `verifyNativeProofCohort` and their
+Studio checkpoint. Independent verification uses the position-based format.
 
 ### Delegated Calls
 

@@ -177,7 +177,7 @@ const CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(process.argv[2])
   && process.argv.slice(3).some(value => /^--(?:controlled-transfers|require-controlled-transfers)(?:=|$)/.test(value));
 const NATIVE_RUNTIME_DOCTOR = process.argv[2] === 'doctor'
   && process.argv.slice(3).some(value => /^--runtime(?:=|$)/.test(value));
-loadProjectEnvironment();
+if (process.argv[2] !== 'checkpoint') loadProjectEnvironment();
 
 function envValue(name, fallback) {
   return process.env[name] || process.env[fallback] || '';
@@ -800,6 +800,7 @@ function printHelp() {
   write('  osuite adapters [status|coverage]       Explain Runtime Coverage tiers and next steps');
   write('  osuite adapter init <name>             Scaffold an enterprise custom adapter mapping');
   write('  osuite adapter test <file>             Validate an enterprise custom adapter mapping');
+  write('  osuite checkpoint witness|verify      Countersign or verify a native checkpoint offline');
   write('  osuite external status                Show external verifier network setup and usage');
   write('  osuite external configure --provider babyblue_invinoveritas --mode shadow --api-key <key> --expected-source-class independent_mediator');
   write('  osuite connect [auto|codex|claude|cursor|sdk|mcp]  Detect runtime and start browser handoff');
@@ -1890,6 +1891,10 @@ async function main() {
   if (!command) return onboardingWelcome();
   if (['help', '--help', '-h'].includes(command)) return printHelp();
   if (['version', '--version', '-v'].includes(command)) return write(pkg.version);
+  if (command === 'checkpoint') {
+    const { runCheckpointCommand } = await import('./checkpointCli.mjs');
+    return runCheckpointCommand(process.argv.slice(3), write);
+  }
   if (CONTROLLED_TRANSFER_CLI) return controlledTransferCommand(command, args);
   if (NATIVE_RUNTIME_DOCTOR) {
     if (args._.length || !['sdk', 'mcp'].includes(args.runtime) || Object.keys(args).some(key => !['_', 'runtime'].includes(key))) {
