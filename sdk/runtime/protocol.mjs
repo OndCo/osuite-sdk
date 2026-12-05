@@ -67,7 +67,8 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         if (config.privateKeyBase64) {
           try {
             const key = createPrivateKey(Buffer.from(config.privateKeyBase64, 'base64'));
-            payload._signature = sign('sha256', Buffer.from(canonicalJson(payload)), key).toString('base64');
+            payload._signature = sign(key.asymmetricKeyType === 'ed25519' ? null : 'sha256',
+              Buffer.from(canonicalJson(payload)), key).toString('base64');
           } catch {
             // A supplied but invalid key is never an instruction to send unsigned.
             return { ok: false, status: 0, error: 'signing_unavailable' };

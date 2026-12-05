@@ -1,6 +1,7 @@
 import { types } from 'node:util';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
 import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, nativeAmountIssue, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
+import { isPrincipalDelegationCode } from './principal-delegation.mjs';
 
 export const CALL_SCHEMA = 'osuite.native_tool_call.v1';
 export const COVERAGE = 'wrapped-call-only';
@@ -31,7 +32,7 @@ function recoveryGuidance(code, state, details) {
   else if (['OUTCOME_UNKNOWN', 'UNCERTAIN', 'BINDING_MISMATCH', 'CONFLICT'].includes(code)) nextStep = 'reconcile_without_resend';
   else if (code?.startsWith('JOURNAL_')) nextStep = 'repair_journal';
   else if (code === 'CURRENT_AUTHORITY_UNAVAILABLE') nextStep = details?.retrySameOperation ? 'retry_same_operation' : 'restore_connection';
-  else if (['POLICY_DENIED', 'APPROVAL_EXPIRED', 'CANCELLED'].includes(code)
+  else if (['POLICY_DENIED', 'APPROVAL_EXPIRED', 'CANCELLED'].includes(code) || isPrincipalDelegationCode(code)
     || ['denied', 'expired', 'cancelled'].includes(state)) nextStep = 'stop';
   else if (code === 'AWAITING_APPROVAL' || (!code && state === 'held')) nextStep = 'review_same_operation';
   else if (['requesting', 'redeeming', 'dispatching', 'uncertain', 'uncertain_request', 'uncertain_redemption'].includes(state)) nextStep = 'reconcile_without_resend';
@@ -182,6 +183,8 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
     ...(binding.businessKey === undefined ? {} : { businessKey: binding.businessKey }),
     ...(binding.ownerReceipt ? { nativeResource: binding.ownerReceipt.resource } : {}),
     ...(binding.delegation ? { delegationRequired: true } : {}),
+    ...(binding.principalDelegation ? { principalDelegation: { resourceId: binding.principalDelegation.resourceId,
+      objectPath: binding.principalDelegation.objectPath } } : {}),
     ...(binding.recovery ? { recovery: { revision: binding.recovery.revision,
       resourceId: binding.recovery.resourceId, contract: binding.recovery.contract } } : {}) }));
   const identity = sha256(canonicalJson([scope, operationId]));
@@ -196,7 +199,8 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
     ...(binding.ownerReceipt ? { native_resource: { ...binding.ownerReceipt.resource, input_digest: inputDigest } } : {}),
     tool_input_digest: inputDigest, runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper' });
   return Object.freeze({ params: native, context, marker, record: Object.freeze({ scope, operationId,
-    inputDigest, bindingDigest, contextDigest: sha256(canonicalJson(context)), actionId, sessionId, toolUseId }) });
+    inputDigest, bindingDigest, contextDigest: sha256(canonicalJson(context)), actionId, sessionId, toolUseId }),
+    ...(binding.principalDelegation ? { principalObjectId: readOwnPath(native.arguments, binding.principalDelegation.objectPath) } : {}) });
 }
 
 function matchesStoredSummary(value, record) {
@@ -204,6 +208,7 @@ function matchesStoredSummary(value, record) {
   const marker = summary?.osuite_native_call;
   return marker?.schema_version === CALL_SCHEMA && marker.operation_digest === sha256(record.operationId)
     && marker.input_digest === record.inputDigest && marker.binding_digest === record.bindingDigest
+    && (!record.principalTarget || canonicalJson(marker.principal_delegation) === canonicalJson(record.principalTarget))
     && (!record.recovery || canonicalJson(summary.osuite_native_recovery) === canonicalJson(record.recovery));
 }
 
@@ -225,6 +230,7 @@ export function matchesStoredAction(payload, record, config) {
       && (!record.nativeAmount || canonicalJson(envelope.native_amount) === canonicalJson(record.nativeAmount))
       && (!record.nativeResource || canonicalJson(envelope.native_resource) === canonicalJson(record.nativeResource))
       && (!record.delegationDigest || envelope.business_authority?.assertion_digest === record.delegationDigest)
+      && (!record.principalTarget || envelope.principal_evidence?.chain_digest === record.principalTarget.chain_digest)
       && matchesStoredSummary(action.input_summary, record) && matchesStoredSummary(envelope.input_summary, record);
   } catch { return false; }
 }

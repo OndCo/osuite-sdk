@@ -1,12 +1,14 @@
 import { createPrivateKey, verify } from 'node:crypto';
 import { canonicalJson, isObject, safeId, sha256 } from './runtime/protocol.mjs';
 import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './governed-tools/dsse.mjs';
-import { verifyNativeRuntimeCall } from './governed-tools/native-evidence.mjs';
+import { nativeRuntimeKeyPin, verifyNativeRuntimeCall } from './governed-tools/native-evidence.mjs';
+import { isPrincipalLinkDigest, verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
 import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
   OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
 
 export { OWNER_CLOSURE_RECEIPT_SCHEMA, ownerReceiptPayload } from './governed-tools/owner-receipt.mjs';
+export { verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
 
 export const NATIVE_PROOF_TYPE = 'application/vnd.in-toto+json';
 export const NATIVE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint+json';
@@ -127,6 +129,8 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
         || !hex.test(p.input_digest || '') || !hex.test(p.binding_digest || '') || !['committed', 'absent', 'unknown'].includes(p.outcome)) return fail('INVALID_RECORD');
     if (seen.has(p.action_id)) return fail('DUPLICATE_RECORD');
     if (!validDelegation(p, roots.issuers)) return fail('INVALID_DELEGATION');
+    const principal = checkPrincipalEvidence(p, p.input_summary?.osuite_native_call, roots);
+    if (principal && !principal.verified) return principal;
     if (p.outcome === 'unknown') {
       if (p.owner_receipt !== null || p.owner_closure != null) return fail('INVALID_OWNER_RECEIPT');
     } else {
@@ -203,11 +207,63 @@ function checkRuntime(record, envelope, marker, roots) {
   if (status === 'not_configured' && !signing.dsse_envelope) return 'RUNTIME_SIGNING_NOT_CONFIGURED';
   const dsse = signing?.dsse_envelope;
   if (!dsse?.signatures?.length) return 'RUNTIME_SIGNATURE_MISSING';
-  const pins = (roots?.runtimes || []).filter(root => root?.agent_id === envelope.agent_id)
-    .map(root => publicKeyPin(root.public_key, 'rsa')).filter(pin => pin?.id === dsse.signatures[0]?.keyid);
+  const pins = (Array.isArray(roots?.runtimes) ? roots.runtimes : []).filter(root => root?.agent_id === envelope.agent_id
+    && (root.org_id === envelope.org_id || (!marker?.principal_delegation && root.org_id === undefined)))
+    .map(root => nativeRuntimeKeyPin(root.public_key)).filter(pin => pin?.id === dsse.signatures[0]?.keyid);
   const scope = { orgId: envelope.org_id, agentId: envelope.agent_id, actionId: envelope.action_id, marker };
   if (status !== 'signed' || pins.length !== 1 || !verifyNativeRuntimeCall(dsse, pins[0], scope)) return 'INVALID_RUNTIME_SIGNATURE';
   return null;
+}
+
+function checkPrincipalEvidence(action, marker, roots, runtimeIssue = undefined) {
+  if (!action || (!Object.hasOwn(marker || {}, 'principal_delegation') && !Object.hasOwn(action, 'principal_evidence'))) return null;
+  const evidence = action.principal_evidence, target = marker?.principal_delegation;
+  if (!evidence || !target) return fail('PRINCIPAL_DELEGATION_MISSING');
+  if (!exactFields(evidence, ['checked_at', 'expires_at', 'chain_digest', 'chain']) || evidence.chain_digest !== target.chain_digest
+      || target.action_type !== action.action_type || (action.native_resource && action.native_resource.resource_id !== target.resource_id)) {
+    return fail('PRINCIPAL_DELEGATION_INVALID');
+  }
+  const runtime = runtimeIssue === undefined ? checkRuntime({ runtime_signing: 'signed' }, action, marker, roots) : runtimeIssue;
+  if (runtime) return fail(runtime);
+  const revocations = roots?.principalRevocations ?? [];
+  if (!Array.isArray(revocations) || revocations.some(row => !safeId(row?.org_id)
+      || !isPrincipalLinkDigest(row.link_digest) || typeof row.revoked_at !== 'string' || !Number.isFinite(Date.parse(row.revoked_at)))) {
+    return fail('INVALID_TRUST_ROOTS');
+  }
+  const revokedDigests = revocations.filter(row => row.org_id === action.org_id
+    && Date.parse(row.revoked_at) <= Date.parse(evidence.checked_at)).map(row => row.link_digest);
+  const result = verifyPrincipalDelegation({ chain: evidence.chain, orgId: action.org_id, agentId: action.agent_id, target,
+    principals: roots?.principals, origins: roots?.origins, checkedAt: evidence.checked_at, revokedDigests });
+  if (!result.verified) return result;
+  if (result.expires_at !== evidence.expires_at) return fail('PRINCIPAL_DELEGATION_INVALID');
+  return { ...result, checked_at: evidence.checked_at, action_id: action.action_id, org_id: action.org_id,
+    agent_id: action.agent_id, resource_id: target.resource_id, object_id: target.object_id, action_type: target.action_type };
+}
+
+// Check one signed native record's principal evidence, independently of owner
+// closure and completeness. Use the package verifier for both of those claims.
+export function verifyNativePrincipalRecord(record, roots) {
+  const proofPin = publicKeyPin(roots?.proof, 'ed25519');
+  if (!proofPin) return fail('INVALID_TRUST_ROOTS');
+  const range = record?.schema_version === NATIVE_RANGE_RECORD_SCHEMA;
+  if (!range && record?.schema_version !== 'osuite.native_proof.v1') return fail('INVALID_RECORD');
+  const opened = openDsse(record.dsse_envelope, NATIVE_PROOF_TYPE, proofPin);
+  const statement = opened?.value, predicate = statement?.predicate;
+  if (!opened || opened.digest !== record.payload_sha256 || statement._type !== 'https://in-toto.io/Statement/v1'
+      || statement.predicateType !== (range ? NATIVE_RANGE_PREDICATE : 'https://osuite.ai/attestations/native-tool/v1')
+      || !predicate || !actionId.test(predicate.action_id || '') || !safeId(predicate.agent_id) || !safeId(predicate.org_id)
+      || !Array.isArray(statement.subject) || statement.subject.length !== 1 || statement.subject[0]?.name !== predicate.action_id
+      || !isPrincipalLinkDigest(statement.subject[0]?.digest?.sha256)) return fail('INVALID_RECORD');
+  const proof = predicate.proof_bundle, action = range ? proof?.action_envelope : predicate;
+  if (!action || action.action_id !== predicate.action_id || action.agent_id !== predicate.agent_id || action.org_id !== predicate.org_id
+      || (range && (proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
+        || `sha256:${statement.subject?.[0]?.digest?.sha256}` !== proof.manifest.digest))) return fail('INVALID_RECORD_BINDING');
+  let summary = action.input_summary;
+  try { if (typeof summary === 'string') summary = JSON.parse(summary); } catch { return fail('INVALID_RECORD_BINDING'); }
+  const marker = summary?.osuite_native_call;
+  if (marker?.schema_version !== 'osuite.native_tool_call.v1' || ![marker.input_digest, marker.binding_digest, marker.operation_digest].every(isPrincipalLinkDigest)
+      || (!range && marker.input_digest !== predicate.input_digest)) return fail('INVALID_RECORD_BINDING');
+  return checkPrincipalEvidence(action, marker, roots) || fail('PRINCIPAL_DELEGATION_MISSING');
 }
 
 function checkOwner(proof, predicate, roots, authorityIds) {
@@ -255,11 +311,13 @@ function checkRecord(record, proofPin, roots, authorityIds) {
       || proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
       || `sha256:${statement.subject[0]?.digest?.sha256}` !== proof.manifest.digest) return failRecord('INVALID_RECORD_BINDING');
   const runtime = checkRuntime(record, action, marker, roots);
+  const principal = checkPrincipalEvidence(action, marker, roots, runtime);
   if (runtime) reasons.push(runtime);
+  if (principal && !principal.verified && principal.code !== runtime) reasons.push(principal.code);
   const owner = checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, authorityIds);
   if (!owner.verified) reasons.push(owner.code);
   return { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position, reasons,
-    outcome: owner.outcome ?? 'unknown' };
+    outcome: owner.outcome ?? 'unknown', ...(principal?.verified ? { principal } : {}) };
 }
 
 export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPublicKey, scope: expectedScope } = {}) {
@@ -295,7 +353,7 @@ export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPu
     let result;
     try { result = checkRecord(record, proofPin, roots, authorityIds); }
     catch { result = { reasons: ['INVALID_RECORD'], outcome: 'unknown' }; }
-    const { action_id, org_id, log_id, position, outcome, reasons: issues } = result;
+    const { action_id, org_id, log_id, position, outcome, principal, reasons: issues } = result;
     if (action_id) {
       if (seen.has(action_id)) issues.push('DUPLICATE_RECORD');
       seen.add(action_id);
@@ -304,7 +362,8 @@ export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPu
       else if (scope && position !== scope.first_position + index) issues.push('RECORD_OUT_OF_ORDER');
     }
     outcomes[outcome]++;
-    return { index, position: position ?? null, action_id: action_id ?? null, outcome, verified: issues.length === 0, reasons: issues };
+    return { index, position: position ?? null, action_id: action_id ?? null, outcome, verified: issues.length === 0, reasons: issues,
+      ...(principal ? { principal } : {}) };
   });
   if (results.some(record => !record.verified)) reasons.push('RECORD_VERIFICATION_FAILED');
   return { verified: reasons.length === 0, scope, reasons, count: records.length, outcomes, records: results };

@@ -325,6 +325,89 @@ List the native agent IDs that require v2 assertions in
 include the trusted issuer public keys in `roots.issuers` as entries with
 `id`, `org_id` and `public_key`.
 
+### Multi-hop principal evidence
+
+Use `principalDelegation` on a tool binding when a user or service authorizes
+other principals to act. Give each principal its own workspace-registered
+Ed25519 signing key. Use the member's Studio user ID as the user principal ID
+and register its public key under `user.<user ID>` in `/api/identities`. Use the
+registered agent ID for a service principal. The executor uses its installed
+SDK identity and must be the last recipient. The workspace administrator pins
+which origins may delegate and the scope each origin can grant.
+
+The origin signs once. Each recipient signs the next link and supplies the
+previous signed link to `signPrincipalHop`. An ID is generated unless the
+signer supplies one. In this example `requesterPrivateKey`, `plannerPrivateKey`
+and `approverPrivateKey` refer to keys held by their respective signers.
+
+```js
+import { signPrincipalGrant, signPrincipalHop } from 'osuite/governed-tools';
+
+const requester = { type: 'user', id: 'usr_123' };
+const planner = { type: 'service', id: 'refund-planner' };
+const approver = { type: 'user', id: 'usr_456' };
+const executor = { type: 'service', id: 'refund-executor' };
+const org_id = 'org_example';
+const issued_at = new Date().toISOString();
+const expires_at = new Date(Date.now() + 300_000).toISOString();
+const scope = { resource_id: 'refund-ledger', object_ids: null, actions: ['refund'] };
+const grant = signPrincipalGrant({ org_id, issuer: requester, subject: planner,
+  issued_at, expires_at, scope }, requesterPrivateKey);
+const narrowed = { ...scope, object_ids: ['refund_47'] };
+const plan = signPrincipalHop(grant, { org_id, issuer: planner, subject: approver,
+  issued_at, expires_at, scope: narrowed }, plannerPrivateKey);
+const review = signPrincipalHop(plan, { org_id, issuer: approver, subject: executor,
+  issued_at, expires_at, scope: narrowed }, approverPrivateKey);
+const chain = { grant, hops: [plan, review] };
+
+const refundBinding = {
+  revision: 'refund-v1',
+  describe: () => ({ action_type: 'refund', declared_goal: 'Issue the approved refund' }),
+  principalDelegation: {
+    resourceId: 'refund-ledger',
+    objectPath: ['refundId'],
+    authorize: async () => chain,
+  },
+};
+```
+
+The binding reads the object ID from the exact frozen tool arguments. The
+authorization callback receives the object ID, resource ID, workspace, action
+type, executor ID, action ID, input digest, and frozen parameters. Return the
+same signed chain when resuming an operation. Each grant and hop has an
+absolute UTC validity window with milliseconds, a single resource ID, and up
+to 32 exact actions and object IDs. `object_ids: null` grants the entire
+resource. A chain can have one grant and up to seven hops. A hop may retain or
+narrow the scope, and it must expire by the time its parent expires. Existing
+`delegation` assertions and Studio approval policies still apply when configured.
+
+Studio checks the signed chain at Guard and again at action registration or
+approval redemption. `PRINCIPAL_DELEGATION_REQUIRED_FOR` lists native executor
+IDs that must always supply a chain. An administrator can post
+`{ link_digest: principalDelegationDigest(link) }` to
+`/api/delegations/revoke` for any grant or hop in that workspace. An SDK refusal
+reports a `PRINCIPAL_DELEGATION_` code. See the [Studio reason codes](https://ond.cc/docs/reference/policies#enforce-multi-hop-delegation).
+
+#### Verify principal evidence offline
+
+Use `verifyNativePrincipalRecord(record, roots)` from `osuite/native-proof` for
+the signed single-action native export or one signed positioned record. It
+returns the verified origin, executor, target, grant chain digest and check
+time. Use `verifyNativeProofPackage` for the additional owner outcome and
+independent checkpoint. A verified delegated record also returns `principal`.
+
+Extend the existing `roots` object using authority data obtained separately
+from the record. Include `org_id` on each delegated executor's `runtimes` entry.
+Add `principals` entries with `org_id`, `principal: { type, id }` and `public_key`.
+Add `origins` entries with `org_id`, `principal`, `key_id` (the SHA-256 of the
+DER SPKI public key), and `scope`. Supply historical keys and entitlements for
+the decision being verified. Optionally include independent
+`principalRevocations` entries with `org_id`, `link_digest` and `revoked_at`.
+The verifier evaluates those entries at the check time recorded in the signed
+Studio proof. A later revocation affects a new admission. The offline API
+`verifyPrincipalDelegation` can also check a transported chain against a known
+target, pins, explicit `checkedAt` and `revokedDigests`.
+
 Use a separately enrolled SDK/MCP identity with a current signing key. A Hook
 credential is not interchangeable with an SDK credential. The new `sdk`/`mcp`
 posture endpoint must be deployed server-side. Older servers fail explicitly;

@@ -1,3 +1,9 @@
+# SDK 2.20.0 release notes
+
+- Opt in to signed multi-hop principal evidence with `principalDelegation` on a governed tool. Studio checks the origin's entitlement, each link, the resource, object, and action before dispatch.
+- Sign and carry grants and narrowed hops with `signPrincipalGrant` and `signPrincipalHop`. Return the same chain to resume a held operation.
+- Verify an exported chain offline with `verifyNativePrincipalRecord` or `verifyNativeProofPackage` and separately pinned workspace authority. See [multi-hop principal evidence](GOVERNED_TOOLS.md#multi-hop-principal-evidence).
+
 # SDK 2.19.0 release notes
 
 - Export continuous ranges of tamper-evident native records from a Studio with the proof log migration.

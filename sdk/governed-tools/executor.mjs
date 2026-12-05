@@ -9,6 +9,8 @@ import { createStudioAuthority } from './authority.mjs';
 import { GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
 import { ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
+import { validNativePath } from './amount.mjs';
+import { principalDelegationDigest, validPrincipalTarget } from './principal-delegation.mjs';
 
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
 const terminalCodes = Object.freeze({ denied: 'POLICY_DENIED', expired: 'APPROVAL_EXPIRED', cancelled: 'CANCELLED' });
@@ -42,9 +44,26 @@ function checkedConfig(input) {
       || config.guardFailureMode !== 'block' || typeof config.apiKey !== 'string' || !config.apiKey
       || typeof config.privateKeyBase64 !== 'string' || !config.privateKeyBase64
       || config.allowInsecureHttp || !validatedBaseUrl(config.baseUrl)) reject('INVALID_CONFIGURATION');
-  try { if (createPrivateKey(Buffer.from(config.privateKeyBase64, 'base64')).asymmetricKeyType !== 'rsa') throw new Error(); }
+  try {
+    const key = createPrivateKey(Buffer.from(config.privateKeyBase64, 'base64'));
+    if (!['rsa', 'ed25519'].includes(key.asymmetricKeyType)) throw new Error();
+  }
   catch { reject('INVALID_CONFIGURATION'); }
   return Object.freeze({ ...config, baseUrl: validatedBaseUrl(config.baseUrl), approvalWaitMs: 0 });
+}
+
+function principalDelegationBinding(descriptor) {
+  if (!descriptor) return undefined;
+  if (!Object.hasOwn(descriptor, 'value') || !descriptor.value || typeof descriptor.value !== 'object'
+      || types.isProxy(descriptor.value)) reject('INVALID_MAPPING');
+  const fields = Object.getOwnPropertyDescriptors(descriptor.value);
+  const keys = ['resourceId', 'objectPath', 'authorize'];
+  if (Reflect.ownKeys(fields).length !== keys.length || keys.some(key => !Object.hasOwn(fields[key] || {}, 'value'))) reject('INVALID_MAPPING');
+  const resourceId = fields.resourceId.value, authorize = fields.authorize.value;
+  const objectPath = jsonSnapshot(fields.objectPath.value, 1024);
+  if (!safeId(resourceId) || resourceId.length > 128 || !validNativePath(objectPath)
+      || typeof authorize !== 'function' || types.isProxy(authorize)) reject('INVALID_MAPPING');
+  return Object.freeze({ resourceId, objectPath, authorize });
 }
 
 function registrySnapshot(bindings) {
@@ -88,8 +107,12 @@ function registrySnapshot(bindings) {
         ...(schemaVersion === OWNER_CLOSURE_RECEIPT_SCHEMA ? { receipt_schema: schemaVersion } : {}) });
       ownerReceipt = Object.freeze({ resource, publicKey, query });
     }
+    const principalDelegation = principalDelegationBinding(fields.principalDelegation);
+    const recovery = recoveryAdapter(fields.recovery);
+    if (principalDelegation && ((ownerReceipt && ownerReceipt.resource.resource_id !== principalDelegation.resourceId)
+        || (recovery && recovery.resourceId !== principalDelegation.resourceId))) reject('INVALID_MAPPING');
     Object.defineProperty(result, name, { value: Object.freeze({ revision: fields.revision.value,
-      describe: fields.describe.value, amount, businessKey, ownerReceipt, delegation, recovery: recoveryAdapter(fields.recovery) }), enumerable: true });
+      describe: fields.describe.value, amount, businessKey, ownerReceipt, delegation, principalDelegation, recovery }), enumerable: true });
   }
   return Object.freeze(result);
 }
@@ -138,21 +161,38 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
   const local = operationId => journal.get(scope, operationId);
   const status = record => publicStatus(record, config.baseUrl);
   async function bindDelegation(invocation) {
-    const authorize = bindings[invocation.params.name].delegation;
-    if (!authorize) return invocation;
+    const { delegation, principalDelegation } = bindings[invocation.params.name];
+    if (!delegation && !principalDelegation) return invocation;
     const { context, record } = invocation;
-    let assertion;
-    try {
-      assertion = jsonSnapshot(await authorize(Object.freeze({
-        actionId: record.actionId, inputDigest: record.inputDigest, sessionId: record.sessionId,
-        toolUseId: record.toolUseId, operationId: record.operationId, orgId: config.orgId, agentId: config.agentId,
-        params: invocation.params,
-        actionType: context.action_type, systemsTouched: context.systems_touched || Object.freeze([]),
-      })), 8192);
-    } catch { reject('DELEGATION_REQUIRED'); }
-    if (assertion?.claims?.schema_version !== 'osuite.business_authority.v2' || typeof assertion.signature !== 'string') reject('DELEGATION_REQUIRED');
-    const boundContext = jsonSnapshot({ ...context, business_authority_assertion: assertion });
-    return { ...invocation, context: boundContext,
+    const request = Object.freeze({ actionId: record.actionId, inputDigest: record.inputDigest, sessionId: record.sessionId,
+      toolUseId: record.toolUseId, operationId: record.operationId, orgId: config.orgId, agentId: config.agentId,
+      params: invocation.params, actionType: context.action_type, systemsTouched: context.systems_touched || Object.freeze([]) });
+    const additions = {};
+    let marker = invocation.marker;
+    if (delegation) {
+      let assertion;
+      try { assertion = jsonSnapshot(await delegation(request), 8192); } catch { reject('DELEGATION_REQUIRED'); }
+      if (assertion?.claims?.schema_version !== 'osuite.business_authority.v2' || typeof assertion.signature !== 'string') reject('DELEGATION_REQUIRED');
+      additions.business_authority_assertion = assertion;
+    }
+    if (principalDelegation) {
+      const resourceId = principalDelegation.resourceId, objectId = invocation.principalObjectId;
+      if (!safeId(objectId) || objectId.length > 128) reject('PRINCIPAL_DELEGATION_OBJECT_MISMATCH');
+      let chain;
+      try { chain = await principalDelegation.authorize(Object.freeze({ ...request, resourceId, objectId })); }
+      catch { reject('PRINCIPAL_DELEGATION_MISSING'); }
+      if (chain == null) reject('PRINCIPAL_DELEGATION_MISSING');
+      try { chain = jsonSnapshot(chain, 52000); } catch { reject('PRINCIPAL_DELEGATION_INVALID'); }
+      const target = { resource_id: resourceId, object_id: objectId, action_type: context.action_type,
+        chain_digest: principalDelegationDigest(chain) };
+      if (!validPrincipalTarget(target)) reject('PRINCIPAL_DELEGATION_INVALID');
+      marker = { ...marker, principal_delegation: target };
+      additions.principal_delegation = chain;
+      additions.input_summary = JSON.stringify({ ...JSON.parse(context.input_summary), osuite_native_call: marker });
+      if (additions.input_summary.length > 4000) reject('INVALID_MAPPING');
+    }
+    const boundContext = jsonSnapshot({ ...context, ...additions });
+    return { ...invocation, context: boundContext, marker,
       record: { ...record, contextDigest: sha256(canonicalJson(boundContext)) } };
   }
   const recoveryStatus = operationId => {
@@ -184,6 +224,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       const record = journal.get(scope, operationId);
       return record && { ...record, recovery: invocation.recovery, nativeAmount: invocation.context.native_amount,
         delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
+        principalTarget: invocation.marker.principal_delegation,
         nativeResource: invocation.context.native_resource };
     };
     if (aborted()) reject('ABORTED');
@@ -242,7 +283,9 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       const grantExpiry = admitted.phase === 'redeeming' ? Date.parse(admitted.response.action.approval_expires_at) : Infinity;
       const ruleExpiry = admitted.ruleExpiresAt == null ? Infinity : Date.parse(admitted.ruleExpiresAt);
       const delegationExpiry = invocation.context.business_authority_assertion ? Date.parse(invocation.context.business_authority_assertion.claims.expires_at) : Infinity;
-      const current = () => performance.now() < admitted.dispatchDeadline && Date.now() < Math.min(grantExpiry, ruleExpiry, delegationExpiry)
+      const principalExpiry = invocation.marker.principal_delegation
+        ? Date.parse(admitted.response.action.action_envelope.principal_evidence.expires_at) : Infinity;
+      const current = () => performance.now() < admitted.dispatchDeadline && Date.now() < Math.min(grantExpiry, ruleExpiry, delegationExpiry, principalExpiry)
         && (!recovery || recovery.fresh());
       if (aborted() || closed || !current()) {
         journal.settle(scope, operationId, owner, admitted.phase,

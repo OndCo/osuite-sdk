@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createStateStore } from '../../runtime/state.mjs';
 import { OperationJournal } from '../journal.mjs';
 import { studioFixture, bindings, params } from './studio.fixture.mjs';
+import { principalFixture } from './principal-delegation.fixture.mjs';
 
 async function setup(t, overrides = {}) {
   const moduleUrl = new URL('../executor.mjs', import.meta.url);
@@ -47,6 +48,19 @@ test('reports unsupported amount configuration and never runs it against an olde
     assert.match(error.details.configurationHint, /USD.*minor.*path/);
     return true;
   });
+  assert.equal(f.counts.guard, 1);
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
+test('a delegated tool requires Studio to confirm the chain before registration', async t => {
+  const fixture = principalFixture();
+  const chain = fixture.makeChain();
+  const name = params().name;
+  const f = await setup(t, { bindings: { [name]: { ...bindings[name], principalDelegation: {
+    resourceId: 'ledger', objectPath: ['target'], authorize: () => chain,
+  } } } });
+  await assert.rejects(f.tools.run('requires-delegation-aware-studio', params(), f.write), { code: 'PRINCIPAL_DELEGATION_MISSING' });
   assert.equal(f.counts.guard, 1);
   assert.equal(f.counts.actionPosts, 0);
   assert.equal(f.counts.writes, 0);

@@ -8,6 +8,7 @@ import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
 import { matchesStoredAction, reject } from './contract.mjs';
 import { nativeAmountIssue } from './amount.mjs';
+import { isPrincipalDelegationCode } from './principal-delegation.mjs';
 
 const receiptWindow = Object.freeze({ headersTimeoutMs: 2500, timeoutMs: 5000 });
 const guardTimeoutMs = MAX_GUARD_WEBHOOK_TIMEOUT_MS + 5000;
@@ -95,6 +96,7 @@ export function createStudioAuthority(config, journalPath) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
       nativeAmount: invocation.context.native_amount,
       nativeResource: invocation.context.native_resource,
+      principalTarget: invocation.marker.principal_delegation,
       delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
       ...(invocation.recovery ? { recovery: invocation.recovery } : {}) };
     const phase = record.state === 'held' ? 'redeeming' : 'requesting';
@@ -131,7 +133,7 @@ export function createStudioAuthority(config, journalPath) {
             dispatchDeadline = performance.now() + actionWindow.timeoutMs;
           }
           if (guardRequest || registering) body = { ...body, native_runtime_evidence: runtimeEvidence };
-          if (guardRequest && phase === 'requesting') body.native_guard_replay = 'v1';
+          if (guardRequest && phase === 'requesting' && !record.principalTarget) body.native_guard_replay = 'v1';
           const window = registering ? actionWindow : guardRequest ? { timeoutMs: guardTimeoutMs, signal } : options;
           const response = await api.request(method, endpoint, body, {
             ...window, readForbiddenBody: registering || guardRequest,
@@ -144,12 +146,21 @@ export function createStudioAuthority(config, journalPath) {
                 ...(issue.code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? { retrySameOperation: true } : {}) });
             }
             if (!response.ok) {
+              if (response.status === 403 && isPrincipalDelegationCode(response.body?.code)) {
+                reject(response.body.code, null, { ...failureDetails('guard', response), cause: response.body.code });
+              }
               reject(response.status === 403 && invocation.context.business_authority_assertion ? 'DELEGATION_REJECTED' : 'CURRENT_AUTHORITY_UNAVAILABLE',
                 null, failureDetails('guard', response));
+            }
+            if (record.principalTarget && response.body?.principal_delegation_digest !== record.principalTarget.chain_digest) {
+              reject('PRINCIPAL_DELEGATION_MISSING', null, failureDetails('guard', response));
             }
             actionWindow = registrationWindow(response.body);
           }
           if (registering) {
+            if (response.status === 403 && isPrincipalDelegationCode(response.body?.code)) {
+              if (settle('denied')) reject(response.body.code, null, { ...failureDetails('action_registration', response), cause: response.body.code });
+            }
             if (response.status === 403 && response.body?.decision?.decision === 'block'
                 && response.body.action?.status === 'blocked' && matchesStoredAction(response.body, record, config)) {
               const code = nativeAmountIssue(response.body.decision.code)?.code || 'POLICY_DENIED';

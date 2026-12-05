@@ -1,19 +1,5 @@
 {
   "version": 1,
-  "scope": "Explicit SDK, Hook and standalone test sources only",
-  "testExclusions": [
-    {
-      "source": "sdk/controlled-transfers/test/client.test.mjs",
-      "tests": [
-        "optional real ZeroGate passes stay signed opaque evidence, never automatic execution authority",
-        "advertised 64-effect native signed status recovers the original preparation above 256 KiB",
-        "signed receipt gate retains the real ZeroGate slow review and binds the selected signed pass",
-        "invalid optional receipt gates stay unknown even when signed by the configured owner",
-        "historical signed gates bind their original pass without attributing a new current effect"
-      ],
-      "reason": "These cases import private cava-core or matoi-runtime packages, directly or through gatedPreparation. Only the standalone Node 24 test:controlled-transfers command excludes them by exact name; the full repository suite still runs every case unchanged. Exported loopback client, rotation, doctor, package and strict CLI tests verify the public contract, not private resource-owner or deployment qualification."
-    }
-  ],
   "files": [
     {
       "path": ".github/workflows/ci.yml",
@@ -223,7 +209,7 @@
       "source": "__tests__/unit/sdk-credential-storage.test.js",
       "size": 8273,
       "mode": 420,
-      "sha256": "e0b1e75b1739e60f95bb35b24340b91820424b29444f899c88dc51d5a48ae9f7"
+      "sha256": "c4c33c396d4c086235a755c723bc2a4d1b37341df9295083f2e999c06272cf30"
     },
     {
       "path": "__tests__/unit/sdk-cursor-cli.test.js",
@@ -300,14 +286,14 @@
       "source": "scripts/sdk-release/template/package-lock.json",
       "size": 53252,
       "mode": 420,
-      "sha256": "bbbb735c26fb969600b4d38b66d41d07fc10429a1cca18497b2d5f29bd2e1c20"
+      "sha256": "90d6e34f45f30f062c13a5c87df920ddcbb303bf1d77e01e6cfaa1f3d1178750"
     },
     {
       "path": "package.json",
       "source": "scripts/sdk-release/template/package.json",
       "size": 1363,
       "mode": 420,
-      "sha256": "888d640c7ecb801cacdd8fcc0a67ed68c06b2a642640ede556ef191e5d3f1bf5"
+      "sha256": "b4e9ef7642b04e3af1cae11b431e206a40c6b9e8fd916fdd135a4abe5f2146f3"
     },
     {
       "path": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",
@@ -368,9 +354,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 139391,
+      "size": 139492,
       "mode": 420,
-      "sha256": "0efbee2e55dfcdcf26a6062eb4e7870de591d5ee49025d93643d47585797c22d"
+      "sha256": "ac4dabf430436ecfa64cabc5dc7060c12fca940a7cb13f823c68b8d74d192a20"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -494,9 +480,9 @@
     {
       "path": "sdk/GOVERNED_TOOLS.md",
       "source": "sdk/GOVERNED_TOOLS.md",
-      "size": 30101,
+      "size": 34751,
       "mode": 420,
-      "sha256": "83fb5e260ca1c0493f06ed81a536c6058c65e8c1f4b373a46f83b52aa5039619"
+      "sha256": "31a88cd84b0b0b51fdca46730d4790d250eb06b614a257b17e89f39c91a8c24d"
     },
     {
       "path": "sdk/LICENSE",
@@ -515,9 +501,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 1791,
+      "size": 2385,
       "mode": 420,
-      "sha256": "85c7e98f5d4eab1b4f8fe22c72740c6fc54adf0b0a040c9af3ddd7f8f31b5354"
+      "sha256": "9f8422f31d8f31b54e4a50072ab7276153cf0bd62b140f5f1f023bf0873f9a86"
     },
     {
       "path": "sdk/activationMetrics.js",
@@ -704,9 +690,9 @@
     {
       "path": "sdk/governed-tools.mjs",
       "source": "sdk/governed-tools.mjs",
-      "size": 452,
+      "size": 606,
       "mode": 420,
-      "sha256": "05b006d3331cbc62dc8953250858aac03379ddbcda77e3582f0e094367c2ea0f"
+      "sha256": "43e0e2e292e3448bb49777c6e39f424f4ff2bc55fdf1b099c83085c9f4eb0602"
     },
     {
       "path": "sdk/governed-tools/amount.mjs",
@@ -718,16 +704,16 @@
     {
       "path": "sdk/governed-tools/authority.mjs",
       "source": "sdk/governed-tools/authority.mjs",
-      "size": 13146,
+      "size": 14035,
       "mode": 420,
-      "sha256": "77f9f9cf0b8c12f754125088b2e83310f4d03f3f0e96c0e44c9d55016275ca0e"
+      "sha256": "917d1b340cdc70e59ae66a5b50c02376b886e6293fd806d34240be12bd3b698e"
     },
     {
       "path": "sdk/governed-tools/contract.mjs",
       "source": "sdk/governed-tools/contract.mjs",
-      "size": 16661,
+      "size": 17330,
       "mode": 420,
-      "sha256": "0524409d885e704296c2ffc083c004a235cb9c602f99d743d2641f3fa2a4ca7f"
+      "sha256": "76415ecb8aadb7f258a358c5ce72c382fb725d6e4d7cdcd63a8e11e982396154"
     },
     {
       "path": "sdk/governed-tools/dsse.mjs",
@@ -746,9 +732,9 @@
     {
       "path": "sdk/governed-tools/executor.mjs",
       "source": "sdk/governed-tools/executor.mjs",
-      "size": 25621,
+      "size": 28648,
       "mode": 420,
-      "sha256": "b88e855bc3d8d29cda1dfdc620a6226f752ea5155eeeae0b257ed812f9c5e217"
+      "sha256": "6725e661b300181d7516f06b3191415dc5a9b865f73d57e096719af1b4f116c2"
     },
     {
       "path": "sdk/governed-tools/journal.mjs",
@@ -767,9 +753,9 @@
     {
       "path": "sdk/governed-tools/native-evidence.mjs",
       "source": "sdk/governed-tools/native-evidence.mjs",
-      "size": 1256,
+      "size": 1586,
       "mode": 420,
-      "sha256": "d13dcd4743eaee8c8de62ef6f581884f7f1da6db61f82c7d91c9f4302e3d5f6e"
+      "sha256": "0fdbc34208c8864a4a6ea1b7b6b07ff1522aac859f73906590d2c042b2419f0f"
     },
     {
       "path": "sdk/governed-tools/owner-receipt.mjs",
@@ -777,6 +763,13 @@
       "size": 5611,
       "mode": 420,
       "sha256": "45c1231a888a332ed83d8cdb7878a0f5c4f3bd5f63858e8d21b8f499e49fc488"
+    },
+    {
+      "path": "sdk/governed-tools/principal-delegation.mjs",
+      "source": "sdk/governed-tools/principal-delegation.mjs",
+      "size": 7972,
+      "mode": 420,
+      "sha256": "ecc7ca5adda7f2c9a439880273331a2fbf3d96737cdf1ec74af04b624ade10e3"
     },
     {
       "path": "sdk/governed-tools/proof-digest.mjs",
@@ -788,9 +781,9 @@
     {
       "path": "sdk/governed-tools/recovery.mjs",
       "source": "sdk/governed-tools/recovery.mjs",
-      "size": 7028,
+      "size": 7077,
       "mode": 420,
-      "sha256": "1c42a2fd01e39efd43f0824cec177f0a1e9bc006a095b3469de79dce36f921ee"
+      "sha256": "02d34ddfcbaa64747c142f6bf200437179cbb639e42913bd84dfbd32a0591965"
     },
     {
       "path": "sdk/governed-tools/test/business-evidence.test.mjs",
@@ -809,9 +802,9 @@
     {
       "path": "sdk/governed-tools/test/executor.test.mjs",
       "source": "sdk/governed-tools/test/executor.test.mjs",
-      "size": 24555,
+      "size": 25256,
       "mode": 420,
-      "sha256": "3b76359645b857ecc11a129a9b6bf6173a8b7d8dd701dcde447648f9527e4705"
+      "sha256": "9902c6d1803fe321154e786a7e88ce7f95852a3912c1296df6f97bd3d2bda10e"
     },
     {
       "path": "sdk/governed-tools/test/journal.test.mjs",
@@ -875,6 +868,20 @@
       "size": 9257,
       "mode": 420,
       "sha256": "f961badf016cbf943996a75a566f88bd578847667789f6a64a6806ee62fcbd66"
+    },
+    {
+      "path": "sdk/governed-tools/test/principal-delegation.fixture.mjs",
+      "source": "sdk/governed-tools/test/principal-delegation.fixture.mjs",
+      "size": 2315,
+      "mode": 420,
+      "sha256": "22c561efc91f2af738a139060795d32ecea6c30516f4300f1d497b7e048eca90"
+    },
+    {
+      "path": "sdk/governed-tools/test/principal-delegation.test.mjs",
+      "source": "sdk/governed-tools/test/principal-delegation.test.mjs",
+      "size": 7619,
+      "mode": 420,
+      "sha256": "e6cd15521388b36143f6ba15680cdac3ac968963d161790c52a384a32c0b6d04"
     },
     {
       "path": "sdk/governed-tools/test/process-recovery.child.mjs",
@@ -956,9 +963,9 @@
     {
       "path": "sdk/native-proof.mjs",
       "source": "sdk/native-proof.mjs",
-      "size": 20820,
+      "size": 25851,
       "mode": 420,
-      "sha256": "07d227c567f6a00ac76fecb57297c5a4739b3d1becd9984c55429ec492ad9f5f"
+      "sha256": "e6d367f33a7d8fbb905b40225792fb5731995cc4f9c794819afcce25e06855ed"
     },
     {
       "path": "sdk/nativeDoctor.mjs",
@@ -986,7 +993,7 @@
       "source": "sdk/package.json",
       "size": 2161,
       "mode": 420,
-      "sha256": "8c5d80ee050c7d132ab6b59b80298e74599cdb2139f146c29dc861a3ff5a3cc2"
+      "sha256": "d5139ebaa30deb22ed03cdc52cfb32192fe44787fa492f789b8f286df54c2865"
     },
     {
       "path": "sdk/projectHooks.js",
@@ -1089,9 +1096,9 @@
     {
       "path": "sdk/runtime/protocol.mjs",
       "source": "sdk/runtime/protocol.mjs",
-      "size": 7801,
+      "size": 7860,
       "mode": 420,
-      "sha256": "9ff37948c9269430549e803080adc30e5bfa2ed41bd834f571aa7bc939484a06"
+      "sha256": "1282abcaa3908f5709a51c029e51e76efe29dec9ce4c7fbcb0b09a18e7a7dd85"
     },
     {
       "path": "sdk/runtime/shell.mjs",

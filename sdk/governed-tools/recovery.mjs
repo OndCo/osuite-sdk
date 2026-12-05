@@ -49,6 +49,7 @@ export function makeRecoveryInvocation(parent, adapter) {
     ...(parent.context.native_amount ? { native_amount: { ...parent.context.native_amount, binding_digest: bindingDigest } } : {}),
     action_id: actionId, runtime_session_id: sessionId, tool_use_id: toolUseId });
   const invocation = Object.freeze({ params: parent.params, context, marker, recovery: linkage,
+    principalObjectId: parent.principalObjectId,
     record: Object.freeze({ ...original, scope, actionId, sessionId, toolUseId, bindingDigest,
       contextDigest: sha256(canonicalJson(context)) }) });
   return { invocation, request: Object.freeze({ params: parent.params, binding }) };
