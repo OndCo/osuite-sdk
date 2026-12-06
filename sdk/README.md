@@ -4,6 +4,42 @@
 
 The OSuite SDK helps teams route approvals, record governed decisions, and produce replayable evidence for AI agent activity.
 
+## Quick Path For Coding Agents
+
+Use `osuite/governed-tools` on Node 24/POSIX for a resource write that requires
+`decision_id`. This example uses the current SDK source. Configure a signed SDK
+connection, a trusted tool binding, and a private durable journal once. Use the
+[runnable example](governed-tools/examples/native-client.mjs) for setup and
+[the integration guide](GOVERNED_TOOLS.md#what-changes-in-an-application) for configuration details.
+
+Persist `job.operationId` as the business operation ID. Pass the Studio
+`action_id` supplied to the callback as the resource's `decision_id`.
+
+```js
+const result = await tools.run(
+  job.operationId,
+  { name: 'ledger.append', arguments: job.arguments },
+  ({ arguments: args }, { action_id }) => ledger.append({ ...args, decision_id: action_id }),
+  { requireActionReadback: true },
+);
+```
+
+- **Fail closed.** The wrapper checks fresh admission and reads back the same
+  Studio action before it calls your resource. Stop if either registration or
+  read-back fails. Never invent an action ID or substitute a local job ID.
+- **`AWAITING_APPROVAL`.** Show `error.status.reviewUrl`. Resume with the same
+  operation ID and unchanged arguments after review.
+- **`OUTCOME_UNKNOWN`.** Preserve the ID and journal. Retry only read-only
+  `tools.status(job.operationId)` and compare the resource's own record or
+  receipt. Never resend the write on this error.
+
+With the low-level `osuite` client, call `createAction()` and then
+`confirmActionId(created)` to obtain a `decision_id`. Check the same action's
+fresh admission before writing. See [Action Context](#action-context-auto-tagging)
+and [Error Handling](#error-handling).
+
+---
+
 The opt-in Node 24 `osuite/governed-tools` entry preserves native tool calls
 and adds durable approval recovery. See [Native Tool Compatibility](GOVERNED_TOOLS.md).
 It was introduced in 2.11.0 and does not enable Hook or a gateway.
@@ -168,7 +204,8 @@ The v2 SDK exposes the core governance loop plus first-class PCAA, replay, proof
 
 ### Core Runtime
 - `guard(context)` -- Policy evaluation ("Can I do X?"). Returns `risk_score` (server-computed) and `agent_risk_score` (raw agent value)
-- `createAction(action)` -- Lifecycle tracking ("I am doing X")
+- `createAction(action)` -- Lifecycle tracking ("I am doing X"). Accepts an optional `input_summary` string or plain JSON object.
+- `confirmActionId(created)` -- Read back the matching Studio record and return its `action_id`.
 - `updateOutcome(id, outcome)` -- Result recording ("X finished with Y")
 - `recordAssumption(assumption)` -- Integrity tracking ("I believe Z while doing X")
 - `waitForApproval(id)` -- Polling helper for human-in-the-loop approvals
@@ -524,17 +561,36 @@ await identityRequest(`/api/identities/${encodeURIComponent(agentId)}`, { method
 
 ## Action Context (Auto-Tagging)
 
-When sending messages or recording assumptions during an action, use `actionContext()` to automatically tag them with the action_id:
+When sending messages or recording assumptions during an action, use `actionContext()` to tag them with the Studio `action_id`.
 
 ### Node.js
 ```javascript
-const action = await osuite.createAction({ action_type: 'deploy', declared_goal: 'Deploy v2' });
+const created = await osuite.createAction({
+  action_type: 'deploy',
+  declared_goal: 'Deploy v2',
+  input_summary: { environment: 'staging', version: 'v2' },
+});
+const actionId = await osuite.confirmActionId(created);
 
-const ctx = osuite.actionContext(action.action_id);
+const ctx = osuite.actionContext(actionId);
 await ctx.sendMessage({ to: 'ops-agent', type: 'status', body: 'Starting deploy' });
 await ctx.recordAssumption({ assumption: 'Staging tests passed' });
+// After fresh admission and an actual successful deploy:
 await ctx.updateOutcome({ status: 'completed', output_summary: 'Deployed' });
 ```
+
+`createAction()` preserves accepted summary strings and serializes plain JSON
+objects with sorted keys. Studio receives a string of at most 4,000 characters
+in either case. The top-level keys `osuite_native_call` and
+`osuite_native_recovery` belong to the governed-tools wrapper. If your
+integration signs the action itself, prepare and sign the exact summary string
+you will send.
+
+`confirmActionId(created)` uses `GET /api/actions/{action_id}` to verify the ID
+from the creation response. Stop before calling the resource if creation or
+read-back fails. Once fresh admission has been checked, send `decision_id:
+actionId` to the resource. Never substitute a local operation ID or generate a
+replacement Studio ID. A record lookup confirms identity only.
 
 ### Python
 ```python
@@ -556,6 +612,9 @@ OSuite uses standard HTTP status codes and custom error classes:
 
 - `GuardBlockedError` -- Thrown when `osuite.guard()` returns a `block` decision.
 - `ApprovalDeniedError` -- Thrown when an operator denies an action during `waitForApproval()`.
+- `InputSummaryError` (`INVALID_INPUT_SUMMARY`) -- `createAction()` rejected the summary locally. Use a string or plain JSON object within 4,000 characters and omit the reserved top-level fields.
+- `StudioActionIdError` (`STUDIO_ACTION_ID_UNCONFIRMED`) -- `confirmActionId()` received an invalid creation response or a failed or mismatched read-back. Stop the resource write. With `phase: 'readback'`, you can retry the same read using the original creation response.
+- `OUTCOME_UNKNOWN` -- Studio admission or the resource result could not be confirmed. Preserve the operation ID and journal. Read `tools.status(operationId)` and check the resource's record or receipt. For controlled transfers, use `transfers.status(operationId)` with the original ID. Never resend the write. See [governed-tool errors](GOVERNED_TOOLS.md#recovery-contract) and [controlled transfer recovery](CONTROLLED_TRANSFERS.md#unknown-outcomes-and-recovery).
 
 ---
 

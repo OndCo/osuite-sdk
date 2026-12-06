@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { OSuite } from '../sdk/osuite.js';
+import { InputSummaryError, OSuite, StudioActionIdError } from '../sdk/osuite.js';
 import { createApiClient, canonicalJson } from '../sdk/runtime/protocol.mjs';
 import { writeCredentialFile, readCredentialFile } from '../sdk/credentials.js';
 import { buildNodeRuntimeBootstrap, installProjectFile, findHookInstallations } from '../sdk/projectHooks.js';
@@ -20,6 +20,21 @@ test('minimum runtime exposes both ESM and CommonJS SDK entrypoints', () => {
   const require = createRequire(import.meta.url);
   assert.equal(typeof OSuite, 'function');
   assert.equal(typeof require('../sdk/index.cjs').OSuite, 'function');
+});
+
+test('minimum runtime accepts object summaries and exposes typed input errors in both module formats', async () => {
+  const require = createRequire(import.meta.url);
+  const common = require('../sdk/index.cjs');
+  assert.equal(common.InputSummaryError, InputSummaryError);
+  assert.equal(common.StudioActionIdError, StudioActionIdError);
+  const options = { baseUrl: 'https://studio.example.test', apiKey: 'synthetic', agentId: 'compat' };
+  const client = await common.OSuite.create(options);
+  client._request = async (_path, _method, body) => body;
+  const action = await client.createAction({ input_summary: { z: 1, a: 2 } });
+  assert.equal(action.input_summary, '{"a":2,"z":1}');
+  const proxy = new common.OSuite(options);
+  await assert.rejects(proxy.createAction({ input_summary: [] }), common.InputSummaryError);
+  await assert.rejects(proxy.confirmActionId({}), common.StudioActionIdError);
 });
 
 test('CLI help works from a temporary project without npm dependencies or credentials', () => {

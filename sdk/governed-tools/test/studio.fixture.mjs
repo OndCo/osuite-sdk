@@ -114,6 +114,7 @@ export async function studioFixture({ ownerPublicKey } = {}) {
           ...confirmations.get(action.action_id),
           approval: { state: action.approved_by ? 'approved' : 'pending' } };
         if (control.mutate) control.mutate(response);
+        if (control.sendActionRead) return control.sendActionRead(res, response);
         return send(res, 200, response);
       }
       if (req.method === 'PATCH') {

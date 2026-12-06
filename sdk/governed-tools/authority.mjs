@@ -85,14 +85,14 @@ export function createStudioAuthority(config, journalPath) {
     return value;
   }
 
-  async function read(record) {
-    const response = await baseApi.request('GET', `/api/actions/${encodeURIComponent(record.actionId)}`, undefined, receiptWindow);
+  async function read(record, signal) {
+    const response = await baseApi.request('GET', `/api/actions/${encodeURIComponent(record.actionId)}`, undefined, { ...receiptWindow, signal });
     if (!response.ok) return { available: false, status: response.status };
     if (!matchesStoredAction(response.body, record, config)) return { available: false, status: response.status, mismatch: true };
     return { available: true, body: response.body, action: response.body.action || response.body };
   }
 
-  async function admit(invocation, journal, owner, aborted, signal) {
+  async function admit(invocation, journal, owner, { aborted, signal, requireActionReadback }) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
       nativeAmount: invocation.context.native_amount,
       nativeResource: invocation.context.native_resource,
@@ -183,8 +183,21 @@ export function createStudioAuthority(config, journalPath) {
             { actionId: record.actionId, fingerprint: record.fingerprint }).authorized);
         },
       });
-      if (result.authorized) return { phase, dispatchDeadline, response: result.response,
-        ruleExpiresAt: result.ruleRolloutBinding?.expires_at ?? null };
+      if (result.authorized) {
+        let confirmedActionId;
+        if (requireActionReadback) {
+          const observed = await read(record, signal);
+          if (aborted()) reject('ABORTED');
+          if (!observed.available || observed.action.status !== 'running' || observed.action.timestamp_end != null
+              || ['denied', 'expired', 'cancelled'].includes(observed.body.approval?.state)
+              || cavaFingerprint(observed.body) !== cavaFingerprint(result.response)) {
+            reject('OUTCOME_UNKNOWN', null, failureDetails('action_readback', observed, true));
+          }
+          confirmedActionId = observed.action.action_id;
+        }
+        return { phase, dispatchDeadline, confirmedActionId, response: result.response,
+          ruleExpiresAt: result.ruleRolloutBinding?.expires_at ?? null };
+      }
       if (result.reason === 'policy_block') {
         const issue = nativeAmountIssue(result.response?.code);
         if (issue?.code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE') reject(issue.code, null, { phase: 'guard', retrySameOperation: true });

@@ -21,7 +21,10 @@ export const record = value => value !== null && typeof value === 'object' && !t
 export class ControlledTransferError extends Error {
   constructor(code, details = {}) {
     const unknown = code === 'OUTCOME_UNKNOWN';
-    super(`Matoi ${code}${unknown ? ': execution is not disproved; read status for the same operation, do not resend.' : ''}`);
+    const message = unknown
+      ? 'Matoi could not confirm the outcome. The mutation may have reached the resource. Retry only status(operationId) with the original ID. Verify the resource owner’s signed receipt or reconcile with the resource owner. Never resend the mutation or replace the operation ID.'
+      : 'Inspect configuration or current authority. No automatic retry is permitted.';
+    super(unknown ? `Matoi ${code}: ${message}` : `Matoi ${code}`);
     this.name = 'ControlledTransferError';
     this.code = code;
     this.operationId = details.operationId ?? null;
@@ -30,8 +33,7 @@ export class ControlledTransferError extends Error {
     this.retryAutomatically = false;
     this.recovery = Object.freeze({ method: unknown ? 'status' : null,
       operationId: this.operationId, preserveOperationId: true,
-      message: unknown ? 'Read status only. A missing result is not proof of non-execution. Do not resend or replace the operation ID.'
-        : 'Inspect configuration or current authority. No automatic retry is permitted.' });
+      message });
   }
 }
 export function fail(code, details) { throw new ControlledTransferError(code, details); }

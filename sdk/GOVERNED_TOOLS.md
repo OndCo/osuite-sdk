@@ -60,8 +60,8 @@ try {
   const result = await tools.run(
     job.operationId,
     { name: 'ledger.append', arguments: job.arguments },
-    ({ arguments: args }) => ledger.append(args),
-    { waitMs: 30000, signal: abortController.signal },
+    ({ arguments: args }, { action_id }) => ledger.append({ ...args, decision_id: action_id }),
+    { waitMs: 30000, signal: abortController.signal, requireActionReadback: true },
   );
   // The actual ledger result, not an OSuite-generated substitute.
   consumeNativeResult(result);
@@ -70,12 +70,19 @@ try {
     showExistingReview(error.status.actionId, error.status.reviewUrl);
     // Resume this same operation later; do not create a replacement ID.
   } else {
-    showExplicitFailure(error.code, error.status);
+    showExplicitFailure(error.code, error.recovery);
   }
 } finally {
   tools.close();
 }
 ```
+
+For a resource that requires `decision_id`, set `requireActionReadback: true`
+on `run()`. After fresh admission the wrapper reads the Studio record and
+checks the ID, signature binding, and active state before calling the resource.
+Use the second callback argument's `action_id` as `decision_id`. If Studio
+cannot register or return the matching record, the callback stays blocked.
+Never invent an ID or reuse `job.operationId` as a Studio ID.
 
 The description is an application-maintained semantic mapping, **not authority**.
 Validate it against the real tool implementation. Include the consequential
@@ -514,7 +521,7 @@ creates a different scope: never use that as a recovery shortcut.
 | `AWAITING_APPROVAL` | Show the existing review; resume the same ID and exact input. |
 | `ALREADY_COMPLETED` | Do not execute again. Load business output from your own store. |
 | `OPERATION_BUSY` | Another caller owns the transition; read status, do not invent an ID. |
-| `OUTCOME_UNKNOWN` | Inspect the resource separately; do not automatically resend. |
+| `OUTCOME_UNKNOWN` | Studio admission or the resource outcome is unconfirmed. Preserve the original ID and journal. Retry only `tools.status(operationId)`. Compare the Studio action with the resource's own record or receipt. Keep missing evidence unresolved and never resend the write under the same or a new ID. |
 | `POLICY_DENIED` / expiry / cancellation | Respect the terminal refusal. A new intention needs explicit operator action. |
 | `CURRENT_AUTHORITY_UNAVAILABLE` | Restore current server/identity configuration; never fall back to ungoverned execution. |
 | `JOURNAL_BUSY` | Preserve the same ID and journal; inspect contention and existing status. No automatic resend or state reset. |

@@ -33,6 +33,93 @@ test('native name, arguments and returned result survive an admitted HTTP side e
   assert.equal(status.resultRetained, false);
 });
 
+test('the resource callback receives the Studio action ID after a matching read-back', async t => {
+  const f = await setup(t);
+  const result = await f.tools.run('job-1', params(), ({ arguments: args }, studio) => {
+    assert.equal(f.counts.reads, 1);
+    assert.equal(Object.isFrozen(studio), true);
+    assert.ok(f.actions.has(studio.action_id));
+    return f.write({ ...args, decision_id: studio.action_id });
+  }, { requireActionReadback: true });
+  const [actionId] = f.actions.keys();
+  assert.deepEqual(result.received, { ...params().arguments, decision_id: actionId });
+  assert.equal(f.counts.writes, 1);
+});
+
+test('a held call confirms the same Studio record after redeeming approval', async t => {
+  const f = await setup(t);
+  const options = { requireActionReadback: true };
+  f.control.decision = 'hold';
+  let actionId;
+  await assert.rejects(f.tools.run('held', params(), f.write, options), error => {
+    actionId = error.status.actionId;
+    return error.code === 'AWAITING_APPROVAL';
+  });
+  assert.equal(f.counts.writes, 0);
+  f.approve();
+  await f.tools.run('held', params(), (native, studio) => {
+    assert.equal(f.counts.reads, 2);
+    assert.equal(studio.action_id, actionId);
+    return f.write(native);
+  }, options);
+  assert.equal(f.counts.creates, 1);
+  assert.equal(f.counts.writes, 1);
+});
+
+test('an unconfirmed action registration keeps the resource callback blocked', async t => {
+  const f = await setup(t);
+  f.control.sendReceipt = res => res.writeHead(201).end('{}');
+  await assert.rejects(f.tools.run('job-1', params(), f.write, { requireActionReadback: true }), error => {
+    assert.equal(error.code, 'OUTCOME_UNKNOWN');
+    assert.equal(error.details.phase, 'action_registration');
+    assert.match(error.message, /registration or approval redemption.*callback was blocked/);
+    return true;
+  });
+  assert.equal(f.counts.reads, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
+for (const [label, stored] of [
+  ['unavailable', null],
+  ['missing ID', body => { delete body.action.action_id; }],
+  ['different ID', body => { body.action.action_id = 'act_other'; }],
+  ['different fingerprint', body => { body.action.action_envelope.cava.fingerprint = 'other'; }],
+  ['ended', body => { body.action.status = 'cancelled'; }],
+]) {
+  test(`read-back ${label} blocks dispatch and keeps the original operation fenced`, async t => {
+    const f = await setup(t);
+    f.control.sendActionRead = (res, body) => {
+      if (!stored) return res.writeHead(404).end('{}');
+      stored(body);
+      return res.writeHead(200).end(JSON.stringify(body));
+    };
+    const options = { requireActionReadback: true };
+    await assert.rejects(f.tools.run('job-1', params(), f.write, options), error => {
+      assert.equal(error.code, 'OUTCOME_UNKNOWN');
+      assert.equal(error.details.phase, 'action_readback');
+      assert.equal(error.status.state, 'uncertain_request');
+      assert.equal(error.retryAutomatically, false);
+      assert.match(error.message, /matching active action record.*callback was blocked/);
+      assert.match(error.recovery.message, /tools\.status\(operationId\).*Never resend/);
+      return true;
+    });
+    assert.equal(f.counts.reads, 1);
+    f.control.sendActionRead = null;
+    assert.equal((await f.tools.status('job-1')).remote.available, true);
+    await assert.rejects(f.tools.run('job-1', params(), f.write, options), { code: 'OUTCOME_UNKNOWN' });
+    assert.equal(f.counts.actionPosts, 1);
+    assert.equal(f.counts.writes, 0);
+    assert.equal(f.counts.reports, 0);
+  });
+}
+
+test('an invalid read-back option fails before Studio is contacted', async t => {
+  const f = await setup(t);
+  await assert.rejects(f.tools.run('job-1', params(), f.write, { requireActionReadback: 'true' }), { code: 'INVALID_OPTIONS' });
+  assert.equal(f.counts.guard, 0);
+  assert.equal(f.counts.actionPosts, 0);
+});
+
 test('a completed operation never executes twice and never fabricates a cached native result', async t => {
   const f = await setup(t);
   await f.tools.run('append-1', params(), f.write);

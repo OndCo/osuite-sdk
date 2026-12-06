@@ -5,6 +5,13 @@ This repository contains the public MIT-licensed SDK, Node Hook sources, Codex
 plugin assets and standalone tests. It does not contain OSuite Studio's commercial
 application, customer records, credentials or unrelated research source.
 
+## Quick Path For Coding Agents
+
+For one governed resource write, start with the [SDK quick path](sdk/README.md#quick-path-for-coding-agents).
+Save a stable business operation ID. Pass the confirmed Studio `action_id` as
+the resource's `decision_id`. Stop if Studio cannot create or return the action
+record. Never invent a decision ID.
+
 ## Start
 
 Version 2.14.0 is [published on npm](https://www.npmjs.com/package/osuite/v/2.14.0)

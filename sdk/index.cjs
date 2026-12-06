@@ -1,5 +1,7 @@
 'use strict';
 
+const { InputSummaryError, StudioActionIdError } = require('./action-contract.cjs');
+
 let modulePromise;
 
 function loadModule() {
@@ -61,9 +63,11 @@ module.exports = {
   ApprovalDeniedError,
   DashClaw: OSuiteProxy,
   GuardBlockedError,
+  InputSummaryError,
   OpenClawAgent: OSuiteProxy,
   OSuite: OSuiteProxy,
   Osuite: OSuiteProxy,
+  StudioActionIdError,
   buildReviewSurface,
   default: OSuiteProxy,
 };

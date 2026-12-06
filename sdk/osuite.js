@@ -1,4 +1,69 @@
+import { types } from 'node:util';
+import { INPUT_SUMMARY_LIMIT, InputSummaryError, StudioActionIdError, reservedSummaryField } from './action-contract.cjs';
 import { buildReviewSurface } from './reviewSurface.js';
+import { canonicalJson, safeId } from './runtime/protocol.mjs';
+
+function plainRecord(value) {
+  return value !== null && typeof value === 'object' && !types.isProxy(value) && !Array.isArray(value)
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+}
+
+function validateSummaryJson(value, ancestors) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return;
+  const array = Array.isArray(value);
+  if (ancestors.has(value) || (array
+    ? types.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype
+    : !plainRecord(value))) throw new InputSummaryError('must contain only plain JSON values');
+
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const keys = Reflect.ownKeys(descriptors).filter(key => !array || key !== 'length');
+  if (array && (keys.length !== value.length || keys.some((key, index) => key !== String(index)))) {
+    throw new InputSummaryError('must contain only plain JSON values');
+  }
+  ancestors.add(value);
+  for (const key of keys) {
+    const descriptor = descriptors[key];
+    if (typeof key !== 'string' || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) {
+      throw new InputSummaryError('must contain only plain JSON values');
+    }
+    validateSummaryJson(descriptor.value, ancestors);
+  }
+  ancestors.delete(value);
+}
+
+function normalizeInputSummary(summary) {
+  const isString = typeof summary === 'string';
+  if (!isString && !plainRecord(summary)) {
+    throw new InputSummaryError('must be a string or a plain JSON object');
+  }
+  if (isString && summary.length > INPUT_SUMMARY_LIMIT) throw new InputSummaryError('is too long');
+  let object = summary;
+  if (isString) {
+    try { object = JSON.parse(summary); } catch { return summary; }
+  }
+  const reserved = reservedSummaryField(object);
+  if (reserved) throw new InputSummaryError(`contains the reserved top-level field ${reserved}`);
+  if (isString) return summary;
+
+  let serialized;
+  try {
+    validateSummaryJson(summary, new Set());
+    serialized = canonicalJson(summary);
+  } catch (error) {
+    if (error instanceof InputSummaryError) throw error;
+    throw new InputSummaryError('could not be serialized as plain JSON');
+  }
+  if (serialized.length > INPUT_SUMMARY_LIMIT) throw new InputSummaryError('is too long');
+  return serialized;
+}
+
+function studioActionId(response) {
+  if (!plainRecord(response) || response.error) return null;
+  const action = Object.hasOwn(response, 'action') ? response.action : response;
+  if (!plainRecord(action) || !Object.hasOwn(action, 'action_id') || !safeId(action.action_id)) return null;
+  if (Object.hasOwn(response, 'action_id') && response.action_id !== action.action_id) return null;
+  return action.action_id;
+}
 
 class ApprovalDeniedError extends Error {
   constructor(message, decision) {
@@ -115,11 +180,37 @@ class OSuite {
     }));
   }
 
+  /**
+   * Register an action in Studio. Omit input_summary or provide a string or a plain JSON object.
+   * Objects are serialized with sorted keys. Studio receives a string of at most 4,000 characters.
+   * The top-level osuite_native_call and osuite_native_recovery keys are reserved.
+   * @param {import('./index.cjs').CreateActionInput} [action]
+   * @throws {InputSummaryError} If input_summary is invalid, reserved, or too long.
+   */
   async createAction(action = {}) {
-    return this._request('/api/actions', 'POST', this._withProvenance({
+    const payload = {
       ...action,
       agent_id: action.agent_id || this.agentId,
-    }));
+    };
+    if (Object.hasOwn(payload, 'input_summary')) payload.input_summary = normalizeInputSummary(payload.input_summary);
+    return this._request('/api/actions', 'POST', this._withProvenance(payload));
+  }
+
+  /**
+   * Read back the Studio record returned by createAction and return its action_id.
+   * This confirms the record identity. Validate fresh admission before any resource write.
+   * @param {import('./index.cjs').StudioActionResponse} created
+   * @returns {Promise<string>}
+   * @throws {StudioActionIdError} If Studio returned no matching action ID.
+   */
+  async confirmActionId(created) {
+    const id = studioActionId(created);
+    if (id === null) throw new StudioActionIdError('create');
+    let stored;
+    try { stored = await this.getAction(id); }
+    catch (cause) { throw new StudioActionIdError('readback', { cause }); }
+    if (studioActionId(stored) !== id) throw new StudioActionIdError('readback');
+    return id;
   }
 
   async updateOutcome(actionId, outcome = {}) {
@@ -544,4 +635,4 @@ const Osuite = OSuite;
 const OpenClawAgent = OSuite;
 
 export default OSuite;
-export { ApprovalDeniedError, DashClaw, GuardBlockedError, OSuite, Osuite, OpenClawAgent, buildReviewSurface };
+export { ApprovalDeniedError, DashClaw, GuardBlockedError, InputSummaryError, OSuite, Osuite, OpenClawAgent, StudioActionIdError, buildReviewSurface };

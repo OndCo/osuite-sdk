@@ -1,4 +1,5 @@
 import { types } from 'node:util';
+import { INPUT_SUMMARY_LIMIT, reservedSummaryField } from '../action-contract.cjs';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
 import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, nativeAmountIssue, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
 import { isPrincipalDelegationCode } from './principal-delegation.mjs';
@@ -21,15 +22,27 @@ const recoveryMessages = Object.freeze({
   inspect_configuration: 'Check the supported runtime, input, mapping and connection configuration. Keep any existing operation ID and journal; do not automatically repeat a possibly sent call.',
 });
 
+function unknownOutcomeMessage(phase) {
+  let whatHappened = 'OSuite could not confirm Studio admission or the resource outcome. The write may have reached the resource.';
+  if (phase === 'action_registration') {
+    whatHappened = 'OSuite could not confirm Studio action registration or approval redemption. The resource callback was blocked.';
+  } else if (phase === 'action_readback') {
+    whatHappened = 'Studio did not return a matching active action record. The resource callback was blocked.';
+  }
+  return `${whatHappened} Keep the original operation ID and journal. Retry status reads only with tools.status(operationId). Compare the Studio action with the resource's own record or receipt. Keep missing evidence unresolved. Never resend the write under the same or a new ID.`;
+}
+
 function recoveryGuidance(code, state, details) {
   const amountIssue = nativeAmountIssue(code);
   if (amountIssue) {
     return Object.freeze({ nextStep: code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? 'retry_same_operation' : 'inspect_configuration',
       preserveOperationId: true, message: `${amountIssue.reason} ${amountIssue.configuration_hint}` });
   }
+  if (code === 'OUTCOME_UNKNOWN') return Object.freeze({ nextStep: 'reconcile_without_resend',
+    preserveOperationId: true, message: unknownOutcomeMessage(details?.phase) });
   let nextStep;
   if (code === 'ALREADY_COMPLETED' || (state === 'completed' && code !== 'BINDING_MISMATCH')) nextStep = 'read_business_result';
-  else if (['OUTCOME_UNKNOWN', 'UNCERTAIN', 'BINDING_MISMATCH', 'CONFLICT'].includes(code)) nextStep = 'reconcile_without_resend';
+  else if (['UNCERTAIN', 'BINDING_MISMATCH', 'CONFLICT'].includes(code)) nextStep = 'reconcile_without_resend';
   else if (code?.startsWith('JOURNAL_')) nextStep = 'repair_journal';
   else if (code === 'CURRENT_AUTHORITY_UNAVAILABLE') nextStep = details?.retrySameOperation ? 'retry_same_operation' : 'restore_connection';
   else if (['POLICY_DENIED', 'APPROVAL_EXPIRED', 'CANCELLED'].includes(code) || isPrincipalDelegationCode(code)
@@ -129,8 +142,7 @@ function describe(binding, args) {
       || item.some(entry => typeof entry !== 'string' || entry.length > 500))) reject('INVALID_MAPPING');
   }
   if (value.input_summary !== undefined && (!value.input_summary || Array.isArray(value.input_summary)
-    || typeof value.input_summary !== 'object' || Object.hasOwn(value.input_summary, 'osuite_native_call')
-    || Object.hasOwn(value.input_summary, 'osuite_native_recovery'))) reject('INVALID_MAPPING');
+    || typeof value.input_summary !== 'object' || reservedSummaryField(value.input_summary))) reject('INVALID_MAPPING');
   return value;
 }
 
@@ -191,7 +203,7 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   const actionId = `act_${identity}`, sessionId = `sess_${identity}`, toolUseId = `tool_${identity}`;
   const marker = { schema_version: CALL_SCHEMA, operation_digest: sha256(operationId), input_digest: inputDigest, binding_digest: bindingDigest };
   const inputSummary = JSON.stringify({ ...description.input_summary, osuite_native_call: marker });
-  if (inputSummary.length > 4000) reject('INVALID_MAPPING');
+  if (inputSummary.length > INPUT_SUMMARY_LIMIT) reject('INVALID_MAPPING');
   const context = jsonSnapshot({ ...description, input_summary: inputSummary, action_id: actionId,
     agent_id: config.agentId, runtime_session_id: sessionId, tool_use_id: toolUseId,
     ...(amount ? { native_amount: { ...amount, binding_digest: bindingDigest } } : {}),

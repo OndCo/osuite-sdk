@@ -14,6 +14,8 @@ describe('additive governed native tools SDK package', () => {
     expect(pkg.engines.node).toBe('>=18.0.0');
     expect(pkg.dependencies).toEqual({});
     expect(pkg.files).toContain('governed-tools/*.mjs');
+    expect(pkg.types).toBe('./osuite.d.ts');
+    expect(pkg.files).toEqual(expect.arrayContaining(['action-contract.cjs', 'osuite.d.ts', 'index.d.cts']));
     expect(pkg.version).not.toBe('2.10.2');
   });
 

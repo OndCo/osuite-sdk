@@ -8,7 +8,7 @@ if (process.argv.includes('--help') || (!process.argv.includes('--execute') && !
     + 'OSUITE_AGENT_ID, OSUITE_API_KEY, OSUITE_PRIVATE_KEY_BASE64, OSUITE_JOURNAL_PATH, '
     + 'NATIVE_TOOL_URL and OPERATION_ID. Provision once with --initialize-journal; '
     + 'later pass --execute to run against the existing journal.\n'
-    + 'The target receives one synthetic append; use a dedicated resource you control.');
+    + 'Use a dedicated resource you control. It receives a synthetic append with decision_id set to the confirmed Studio action ID.');
 } else {
   if (initializeJournal && process.argv.includes('--execute')) throw new Error('Provisioning and execution are separate operations.');
   const url = validatedBaseUrl(process.env.NATIVE_TOOL_URL);
@@ -29,19 +29,20 @@ if (process.argv.includes('--help') || (!process.argv.includes('--execute') && !
     tools.close();
     console.log('Journal provisioned. No tool, network call or host installation performed.');
   } else {
-  try {
-    await tools.run(process.env.OPERATION_ID,
-      { name: 'ledger.append', arguments: { example: true, amount: 3 } },
-      async ({ arguments: args }) => {
-        const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
-          headers: { 'content-type': 'application/json' }, body: JSON.stringify(args) });
-        if (!response.ok) throw new Error('Native response was not successful.');
-        return response.json();
-      });
-    console.log(JSON.stringify(await tools.status(process.env.OPERATION_ID)));
-  } catch (error) {
-    console.error(JSON.stringify({ code: error.code || 'OUTCOME_UNKNOWN', status: error.status || null, retryAutomatically: false }));
-    process.exitCode = 1;
-  } finally { tools.close(); }
+    try {
+      await tools.run(process.env.OPERATION_ID,
+        { name: 'ledger.append', arguments: { example: true, amount: 3 } },
+        async ({ arguments: args }, { action_id }) => {
+          const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...args, decision_id: action_id }) });
+          if (!response.ok) throw new Error('Native response was not successful.');
+          return response.json();
+        }, { requireActionReadback: true });
+      console.log(JSON.stringify(await tools.status(process.env.OPERATION_ID)));
+    } catch (error) {
+      console.error(JSON.stringify({ code: error.code || 'UNEXPECTED_ERROR', status: error.status || null,
+        recovery: error.recovery || null, retryAutomatically: false }));
+      process.exitCode = 1;
+    } finally { tools.close(); }
   }
 }

@@ -319,6 +319,8 @@ for (const [label, make] of badReceipts) test(`invalid receipt ${label} makes th
     assert.equal(error.reason, 'INVALID_RECEIPT');
     assert.equal(error.recovery.method, 'status');
     assert.equal(error.retryAutomatically, false);
+    assert.match(error.message, /mutation may have reached the resource/);
+    assert.match(error.recovery.message, /Retry only status\(operationId\).*signed receipt.*Never resend/);
     return true;
   });
   await assert.rejects(client.execute(prepared), { code: 'OUTCOME_UNKNOWN' });

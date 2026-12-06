@@ -87,6 +87,17 @@ test('refuses unknown tools, extra params, untrusted identity overrides and miss
   ]) assert.throws(() => makeInvocation({ ...options, ...extra }));
 });
 
+test('keeps native proof summary fields reserved to the governed wrapper', async () => {
+  const { makeInvocation } = await contract();
+  const params = { name: 'ledger.append', arguments: { target: 'ledger-A', amount: 3 } };
+  const binding = bindings[params.name];
+  for (const field of ['osuite_native_call', 'osuite_native_recovery']) {
+    assert.throws(() => makeInvocation({ config, namespace: 'billing', operationId: 'payment-1', params,
+      bindings: { [params.name]: { ...binding, describe: args => ({ ...binding.describe(args), input_summary: { [field]: {} } }) } },
+    }), { code: 'INVALID_MAPPING' });
+  }
+});
+
 test('persisted record contains commitments rather than private arguments or description text', async () => {
   const { makeInvocation } = await contract();
   const secret = 'PRIVATE-DATA-FIXTURE';

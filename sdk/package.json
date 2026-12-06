@@ -8,6 +8,7 @@
   },
   "main": "./index.cjs",
   "module": "./osuite.js",
+  "types": "./osuite.d.ts",
   "bin": {
     "osuite": "cli.js"
   },
@@ -62,8 +63,11 @@
     "codexTrust.mjs",
     "codexExec.mjs",
     "reviewSurface.js",
+    "action-contract.cjs",
     "osuite.js",
+    "osuite.d.ts",
     "index.cjs",
+    "index.d.cts",
     "LICENSE",
     "README.md",
     "legacy/"

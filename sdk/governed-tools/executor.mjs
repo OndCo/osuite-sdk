@@ -22,19 +22,21 @@ function terminalReview(action, approval) {
   return null;
 }
 
-function runOptions(options) {
+function runOptions(options, allowActionReadback = false) {
   if (!options || typeof options !== 'object' || types.isProxy(options)) reject('INVALID_OPTIONS');
   const descriptors = Object.getOwnPropertyDescriptors(options);
-  if (Reflect.ownKeys(descriptors).some(key => !['waitMs', 'signal'].includes(key)
+  const allowed = allowActionReadback ? ['waitMs', 'signal', 'requireActionReadback'] : ['waitMs', 'signal'];
+  if (Reflect.ownKeys(descriptors).some(key => !allowed.includes(key)
       || !Object.hasOwn(descriptors[key], 'value') || !descriptors[key].enumerable)) reject('INVALID_OPTIONS');
   const waitMs = descriptors.waitMs?.value ?? 0, signal = descriptors.signal?.value;
-  if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 600000) reject('INVALID_OPTIONS');
+  const requireActionReadback = descriptors.requireActionReadback ? descriptors.requireActionReadback.value : false;
+  if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 600000 || typeof requireActionReadback !== 'boolean') reject('INVALID_OPTIONS');
   const aborted = () => {
     if (signal === undefined) return false;
     try { return Reflect.apply(signalAborted, signal, []); } catch { reject('INVALID_OPTIONS'); }
   };
   aborted();
-  return { waitMs, signal, aborted };
+  return { waitMs, signal, aborted, requireActionReadback };
 }
 
 function checkedConfig(input) {
@@ -214,12 +216,10 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         || !journal.settle(record.scope, record.operationId, owner, 'redeeming', next)) reject('OPERATION_BUSY', status(journal.get(record.scope, record.operationId)));
   }
 
-  async function perform(invocation, execute, { waitMs, signal, aborted }, recovery = null) {
+  async function perform(invocation, execute, settings, recovery = null) {
+    const { waitMs, signal, aborted } = settings;
     const { scope, operationId } = invocation.record;
     const resource = invocation.context.native_resource;
-    const args = resource?.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA
-      ? [invocation.params, Object.freeze(ownerScope(resource, config.orgId, invocation.record.actionId))]
-      : [invocation.params];
     const local = operationId => {
       const record = journal.get(scope, operationId);
       return record && { ...record, recovery: invocation.recovery, nativeAmount: invocation.context.native_amount,
@@ -263,12 +263,19 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
             || !action.approved_by || !action.approved_at) reject('OUTCOME_UNKNOWN', status(record));
       }
       let admitted;
-      try { admitted = await authority.admit(invocation, journal, owner, aborted, signal); }
+      try { admitted = await authority.admit(invocation, journal, owner, settings); }
       catch (error) {
         if (error instanceof GovernedToolError) throw new GovernedToolError(error.code, status(local(operationId)), error.details);
         reject('OUTCOME_UNKNOWN', status(local(operationId)));
       }
       if (!admitted) { if (performance.now() >= deadline) waiting(); continue; }
+      const args = [invocation.params];
+      if (resource?.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA) {
+        const actionId = admitted.confirmedActionId ?? admitted.response.action.action_id;
+        args.push(Object.freeze(ownerScope(resource, config.orgId, actionId)));
+      } else if (admitted.confirmedActionId) {
+        args.push(Object.freeze({ action_id: admitted.confirmedActionId }));
+      }
       let dispatchPatch = {};
       if (recovery) {
         try { dispatchPatch = await recovery.beforeDispatch(local(operationId), admitted); }
@@ -337,11 +344,12 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
   }
 
   return Object.freeze({
+    /** With requireActionReadback, execute receives the verified Studio action_id in its second argument. */
     async run(operationId, params, execute, options = {}) {
       return work(async () => {
         const invocation = makeInvocation({ config, namespace, bindings, operationId, params });
         if (typeof execute !== 'function' || types.isProxy(execute)) reject('INVALID_EXECUTOR');
-        const settings = runOptions(options);
+        const settings = runOptions(options, true);
         if (settings.aborted()) reject('ABORTED');
         return perform(await bindDelegation(invocation), execute, settings);
       });

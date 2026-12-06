@@ -42,6 +42,17 @@ for (const [code, nextStep] of [
   });
 }
 
+test('an unknown outcome explains possible resource execution and gives status-only retry instructions', () => {
+  const error = new GovernedToolError('OUTCOME_UNKNOWN', { state: 'completed' });
+  assert.equal(error.recovery.nextStep, 'reconcile_without_resend');
+  assert.equal(error.status.recovery, error.recovery);
+  assert.match(error.message, /write may have reached the resource/);
+  assert.match(error.message, /original operation ID and journal/);
+  assert.match(error.message, /Retry status reads only with tools\.status\(operationId\)/);
+  assert.match(error.message, /resource's own record or receipt/);
+  assert.match(error.message, /Never resend the write under the same or a new ID/);
+});
+
 test('held, restored and completed guidance remains tied to one action and one real HTTP write', async t => {
   const f = await studioFixture();
   const options = { config: f.config, namespace: 'guidance', journalPath: f.journalPath, bindings };

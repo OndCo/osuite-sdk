@@ -413,6 +413,8 @@ original `operationId`, `retryAutomatically: false`, and `recovery.method:
 'status'`. A missing, invalid or substituted receipt is also unknown, **not**
 proof that nothing executed. Even HTTP 400/401/503 after a POST is conservatively
 unknown: a proxy or a lost response cannot prove the resource did not commit.
+Retry only `status(operationId)` with the original ID. Verify the resource
+owner's signed receipt or reconcile with the owner if its records are incomplete.
 
 ```js
 try {
