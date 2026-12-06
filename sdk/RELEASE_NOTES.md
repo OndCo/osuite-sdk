@@ -1,3 +1,9 @@
+# SDK 2.21.0 release notes
+
+- Pass a plain JSON object as `input_summary`. The SDK serializes it with sorted keys and raises `InputSummaryError` before sending invalid, oversized, or reserved summaries to Studio.
+- Read back the Studio action ID with `confirmActionId(created)`, which raises `StudioActionIdError` if the ID cannot be confirmed. Set `requireActionReadback: true` on a governed tool that needs the confirmed ID as its `decision_id`. If the readback fails, the wrapper blocks the callback and reports `OUTCOME_UNKNOWN`.
+- Follow the updated `OUTCOME_UNKNOWN` guidance for governed tools and controlled transfers. Keep the original operation ID, retry only status reads, and reconcile with the resource record or signed receipt. See [the quick path for coding agents](README.md#quick-path-for-coding-agents).
+
 # SDK 2.20.0 release notes
 
 - Opt in to signed multi-hop principal evidence with `principalDelegation` on a governed tool. Studio checks the origin's entitlement, each link, the resource, object, and action before dispatch.
