@@ -115,6 +115,13 @@ the generated result with the checked-in bundle.
 See [SDK documentation](sdk/README.md), [security reporting](SECURITY.md),
 [contribution guidance](CONTRIBUTING.md) and [release controls](RELEASING.md).
 
+## Offline receipt verification
+
+Use the 2.22.0 CLI on a current Node 24 LTS release to generate synthetic receipt
+files and verify hybrid artifacts with trusted public keys. The same CLI
+checks older Studio receipt files with their original trust inputs.
+See [the receipt guide](sdk/RECEIPTS.md) for the exact commands.
+
 ## Boundary
 
 OSuite separates proposed action identity, current authorization, admission and

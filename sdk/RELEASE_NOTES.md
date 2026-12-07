@@ -1,3 +1,9 @@
+# SDK 2.22.0 receipt profile
+
+- Verify Studio's tamper-evident hybrid receipts and native checkpoints offline with Ed25519 and ML-DSA-65 on Node 24 LTS.
+- Use `osuite receipt sample` to generate local conformance examples and `osuite receipt verify` to check a file. The receipt verifier also accepts legacy Basic Receipts with a trusted file digest and legacy signed native receipts with a trusted Ed25519 key.
+- See [offline receipt verification](RECEIPTS.md) for trust inputs, scope, and checkpoint commands.
+
 # SDK 2.21.0 release notes
 
 - Pass a plain JSON object as `input_summary`. The SDK serializes it with sorted keys and raises `InputSummaryError` before sending invalid, oversized, or reserved summaries to Studio.

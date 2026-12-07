@@ -6,6 +6,7 @@ import { isPrincipalLinkDigest, verifyPrincipalDelegation } from './governed-too
 import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
   OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
+import { openHybridEvidence } from './receipt-crypto.mjs';
 
 export { OWNER_CLOSURE_RECEIPT_SCHEMA, ownerReceiptPayload } from './governed-tools/owner-receipt.mjs';
 export { verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
@@ -19,6 +20,13 @@ export const NATIVE_PACKAGE_SCHEMA = 'osuite.native_proof_package.v2';
 export const NATIVE_RANGE_RECORD_SCHEMA = 'osuite.native_proof.v2';
 export const NATIVE_RANGE_CHECKPOINT_SCHEMA = 'osuite.native_checkpoint.v2';
 export const NATIVE_RANGE_PREDICATE = 'https://osuite.ai/attestations/native-tool/v2';
+export const NATIVE_HYBRID_PROOF_TYPE = 'application/vnd.osuite.native-proof.v3+json';
+export const NATIVE_HYBRID_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint.hybrid.v1+json';
+export const NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint.v3+json';
+export const NATIVE_HYBRID_RECORD_SCHEMA = 'osuite.native_proof.v3';
+export const NATIVE_HYBRID_PACKAGE_SCHEMA = 'osuite.native_proof_package.v3';
+export const NATIVE_HYBRID_CHECKPOINT_SCHEMA = 'osuite.native_checkpoint.hybrid.v1';
+export const NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA = 'osuite.native_checkpoint.v3';
 export const NATIVE_RANGE_LIMIT = 1000;
 const hex = /^[0-9a-f]{64}$/;
 const actionId = /^act_[0-9a-f]{64}$/;
@@ -106,12 +114,19 @@ function validDelegation(predicate, issuers) {
 }
 
 export function verifyNativeProofCohort(records, roots, checkpoint) {
-  const proofKey = ownerReceiptKey(roots?.proof), checkpointKey = ownerReceiptKey(roots?.checkpoint);
-  if (!proofKey || !checkpointKey || proofKey.id === checkpointKey.id || !Array.isArray(roots.owners)) return fail('INVALID_TRUST_ROOTS');
-  const opened = openLegacy(checkpoint, NATIVE_CHECKPOINT_TYPE, checkpointKey);
+  const hybrid = checkpoint?.payloadType === NATIVE_HYBRID_CHECKPOINT_TYPE;
+  const proofKey = hybrid ? null : ownerReceiptKey(roots?.proof);
+  const checkpointKey = hybrid ? null : ownerReceiptKey(roots?.checkpoint);
+  if (!Array.isArray(roots?.owners) || (!hybrid && (!proofKey || !checkpointKey || proofKey.id === checkpointKey.id))) {
+    return fail('INVALID_TRUST_ROOTS');
+  }
+  const opened = hybrid ? openHybridEvidence(checkpoint, NATIVE_HYBRID_CHECKPOINT_TYPE, roots.hybrid, 'checkpoint')
+    : openLegacy(checkpoint, NATIVE_CHECKPOINT_TYPE, checkpointKey);
+  if (hybrid && !opened.verified) return opened;
   const scope = opened?.value;
   const from = Date.parse(scope?.from), to = Date.parse(scope?.to);
-  if (scope?.schema_version !== 'osuite.native_checkpoint.v1' || scope.scope !== NATIVE_CHECKPOINT_SCOPE
+  if (scope?.schema_version !== (hybrid ? NATIVE_HYBRID_CHECKPOINT_SCHEMA : 'osuite.native_checkpoint.v1')
+      || scope.scope !== NATIVE_CHECKPOINT_SCOPE
       || typeof scope.org_id !== 'string' || !scope.org_id || !(from < to) || !hex.test(scope.root || '')
       || !Number.isSafeInteger(scope.count) || scope.count < 0 || scope.count > 1000) return fail('INVALID_CHECKPOINT');
   if (!Array.isArray(records) || records.length !== scope.count) return fail('INCOMPLETE_COHORT');
@@ -119,10 +134,17 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
   const seen = new Map();
   const outcomes = { committed: 0, absent: 0, unknown: 0 };
   for (const record of records) {
-    const decoded = openLegacy(record?.dsse_envelope, NATIVE_PROOF_TYPE, proofKey);
+    if (hybrid && record?.schema_version !== NATIVE_HYBRID_RECORD_SCHEMA) return fail('HYBRID_REQUIRED');
+    const decoded = hybrid ? openNativeReceipt(record, roots)
+      : openLegacy(record?.dsse_envelope, NATIVE_PROOF_TYPE, proofKey);
+    if (hybrid && !decoded.value) return decoded;
+    const proofIds = hybrid ? decoded.keyids : [proofKey.id];
+    const checkpointIds = hybrid ? opened.keyids : [checkpointKey.id];
+    if (hybrid && proofIds.some(id => checkpointIds.includes(id))) return fail('INVALID_TRUST_ROOTS');
     const statement = decoded?.value, p = statement?.predicate, subject = statement?.subject;
     const created = Date.parse(p?.created_at);
-    if (!decoded || record.schema_version !== 'osuite.native_proof.v1' || decoded.digest !== record.payload_sha256
+    if (!decoded || record.schema_version !== (hybrid ? NATIVE_HYBRID_RECORD_SCHEMA : 'osuite.native_proof.v1')
+        || decoded.digest !== record.payload_sha256
         || statement._type !== 'https://in-toto.io/Statement/v1' || statement.predicateType !== 'https://osuite.ai/attestations/native-tool/v1'
         || !Array.isArray(subject) || subject.length !== 1 || subject[0]?.name !== p?.action_id || !hex.test(subject[0]?.digest?.sha256 || '')
         || !actionId.test(p?.action_id || '') || p.org_id !== scope.org_id || !(created >= from && created < to)
@@ -137,7 +159,7 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
       const resource = p.native_resource;
       const pins = roots.owners.filter(root => root && resource && root.resource_id === resource.resource_id
         && ownerReceiptKey(root.public_key)?.id === resource.key_id);
-      if (!resource || resource.input_digest !== p.input_digest || pins.length !== 1 || [proofKey.id, checkpointKey.id].includes(resource.key_id)
+      if (!resource || resource.input_digest !== p.input_digest || pins.length !== 1 || [...proofIds, ...checkpointIds].includes(resource.key_id)
           || p.owner_receipt?.claims?.outcome !== p.outcome) return fail('INVALID_OWNER_RECEIPT');
       const scope = { ...resource, org_id: p.org_id, action_id: p.action_id };
       const publicKey = pins[0].public_key;
@@ -166,37 +188,64 @@ function validRangeScope(scope) {
     && validNativeRange(scope.first_position, scope.last_position);
 }
 
-export function nativeRangeHead(records, scope) {
-  let head = sha256(canonicalJson([NATIVE_RANGE_CHECKPOINT_SCHEMA, scope]));
-  for (const record of records) head = sha256(canonicalJson([head, sha256(canonicalJson(record))]));
+export function nativeRangeHead(records, scope, schema = NATIVE_RANGE_CHECKPOINT_SCHEMA) {
+  let head = sha256(canonicalJson([schema, scope]));
+  for (const record of records) {
+    // v3 commits to the protected payload and metadata across independent randomized exports.
+    let commitment = record;
+    if (schema === NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA) {
+      const { dsse_envelope: { payloadType, payload }, ...metadata } = record;
+      commitment = { ...metadata, dsse_envelope: { payloadType, payload } };
+    }
+    head = sha256(canonicalJson([head, sha256(canonicalJson(commitment))]));
+  }
   return head;
 }
 
-function openRangeCheckpoint(candidate, pin) {
-  const value = pin && openDsse(candidate, NATIVE_RANGE_CHECKPOINT_TYPE, pin)?.value;
-  if (!exactFields(value, ['schema_version', 'scope', 'count', 'head']) || value.schema_version !== NATIVE_RANGE_CHECKPOINT_SCHEMA
+function openRangeCheckpoint(candidate, pin, trust) {
+  const hybrid = candidate?.payloadType === NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE;
+  const opened = hybrid ? openHybridEvidence(candidate, NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE, trust, 'checkpoint')
+    : pin && openDsse(candidate, NATIVE_RANGE_CHECKPOINT_TYPE, pin);
+  const value = opened?.value;
+  if (!exactFields(value, ['schema_version', 'scope', 'count', 'head'])
+      || value.schema_version !== (hybrid ? NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA : NATIVE_RANGE_CHECKPOINT_SCHEMA)
       || !validRangeScope(value.scope) || typeof value.head !== 'string' || !hex.test(value.head)
-      || value.count !== value.scope.last_position - value.scope.first_position + 1) return null;
-  return value;
+      || value.count !== value.scope.last_position - value.scope.first_position + 1) {
+    return fail(opened?.code || 'INVALID_STUDIO_CHECKPOINT');
+  }
+  return { value, keyids: hybrid ? opened.keyids : [pin.id] };
 }
 
-function packageRecords(bundles) {
+function packageRecords(bundles, hybrid) {
   if (Array.isArray(bundles)) return bundles;
-  return exactFields(bundles, ['schema_version', 'records']) && bundles.schema_version === NATIVE_PACKAGE_SCHEMA
+  return exactFields(bundles, ['schema_version', 'records'])
+    && bundles.schema_version === (hybrid ? NATIVE_HYBRID_PACKAGE_SCHEMA : NATIVE_PACKAGE_SCHEMA)
     && Array.isArray(bundles.records) ? bundles.records : null;
 }
 
-export function witnessNativeCheckpoint(candidate, { bundles, checkpointPublicKey, witnessPrivateKey, scope } = {}) {
+export function witnessNativeCheckpoint(candidate, { bundles, checkpointPublicKey, hybridTrust, witnessPrivateKey, scope } = {}) {
   const authority = publicKeyPin(checkpointPublicKey, 'ed25519');
-  const checkpoint = openRangeCheckpoint(candidate, authority);
-  if (!checkpoint) throw new Error('INVALID_STUDIO_CHECKPOINT');
+  const opened = openRangeCheckpoint(candidate, authority, hybridTrust);
+  const checkpoint = opened.value;
+  if (!checkpoint) throw new Error(opened.code);
+  const hybrid = checkpoint.schema_version === NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA;
   if (!validRangeScope(scope) || canonicalJson(scope) !== canonicalJson(checkpoint.scope)) throw new Error('CHECKPOINT_SCOPE_MISMATCH');
-  const records = packageRecords(bundles);
-  if (records?.length !== checkpoint.count || nativeRangeHead(records, scope) !== checkpoint.head) throw new Error('CHECKPOINT_HEAD_MISMATCH');
+  const records = packageRecords(bundles, hybrid);
+  if (records?.length !== checkpoint.count || nativeRangeHead(records, scope, checkpoint.schema_version) !== checkpoint.head) {
+    throw new Error('CHECKPOINT_HEAD_MISMATCH');
+  }
   const key = witnessPrivateKey?.type === 'private' ? witnessPrivateKey : createPrivateKey(witnessPrivateKey);
   if (key.asymmetricKeyType !== 'ed25519') throw new Error('INVALID_WITNESS_KEY');
   const witness = keyPin(key);
-  if (authority.id === witness.id) throw new Error('WITNESS_MUST_USE_OWN_KEY');
+  if (opened.keyids.includes(witness.id)) throw new Error('WITNESS_MUST_USE_OWN_KEY');
+  if (hybrid) {
+    for (const record of records) {
+      const proof = openNativeReceipt(record, { hybrid: hybridTrust });
+      if (!proof.value || record.schema_version !== NATIVE_HYBRID_RECORD_SCHEMA) throw new Error(proof.code || 'HYBRID_REQUIRED');
+      if (proof.keyids.includes(witness.id)) throw new Error('WITNESS_MUST_USE_OWN_KEY');
+      if (proof.keyids.some(id => opened.keyids.includes(id))) throw new Error('INVALID_TRUST_ROOTS');
+    }
+  }
   return signDsse(NATIVE_WITNESS_TYPE, candidate, witness);
 }
 
@@ -243,12 +292,10 @@ function checkPrincipalEvidence(action, marker, roots, runtimeIssue = undefined)
 // Check one signed native record's principal evidence, independently of owner
 // closure and completeness. Use the package verifier for both of those claims.
 export function verifyNativePrincipalRecord(record, roots) {
-  const proofPin = publicKeyPin(roots?.proof, 'ed25519');
-  if (!proofPin) return fail('INVALID_TRUST_ROOTS');
-  const range = record?.schema_version === NATIVE_RANGE_RECORD_SCHEMA;
-  if (!range && record?.schema_version !== 'osuite.native_proof.v1') return fail('INVALID_RECORD');
-  const opened = openDsse(record.dsse_envelope, NATIVE_PROOF_TYPE, proofPin);
+  const opened = openNativeReceipt(record, roots);
+  if (!opened.value) return opened;
   const statement = opened?.value, predicate = statement?.predicate;
+  const range = statement.predicateType === NATIVE_RANGE_PREDICATE;
   if (!opened || opened.digest !== record.payload_sha256 || statement._type !== 'https://in-toto.io/Statement/v1'
       || statement.predicateType !== (range ? NATIVE_RANGE_PREDICATE : 'https://osuite.ai/attestations/native-tool/v1')
       || !predicate || !actionId.test(predicate.action_id || '') || !safeId(predicate.agent_id) || !safeId(predicate.org_id)
@@ -266,6 +313,33 @@ export function verifyNativePrincipalRecord(record, roots) {
   return checkPrincipalEvidence(action, marker, roots) || fail('PRINCIPAL_DELEGATION_MISSING');
 }
 
+function openNativeReceipt(record, roots) {
+  const hybrid = record?.schema_version === NATIVE_HYBRID_RECORD_SCHEMA;
+  const range = record?.schema_version === NATIVE_RANGE_RECORD_SCHEMA || (hybrid && Object.hasOwn(record, 'runtime_signing'));
+  if (!hybrid && !range && record?.schema_version !== 'osuite.native_proof.v1') return fail('INVALID_RECORD');
+  if (hybrid && !exactFields(record, ['schema_version', 'payload_sha256', 'dsse_envelope',
+    ...(range ? ['proof_signing', 'runtime_signing'] : [])])) return fail('INVALID_RECORD');
+  if (!record.dsse_envelope?.signatures?.length) return fail('PROOF_SIGNATURE_MISSING');
+  const proofPin = hybrid ? null : publicKeyPin(roots?.proof, 'ed25519');
+  if (!hybrid && !proofPin) return fail('INVALID_TRUST_ROOTS');
+  const opened = hybrid ? openHybridEvidence(record.dsse_envelope, NATIVE_HYBRID_PROOF_TYPE, roots?.hybrid, 'proof')
+    : openDsse(record.dsse_envelope, NATIVE_PROOF_TYPE, proofPin);
+  if (hybrid && !opened.verified) return opened;
+  if (!opened || opened.digest !== record.payload_sha256 || opened.value._type !== 'https://in-toto.io/Statement/v1'
+      || opened.value.predicateType !== (range ? NATIVE_RANGE_PREDICATE : 'https://osuite.ai/attestations/native-tool/v1')
+      || (hybrid && range && (record.proof_signing !== 'signed' || record.runtime_signing
+        !== (opened.value.predicate?.proof_bundle?.action_envelope?.native_runtime_signing?.status ?? 'missing')))) return fail('INVALID_RECORD');
+  return opened;
+}
+
+export function verifyNativeReceipt(record, roots, { requireHybrid = false } = {}) {
+  const hybrid = record?.schema_version === NATIVE_HYBRID_RECORD_SCHEMA;
+  if (requireHybrid && !hybrid) return fail('HYBRID_REQUIRED');
+  const opened = openNativeReceipt(record, roots);
+  if (!opened.value) return opened;
+  return { verified: true, profile: hybrid ? 'hybrid-v1' : 'ed25519', kind: 'native-receipt', payload_sha256: opened.digest };
+}
+
 function checkOwner(proof, predicate, roots, authorityIds) {
   if (!proof.outcome?.native_owner_receipt || !proof.outcome?.native_owner_closure) return fail('OWNER_CLOSURE_MISSING');
   const { native_resource: resource, business_authority: businessAuthority } = proof.action_envelope;
@@ -281,17 +355,24 @@ function checkOwner(proof, predicate, roots, authorityIds) {
   return outcome;
 }
 
-function checkRecord(record, proofPin, roots, authorityIds) {
+function checkRecord(record, proofPin, roots, authorityIds, hybrid) {
   const reasons = [];
   const failRecord = code => ({ reasons: [...reasons, code], outcome: 'unknown' });
   if (!exactFields(record, ['schema_version', 'payload_sha256', 'proof_signing', 'runtime_signing', 'dsse_envelope'])
-      || record.schema_version !== NATIVE_RANGE_RECORD_SCHEMA) return failRecord('INVALID_RECORD');
+      || record.schema_version !== (hybrid ? NATIVE_HYBRID_RECORD_SCHEMA : NATIVE_RANGE_RECORD_SCHEMA)) return failRecord('INVALID_RECORD');
   const unsigned = record.proof_signing === 'not_configured';
   const envelope = record.dsse_envelope;
-  if (unsigned) reasons.push('PROOF_SIGNING_NOT_CONFIGURED');
-  else if (!envelope?.signatures?.length) reasons.push('PROOF_SIGNATURE_MISSING');
-  const opened = unsigned ? openDsse(envelope, NATIVE_PROOF_TYPE) : proofPin && openDsse(envelope, NATIVE_PROOF_TYPE, proofPin);
-  if (!opened || (!unsigned && record.proof_signing !== 'signed')) {
+  let opened;
+  if (hybrid) {
+    opened = openHybridEvidence(envelope, NATIVE_HYBRID_PROOF_TYPE, roots?.hybrid, 'proof');
+    if (!opened.verified) return failRecord(opened.code);
+    if (opened.keyids.some(id => authorityIds.includes(id))) return failRecord('INVALID_TRUST_ROOTS');
+  } else {
+    if (unsigned) reasons.push('PROOF_SIGNING_NOT_CONFIGURED');
+    else if (!envelope?.signatures?.length) reasons.push('PROOF_SIGNATURE_MISSING');
+    opened = unsigned ? openDsse(envelope, NATIVE_PROOF_TYPE) : proofPin && openDsse(envelope, NATIVE_PROOF_TYPE, proofPin);
+  }
+  if (!opened || ((hybrid || !unsigned) && record.proof_signing !== 'signed')) {
     return reasons.length ? { reasons, outcome: 'unknown' } : failRecord('INVALID_PROOF_SIGNATURE');
   }
   const statement = opened.value;
@@ -314,44 +395,47 @@ function checkRecord(record, proofPin, roots, authorityIds) {
   const principal = checkPrincipalEvidence(action, marker, roots, runtime);
   if (runtime) reasons.push(runtime);
   if (principal && !principal.verified && principal.code !== runtime) reasons.push(principal.code);
-  const owner = checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, authorityIds);
+  const owner = checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, [...authorityIds, ...(opened.keyids || [])]);
   if (!owner.verified) reasons.push(owner.code);
   return { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position, reasons,
     outcome: owner.outcome ?? 'unknown', ...(principal?.verified ? { principal } : {}) };
 }
 
-export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPublicKey, scope: expectedScope } = {}) {
+export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPublicKey, scope: expectedScope, requireHybrid = false } = {}) {
   const reasons = [];
-  const proofPin = publicKeyPin(roots?.proof, 'ed25519');
-  const checkpointPin = publicKeyPin(roots?.checkpoint, 'ed25519');
   const witnessPin = publicKeyPin(witnessPublicKey, 'ed25519');
-  const authorityIds = [proofPin?.id, checkpointPin?.id, witnessPin?.id];
+  const witnessed = witnessPin && openDsse(checkpoint, NATIVE_WITNESS_TYPE, witnessPin);
+  const hybrid = witnessed?.value?.payloadType === NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE || bundles?.schema_version === NATIVE_HYBRID_PACKAGE_SCHEMA;
+  if (requireHybrid && !hybrid) reasons.push('HYBRID_REQUIRED');
+  const proofPin = hybrid ? null : publicKeyPin(roots?.proof, 'ed25519');
+  const checkpointPin = hybrid ? null : publicKeyPin(roots?.checkpoint, 'ed25519');
+  const opened = witnessed && openRangeCheckpoint(witnessed.value, checkpointPin, roots?.hybrid);
+  const claim = opened?.value;
+  const authorityIds = hybrid ? [witnessPin?.id, ...(opened?.keyids || [])] : [proofPin?.id, checkpointPin?.id, witnessPin?.id];
   const validRoots = new Set(authorityIds).size === 3 && authorityIds.every(Boolean)
     && Array.isArray(roots?.runtimes) && Array.isArray(roots?.owners);
   if (!validRoots) reasons.push('INVALID_TRUST_ROOTS');
-  const witnessed = witnessPin && openDsse(checkpoint, NATIVE_WITNESS_TYPE, witnessPin);
   if (!witnessed) reasons.push('INVALID_WITNESS_SIGNATURE');
-  const claim = witnessed && openRangeCheckpoint(witnessed.value, checkpointPin);
-  if (witnessed && !claim) reasons.push('INVALID_STUDIO_CHECKPOINT');
+  if (witnessed && !claim) reasons.push(opened.code);
   const scope = claim?.scope ?? null;
   if (scope && expectedScope !== undefined && (!validRangeScope(expectedScope) || canonicalJson(scope) !== canonicalJson(expectedScope))) {
     reasons.push('CHECKPOINT_SCOPE_MISMATCH');
   }
-  const records = packageRecords(bundles);
+  const records = packageRecords(bundles, hybrid);
   if (!records || records.length > NATIVE_RANGE_LIMIT) {
     return { verified: false, scope, reasons: [...reasons, 'INVALID_PACKAGE'], count: 0, records: [] };
   }
   if (claim) {
     if (records.length !== claim.count) reasons.push('INCOMPLETE_RANGE');
     try {
-      if (nativeRangeHead(records, scope) !== claim.head) reasons.push('CHECKPOINT_HEAD_MISMATCH');
+      if (nativeRangeHead(records, scope, claim.schema_version) !== claim.head) reasons.push('CHECKPOINT_HEAD_MISMATCH');
     } catch { reasons.push('INVALID_PACKAGE'); }
   }
   const seen = new Set();
   const outcomes = { committed: 0, absent: 0, unknown: 0 };
   const results = Array.from(records, (record, index) => {
     let result;
-    try { result = checkRecord(record, proofPin, roots, authorityIds); }
+    try { result = checkRecord(record, proofPin, roots, authorityIds, hybrid); }
     catch { result = { reasons: ['INVALID_RECORD'], outcome: 'unknown' }; }
     const { action_id, org_id, log_id, position, outcome, principal, reasons: issues } = result;
     if (action_id) {

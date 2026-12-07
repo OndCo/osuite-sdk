@@ -22,7 +22,7 @@ export function publicKeyPin(value, algorithm) {
   } catch { return null; }
 }
 
-function pae(type, data) {
+export function pae(type, data) {
   return Buffer.concat([Buffer.from(`DSSEv1 ${Buffer.byteLength(type)} ${type} ${data.length} `), data]);
 }
 

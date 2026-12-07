@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 import {
   NATIVE_CHECKPOINT_SCOPE, NATIVE_CHECKPOINT_TYPE, NATIVE_PROOF_TYPE, NATIVE_PACKAGE_SCHEMA, NATIVE_RANGE_RECORD_SCHEMA,
   NATIVE_RANGE_PREDICATE, NATIVE_RANGE_CHECKPOINT_TYPE, NATIVE_RANGE_CHECKPOINT_SCHEMA,
+  NATIVE_HYBRID_PROOF_TYPE, NATIVE_HYBRID_RECORD_SCHEMA, NATIVE_HYBRID_PACKAGE_SCHEMA,
+  NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA, NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE,
   nativeProofRoot, nativeRangeHead, signNativeEvidence, verifyNativeProofCohort, verifyNativeProofPackage, witnessNativeCheckpoint,
 } from '../../sdk/native-proof.mjs';
+import { hybridPublicTrust, hybridSigner, signHybridEvidence, supportsHybridReceipts } from '../../sdk/receipt-crypto.mjs';
 import { signNativeRuntimeCall } from '../../sdk/governed-tools/native-evidence.mjs';
 import { canonicalJson, sha256 } from '../../sdk/runtime/protocol.mjs';
 import { keyPin } from '../../sdk/governed-tools/dsse.mjs';
@@ -93,6 +96,37 @@ function rehashStatement(p, statement) {
 }
 
 describe('independently witnessed native proof', () => {
+  it.skipIf(!supportsHybridReceipts())('checks a hybrid range across independent exports and rejects a corrupted record or checkpoint', () => {
+    const proof = hybridSigner('proof', keys.proof.privateKey, generateKeyPairSync('ml-dsa-65').privateKey);
+    const checkpoint = hybridSigner('checkpoint', keys.checkpoint.privateKey, generateKeyPairSync('ml-dsa-65').privateKey);
+    const trust = hybridPublicTrust([proof, checkpoint]);
+    const hybridRecords = () => records.map(record => ({ ...record, schema_version: NATIVE_HYBRID_RECORD_SCHEMA,
+      dsse_envelope: signHybridEvidence(NATIVE_HYBRID_PROOF_TYPE, decode(record.dsse_envelope), proof) }));
+    const original = hybridRecords();
+    const exported = hybridRecords();
+    expect(original[0].dsse_envelope.signatures[1].sig === exported[0].dsse_envelope.signatures[1].sig).toBe(false);
+    const schema = NATIVE_HYBRID_RANGE_CHECKPOINT_SCHEMA;
+    const head = nativeRangeHead(original, scope, schema);
+    expect(nativeRangeHead(exported, scope, schema)).toBe(head);
+    const candidate = signHybridEvidence(NATIVE_HYBRID_RANGE_CHECKPOINT_TYPE, {
+      schema_version: schema, scope, count: original.length, head,
+    }, checkpoint);
+    const bundles = { schema_version: NATIVE_HYBRID_PACKAGE_SCHEMA, records: exported };
+    const witnessArgs = { bundles, scope, hybridTrust: trust, witnessPrivateKey: keys.witness.privateKey };
+    const witnessed = witnessNativeCheckpoint(candidate, witnessArgs);
+    const verifyOptions = { bundles, scope, checkpoint: witnessed, roots: { ...roots, hybrid: trust },
+      witnessPublicKey: spki('witness'), requireHybrid: true };
+    expect(verifyNativeProofPackage(verifyOptions)).toMatchObject({ verified: true, count: 3 });
+    const changed = structuredClone(bundles);
+    changed.records[0].dsse_envelope.signatures[1].sig = Buffer.alloc(3309).toString('base64');
+    const rejected = verifyNativeProofPackage({ ...verifyOptions, bundles: changed });
+    expect(rejected.verified).toBe(false);
+    expect(rejected.records[0].reasons).toContain('INVALID_ML_DSA_65_SIGNATURE');
+    expect(() => witnessNativeCheckpoint(candidate, { ...witnessArgs, bundles: changed })).toThrow('INVALID_ML_DSA_65_SIGNATURE');
+    const incomplete = { ...candidate, signatures: candidate.signatures.slice(0, 1) };
+    expect(() => witnessNativeCheckpoint(incomplete, witnessArgs)).toThrow('HYBRID_SIGNATURE_MISSING');
+  });
+
   it('reports each owner finding and verifies the full range with pinned keys', () => {
     const result = verify();
     expect(result).toMatchObject({ verified: true, scope, count: 3, reasons: [], outcomes: { committed: 2, absent: 1, unknown: 0 } });
