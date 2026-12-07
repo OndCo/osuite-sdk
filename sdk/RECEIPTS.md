@@ -60,7 +60,7 @@ osuite receipt verify --file ./receipt-examples/legacy.json \
 Use a new output directory. The generator creates ephemeral synthetic signing
 keys in memory and writes the example files and their public test manifest.
 These public keys only establish trust in this synthetic run. The published
-[vector recipes](receipt-vectors.json) specify the input, mutations and expected
+[vector recipes](receipt-vectors.mjs) specify the input, mutations and expected
 results, including damage to either signature, a changed field, missing
 evidence and an issuer outside the supplied manifest.
 

@@ -1,4 +1,4 @@
-{
+export default {
   "profile": "osuite.hybrid_receipt.v1",
   "receipt": {
     "receipt_type": "osuite.basic_receipt.v1",
@@ -35,4 +35,4 @@
     { "name": "untrusted-issuer", "mutation": "sign-with-another-pair", "verified": false, "code": "UNTRUSTED_HYBRID_SIGNER" },
     { "name": "legacy", "mutation": "legacy-file-and-trusted-digest", "verified": true }
   ]
-}
+};

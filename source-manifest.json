@@ -508,9 +508,9 @@
     {
       "path": "sdk/RECEIPTS.md",
       "source": "sdk/RECEIPTS.md",
-      "size": 5457,
+      "size": 5456,
       "mode": 420,
-      "sha256": "8ff9d4931ac1bba4e65bdaee27ed30b5124a4c798aafb60c119e45023930313e"
+      "sha256": "1f13f3aa607c0a5e77c0bf8ac31ffa6a5db399ddc39ca8e13d392c8580c287c2"
     },
     {
       "path": "sdk/RELEASE_NOTES.md",
@@ -1026,9 +1026,9 @@
     {
       "path": "sdk/package.json",
       "source": "sdk/package.json",
-      "size": 2426,
+      "size": 2425,
       "mode": 420,
-      "sha256": "a18af9d00e022ccd99eb284fa9af893221726765c2626b1f71d2a756fd44ab9b"
+      "sha256": "e806d7e8ad7fb3b189fc684ea3bde198dac915f87d5499f92795e264f63f5814"
     },
     {
       "path": "sdk/projectHooks.js",
@@ -1045,11 +1045,11 @@
       "sha256": "9e169b4fedc9fdc86aa330c2e7cfb8bc00cad87b585705962d9fab6b96bd9130"
     },
     {
-      "path": "sdk/receipt-vectors.json",
-      "source": "sdk/receipt-vectors.json",
-      "size": 1769,
+      "path": "sdk/receipt-vectors.mjs",
+      "source": "sdk/receipt-vectors.mjs",
+      "size": 1785,
       "mode": 420,
-      "sha256": "932f39067b7aa8998189d35dbe87ca2b6f727a47d9f44417b013c195cfede197"
+      "sha256": "a866be3fb62ecbc33d91262781097b42a271e03d629d244e1e7854e1ff50b766"
     },
     {
       "path": "sdk/receipt.mjs",
@@ -1061,9 +1061,9 @@
     {
       "path": "sdk/receiptCli.mjs",
       "source": "sdk/receiptCli.mjs",
-      "size": 4032,
+      "size": 4016,
       "mode": 420,
-      "sha256": "255abb2da6d3c0162e4b23c9752c7bf829f483acb809dda16eddf41093f6a901"
+      "sha256": "1527665839effdb408a70064bc6c17ec33e3caf54d406b2dbef24c14cc691b04"
     },
     {
       "path": "sdk/reviewSurface.js",
@@ -1178,18 +1178,18 @@
       "sha256": "1a4f20f83136bb124f611685db05edc346e492894b54854dbfc53b2665079474"
     },
     {
-      "path": "sdk/test/ml-dsa-65-kat.json",
-      "source": "sdk/test/ml-dsa-65-kat.json",
-      "size": 4790,
+      "path": "sdk/test/ml-dsa-65-kat.mjs",
+      "source": "sdk/test/ml-dsa-65-kat.mjs",
+      "size": 4806,
       "mode": 420,
-      "sha256": "5d6857f510cde8571cc665699b032811604aeab58a0c9b2a219372b67167d75f"
+      "sha256": "c6b1929529cc828a9ce410657436b7a9ae4b1fa5d28871b51a87e38f67a95af1"
     },
     {
       "path": "sdk/test/receipt.test.mjs",
       "source": "sdk/test/receipt.test.mjs",
-      "size": 7333,
+      "size": 7233,
       "mode": 420,
-      "sha256": "4402be68bd4798b50bd980ded75641ff3122ff8faa09d44892a0fc3587023b17"
+      "sha256": "88fb2aa3a014032834fa9f8f4cd2cd037879ff7d5033a8cfb49bd7cb333bc648"
     },
     {
       "path": "sdk/tryContract.js",

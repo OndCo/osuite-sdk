@@ -12,7 +12,8 @@ import { hybridPublicTrust, hybridSigner, supportsHybridReceipts } from '../rece
 import { BASIC_RECEIPT_SCHEMA, signBasicReceipt, verifyReceipt } from '../receipt.mjs';
 import { canonicalJson, sha256 } from '../runtime/protocol.mjs';
 
-const vectors = JSON.parse(readFileSync(new URL('../receipt-vectors.json', import.meta.url)));
+import vectors from '../receipt-vectors.mjs';
+import kat from './ml-dsa-65-kat.mjs';
 const cli = fileURLToPath(new URL('../cli.js', import.meta.url));
 const hybridAvailable = supportsHybridReceipts();
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
@@ -53,7 +54,6 @@ test('older runtimes report hybrid verification as unavailable', { skip: hybridA
 test('ML-DSA-65 key derivation and known signature match an independently computed FIPS 204 answer', {
   skip: !hybridAvailable,
 }, () => {
-  const kat = JSON.parse(readFileSync(new URL('./ml-dsa-65-kat.json', import.meta.url)));
   const seed = Buffer.from(sha256(kat.seed_label), 'hex');
   // RFC 9881 PKCS#8 seed encoding. The public test seed is derived only in memory.
   const der = Buffer.concat([Buffer.from('3034020100300b060960864801650304031204228020', 'hex'), seed]);

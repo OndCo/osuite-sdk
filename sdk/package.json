@@ -52,7 +52,7 @@
     "receipt.mjs",
     "receipt-crypto.mjs",
     "receiptCli.mjs",
-    "receipt-vectors.json",
+    "receipt-vectors.mjs",
     "RECEIPTS.md",
     "governed-tools/*.mjs",
     "governed-tools/examples/*.mjs",

@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { hybridPublicTrust, hybridSigner, supportsHybridReceipts } from './receipt-crypto.mjs';
 import { signBasicReceipt, verifyReceipt } from './receipt.mjs';
 import { canonicalJson, sha256 } from './runtime/protocol.mjs';
+import vectors from './receipt-vectors.mjs';
 
 const help = `osuite receipt verify --file FILE [--keys FILE] [--digest sha256:HEX] [--require-hybrid]
 osuite receipt sample --out NEW_DIRECTORY`;
@@ -52,7 +53,7 @@ function syntheticReceipt(vector, base, legacyReceipt) {
 
 function writeSamples(directory, write) {
   if (!supportsHybridReceipts()) throw new Error('ML_DSA_RUNTIME_UNAVAILABLE: use a current Node 24 LTS release');
-  const { receipt, cases } = JSON.parse(read(new URL('./receipt-vectors.json', import.meta.url)));
+  const { receipt, cases } = vectors;
   const signer = syntheticSigner();
   const base = signBasicReceipt(receipt, signer);
   mkdirSync(directory, { mode: 0o700 });
