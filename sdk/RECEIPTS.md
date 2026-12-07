@@ -1,10 +1,103 @@
-# Offline receipt verification
+# Offline receipt issuance and verification
 
-OSuite SDK 2.22.0 supports Basic Receipt v2 and native proof v3 with a
-tamper-evident hybrid profile. Use a current Node 24 LTS release for these
-formats. Legacy receipt checks remain available on older supported runtimes.
+OSuite SDK 2.23.0 issues and verifies signed `ambit-receipt-v1` receipts for
+actions on connected tool paths. The commands run locally without an account.
+Use a current Node 24 LTS release for hybrid or ML-DSA-65 receipts. ML-DSA-65
+requires Node 24.6 or later with support for that algorithm. Ed25519-only
+receipts work on older supported runtimes.
 
-## Verify files
+## Try a synthetic refund
+
+```sh
+osuite receipt emit --synthetic refund --out ./refund
+osuite receipt verify ./refund/receipt.json --trust ./refund/trust.json \
+  --evidence-map ./refund/evidence-map.json --require-hybrid
+```
+
+Use a new output directory. The issuer creates fresh, test-only signing keys in
+memory and writes `receipt.json`, `trust.json`, `refund-readback.json` and
+`evidence-map.json`. The refund is for USD 73.00 against `refund-case-001`.
+The public keys in `trust.json` apply to this synthetic example on
+`payments.refund`. The default `--signature hybrid` signs with Ed25519 and
+ML-DSA-65, in that order. Choose `--signature ed25519` or
+`--signature ml-dsa-65` for a single signature.
+
+## Issue from an existing action record
+
+```sh
+osuite receipt emit --input claims.json --signing-keys signing-keys.json \
+  --evidence-map evidence-map.json --out ./issued
+```
+
+Set `synthetic` to `false` in the claims file. Supply the issuer, action ID,
+tool path and semantics, delegation and approver references, decision, execution
+reference and outcome. Use `null` for unavailable authority references, or
+for an unavailable execution reference when the result is unknown. The command
+fills in `profile`, `action.semantic_fingerprint` and `signers`. Write
+numbers as safe integers in decimal form and express money with exact decimal
+strings for value, unit and scale, such as
+`{"value":"7300","unit":"USD","scale":"2"}`. See the
+[Ambit receipt profile](https://github.com/OndCo/Action-Effect-Spec/blob/e3402014e9f58077a63dfafd633d005926246799/profiles/ambit-receipt-v1.md).
+
+For an observed outcome, set `execution_ref` to the recorded execution ID and
+provide `"outcome":{"status":"observed","evidence":{"ref":"readback:001","sha256":"…"}}`.
+Use the lowercase SHA-256 hex of the exact readback bytes. An evidence map such
+as `{"readback:001":"readback.json"}` maps opaque references to local paths
+relative to the map file. The issuer compares the bytes to the digest before
+signing. For an unknown outcome, supply `"outcome":{"status":"unknown","reason":"…"}`
+with a reason. You can omit the evidence map for that outcome.
+
+The signing key manifest maps algorithms to paths to PKCS#8 DER private keys
+relative to the manifest. For hybrid issuance, use
+`{"Ed25519":"keys/ed25519.der","ML-DSA-65":"keys/ml-dsa-65.der"}`. For a
+single signature, include only the chosen algorithm. Keep the private keys
+with the issuer. The new directory contains only `receipt.json`, and the
+recipient supplies a trust snapshot and any readback separately. This command
+records an existing action. Studio applies its own permission checks when
+issuing through its API.
+
+Successful issuance prints one JSON line with `"format":"ambit-receipt-v1"`,
+`"code":"ok"` and the `synthetic` flag.
+
+## Verify Ambit and historical files
+
+```sh
+osuite receipt verify receipt.json --trust trust.json --evidence-map evidence-map.json --require-hybrid
+osuite receipt verify release.json --format file-sha256 --digest "$TRUSTED_FILE_DIGEST"
+osuite receipt verify cava.json --format cava.receipt.v1
+```
+
+Positional verification defaults to `ambit-receipt-v1`. Obtain the
+`ambit-receipt-trust-v1` file independently of the receipt. Confirm the
+issuer, synthetic flag, allowed tool paths, public-key fingerprints and
+applicable snapshot. The verifier needs one matching binding for the complete,
+ordered signer list. `--require-hybrid` requires both signatures to verify.
+The verifier looks up the observed evidence reference in your local map.
+
+The historical formats check tamper-evident artifacts. `file-sha256`
+compares the exact file bytes to an independent lowercase `sha256:HEX`
+digest. `cava.receipt.v1` recomputes the receipt's embedded digest.
+Both formats return `invalid_signature` under `--require-hybrid`.
+
+These modes print one JSON line with `format` and `code`. Issuance uses the
+same exit status for any shared result code.
+
+| Exit | Code | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | Ambit signatures, semantic fingerprint and observed readback match, or the selected historical digest matches. |
+| 1 | `invalid_signature` | A signature or signature set failed, or the policy requires both algorithms. |
+| 2 | `invalid_receipt`, `usage_error`, `io_error` | Invalid data, invalid command arguments, or a local file read or write failed. |
+| 3 | `digest_mismatch` | The semantic fingerprint, evidence digest or historical digest differs. |
+| 4 | `untrusted_issuer` | An independent trust snapshot is absent, invalid, or has no unique matching binding. |
+| 5 | `missing_evidence` | The observed evidence or a required historical digest is missing. |
+| 6 | `unknown_outcome` | The signatures and fingerprint passed and the issuer recorded an unknown result. |
+| 7 | `unsupported_algorithm` | The runtime cannot use a required algorithm. |
+
+## Verify Studio files
+
+The Studio commands support signed Basic Receipt v2 and native proof v3 on a
+current Node 24 LTS release. Legacy receipt checks remain available on older
+supported runtimes.
 
 Obtain the receipt from Studio and obtain its public-key manifest from an
 authenticated issuer channel that you trust. Studio serves the current manifest
@@ -16,6 +109,7 @@ With the package already installed, run:
 
 ```sh
 osuite receipt verify --file receipt.hybrid.json --keys trust.json --require-hybrid
+osuite receipt verify receipt.hybrid.json --format osuite --keys trust.json --require-hybrid
 ```
 
 A successful result includes `"verified": true` and `"profile": "hybrid-v1"`.
@@ -26,7 +120,7 @@ the original file and its independently obtained Studio digest:
 osuite receipt verify --file receipt.json --digest "$TRUSTED_STUDIO_DIGEST"
 ```
 
-This checks the exact original file bytes. For an older signed native receipt,
+This checks the tamper-evident file's exact original bytes. For an older signed native receipt,
 pass `--keys` with a JSON object containing the trusted Ed25519 PIN as
 `{"proof":"<SPKI PEM or base64 DER>"}`. A single native receipt check verifies
 Studio issuance and statement integrity. For independent runtime and resource

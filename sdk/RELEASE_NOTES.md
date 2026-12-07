@@ -1,3 +1,9 @@
+# SDK 2.23.0 release notes
+
+- Issue signed Ambit receipts locally with `osuite receipt emit` for a synthetic refund or a recorded action on connected tool paths. Choose Ed25519, ML-DSA-65, or both.
+- Verify a receipt with `osuite receipt verify FILE` and independently supplied trust and evidence. The command distinguishes a verified observation, missing evidence, and an explicitly unknown outcome.
+- Select `file-sha256` or `cava.receipt.v1` to check historical tamper-evident artifacts. See the [receipt guide](RECEIPTS.md) for commands and exit codes.
+
 # SDK 2.22.0 receipt profile
 
 - Verify Studio's tamper-evident hybrid receipts and native checkpoints offline with Ed25519 and ML-DSA-65 on Node 24 LTS.

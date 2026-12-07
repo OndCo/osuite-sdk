@@ -115,6 +115,9 @@ test('offline CLI generates and verifies every published vector with the expecte
       assert.equal(result.status, verified ? 0 : 1, name);
       assert.equal(JSON.parse(result.stdout).verified, verified, name);
       assert.equal(JSON.parse(result.stdout).code, code, name);
+      const positioned = run(['verify', join(out, `${name}.json`), '--format', 'osuite', ...flags]);
+      assert.deepEqual([positioned.status, positioned.stdout, positioned.stderr],
+        [result.status, result.stdout, result.stderr], name);
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });

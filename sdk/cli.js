@@ -800,7 +800,7 @@ function printHelp() {
   write('  osuite adapters [status|coverage]       Explain Runtime Coverage tiers and next steps');
   write('  osuite adapter init <name>             Scaffold an enterprise custom adapter mapping');
   write('  osuite adapter test <file>             Validate an enterprise custom adapter mapping');
-  write('  osuite receipt sample|verify           Generate examples or verify a receipt offline');
+  write('  osuite receipt emit|sample|verify      Issue, generate examples or verify receipts offline');
   write('  osuite checkpoint witness|verify      Countersign or verify a native checkpoint offline');
   write('  osuite external status                Show external verifier network setup and usage');
   write('  osuite external configure --provider babyblue_invinoveritas --mode shadow --api-key <key> --expected-source-class independent_mediator');

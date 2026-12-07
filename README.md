@@ -117,9 +117,9 @@ See [SDK documentation](sdk/README.md), [security reporting](SECURITY.md),
 
 ## Offline receipt verification
 
-Use the 2.22.0 CLI on a current Node 24 LTS release to generate synthetic receipt
-files and verify hybrid artifacts with trusted public keys. The same CLI
-checks older Studio receipt files with their original trust inputs.
+Use SDK 2.23.0 on a current Node 24 LTS release to issue and verify Ambit
+receipts offline. The CLI also verifies Studio hybrid artifacts with trusted
+public keys and older Studio receipt files with their original trust inputs.
 See [the receipt guide](sdk/RECEIPTS.md) for the exact commands.
 
 ## Boundary

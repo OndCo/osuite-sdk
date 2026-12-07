@@ -44,4 +44,34 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 18.20.8
-      - run: node --test tests/compat.test.mjs sdk/test/receipt.test.mjs
+      - run: npm run test:compat
+  ambit-receipts:
+    name: Ambit receipt conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: OndCo/Action-Effect-Spec
+          ref: e3402014e9f58077a63dfafd633d005926246799
+          path: output/receipt-spec
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: OndCo/CAVA
+          ref: e5d7af174a38a460ef6bfb18f73a5818635afb86
+          path: output/receipt-cava
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Generate pinned receipt vectors
+        run: node output/receipt-spec/test-vectors/ambit-receipt-v1/generate.mjs "$RUNNER_TEMP/ambit-receipt-v1"
+      - name: Verify vectors and cross-check SDK and CAVA issuance
+        run: npm run test:ambit-receipts
+        env:
+          AMBIT_RECEIPT_VECTORS: ${{ runner.temp }}/ambit-receipt-v1
+          AMBIT_CAVA_MODULE: ${{ github.workspace }}/output/receipt-cava/packages/cava-core/src/ambit-receipt.js
