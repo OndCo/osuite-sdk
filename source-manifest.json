@@ -508,9 +508,9 @@
     {
       "path": "sdk/RECEIPTS.md",
       "source": "sdk/RECEIPTS.md",
-      "size": 10721,
+      "size": 13462,
       "mode": 420,
-      "sha256": "97117434ed5482083434f70d5cbe0299d3c30690ff061624ded1ac4daeebdf57"
+      "sha256": "495cf8c2b02b113d3c491264eb0d73d0ab4cf227e37263a9160f08e40cc0263b"
     },
     {
       "path": "sdk/RELEASE_NOTES.md",

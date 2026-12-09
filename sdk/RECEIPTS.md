@@ -6,21 +6,67 @@ Use a current Node 24 LTS release for hybrid or ML-DSA-65 receipts. ML-DSA-65
 requires Node 24.6 or later with support for that algorithm. Ed25519-only
 receipts work on older supported runtimes.
 
-## Try a synthetic refund
+## Try a synthetic refund with the published npm release
+
+Save the [OSuite SDK 2.23.0 tarball](https://registry.npmjs.org/osuite/-/osuite-2.23.0.tgz)
+in a fresh directory. Check the tarball against this pinned SHA-256 before
+unpacking. The version, digest and extraction commands exit 0 on success.
+The Ed25519 walkthrough was tested with Node.js 22.23.5 and 24.22.0.
 
 ```sh
-osuite receipt emit --synthetic refund --out ./refund
-osuite receipt verify ./refund/receipt.json --trust ./refund/trust.json \
-  --evidence-map ./refund/evidence-map.json --require-hybrid
+node --version
+printf '%s  %s\n' b8f61f0830a4198eb1db76b7ce7f33c64eb7331098e69d91df2b9f8685362f3c osuite-2.23.0.tgz | shasum -a 256 -c - &&
+  tar -xzf osuite-2.23.0.tgz
+node package/cli.js receipt emit --synthetic refund --signature ed25519 --out refund
+node package/cli.js receipt verify refund/receipt.json --trust refund/trust.json \
+  --evidence-map refund/evidence-map.json
 ```
 
-Use a new output directory. The issuer creates fresh, test-only signing keys in
-memory and writes `receipt.json`, `trust.json`, `refund-readback.json` and
-`evidence-map.json`. The refund is for USD 73.00 against `refund-case-001`.
-The public keys in `trust.json` apply to this synthetic example on
-`payments.refund`. The default `--signature hybrid` signs with Ed25519 and
-ML-DSA-65, in that order. Choose `--signature ed25519` or
-`--signature ml-dsa-65` for a single signature.
+Use a new output directory. Issuance writes `receipt.json`, `trust.json`,
+`refund-readback.json` and `evidence-map.json`. The refund is for USD 73.00
+against `refund-case-001` on `payments.refund`. The trust file applies to
+this synthetic run. Issuance and verification both return `ok` and exit 0.
+The account-free [offline walkthrough](https://ond.cc/verify#synthetic-refund)
+also shows how to edit one field in your saved receipt and verify that it
+fails. If the SDK is already installed, use `osuite` in place of
+`node package/cli.js`.
+
+The default `--signature hybrid` signs with Ed25519 and ML-DSA-65, in that
+order. Choose `--signature ed25519` or `--signature ml-dsa-65` for a single
+signature. Use `--require-hybrid` when verifying a hybrid receipt under a
+policy that requires both signatures.
+
+## Compare the fixed Ambit examples
+
+Save the six [fixed receipt, trust and readback files](https://ond.cc/verify#fixed-vectors)
+beside the unpacked SDK. The following commands were tested with the published
+tarball on Node.js 24.22.0.
+
+```sh
+node package/cli.js receipt verify valid-hybrid.json --trust trust.json \
+  --evidence-map evidence-map.json --require-hybrid
+node package/cli.js receipt verify changed-target.json --trust trust.json \
+  --evidence-map evidence-map.json --require-hybrid
+node package/cli.js receipt verify valid-hybrid.json \
+  --evidence-map evidence-map.json --require-hybrid
+node package/cli.js receipt verify unknown-outcome.json --trust trust.json --require-hybrid
+node package/cli.js receipt verify valid-hybrid.json --trust trust.json --require-hybrid
+```
+
+| Inputs | Result | Exit |
+| --- | --- | --- |
+| Original receipt, trust and matching readback | `ok` | 0 |
+| Changed target with the same trust and readback | `invalid_signature` | 1 |
+| Original receipt and readback, with trust omitted | `untrusted_issuer` | 4 |
+| Explicitly unknown outcome with trust | `unknown_outcome` | 6 |
+| Original receipt and trust, with readback omitted | `missing_evidence` | 5 |
+
+The [website sample](https://ond.cc/verify#sample) uses a tamper-evident
+file SHA-256 check against its published reference. The
+[CAVA npm release](https://github.com/OndCo/CAVA#published-package) checks
+an embedded receipt digest and supports a separate local approval binding.
+The [synthetic refund template](https://github.com/OndCo/Action-Effect-Spec/blob/main/profiles/synthetic-refund-v1.md)
+defines each check’s inputs and scope.
 
 ## Issue from an existing action record
 
@@ -53,8 +99,8 @@ relative to the manifest. For hybrid issuance, use
 single signature, include only the chosen algorithm. Keep the private keys
 with the issuer. The new directory contains only `receipt.json`, and the
 recipient supplies a trust snapshot and any readback separately. This command
-records an existing action. Studio applies its own permission checks when
-issuing through its API.
+records an existing action. Issuing a Studio workspace receipt requires sign-in
+to the workspace and completion of the applicable approval on its connected tool path.
 
 Successful issuance prints one JSON line with `"format":"ambit-receipt-v1"`,
 `"code":"ok"` and the `synthetic` flag.
@@ -123,8 +169,10 @@ osuite receipt verify --file receipt.json --digest "$TRUSTED_STUDIO_DIGEST"
 This checks the tamper-evident file's exact original bytes. For an older signed native receipt,
 pass `--keys` with a JSON object containing the trusted Ed25519 PIN as
 `{"proof":"<SPKI PEM or base64 DER>"}`. A single native receipt check verifies
-Studio issuance and statement integrity. For independent runtime and resource
-owner evidence and range completeness, verify the entire native package.
+Studio issuance and statement integrity. Assess independent runtime and resource
+owner evidence and range completeness with the full native package, its
+checkpoint and the applicable trust inputs. The historical sample’s bundle
+manifest digest identifies a separate artifact. Its simulated readback covers the demo outcome.
 
 Call the same offline verifier from JavaScript:
 
