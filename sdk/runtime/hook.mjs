@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createApiClient, isObject, safeId } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 import { loadRuntimeConfig } from './config.mjs';
-import { captureRejectionFence, invalidatePostureCache, rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
+import { OBSERVE_WARNING, captureRejectionFence, invalidatePostureCache, rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
 import { buildActionContext, deriveSessionId } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { recordOutcome } from './outcome.mjs';
@@ -15,8 +15,11 @@ export function deny(message) {
   return { exitCode: 2, stderr: reason, stdout: { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } } };
 }
 
-export function applyPosture(config, posture) {
-  return { ...config, mode: posture.mode, guardFailureMode: posture.mode === 'strict' ? 'block' : posture.on_guard_unavailable,
+export function applyPosture(config, posture, resolution = {}) {
+  const modeEvidence = { local_mode: resolution.local_mode ?? null, remote_mode: resolution.remote_mode ?? null,
+    effective_mode: posture.mode, mode_source: resolution.mode_source || 'local',
+    ...(posture.mode === 'observe' ? { warning: OBSERVE_WARNING } : {}) };
+  return { ...config, modeEvidence, mode: posture.mode, guardFailureMode: posture.mode === 'strict' ? 'block' : posture.on_guard_unavailable,
     signatureMode: posture.require_signature ? 'required' : 'workspace_key_optional',
     requireAssumptionCapture: posture.require_assumption_capture, approvalTimeoutSeconds: posture.approval_timeout_seconds };
 }
@@ -42,17 +45,18 @@ export async function openSession(api, config, data, store, now = Date.now()) {
   const sessionId = deriveSessionId(data, config);
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
-  if (cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 1800000) return sessionId;
+  const evidence = JSON.stringify(config.modeEvidence);
+  if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 1800000) return sessionId;
   const response = await api.request('POST', '/api/runtime-sessions', {
     runtime_session_id: sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', client_name: config.host,
     governance_posture: config.mode, signature_mode: config.signatureMode,
     install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, status: 'active',
-    metadata: { implementation: 'node', runtime_adapter_id: config.runtimeId },
+    metadata: { ...config.modeEvidence, implementation: 'node', runtime_adapter_id: config.runtimeId },
   }, { timeoutMs: 1500 });
   if (response.ok && response.body?.runtime_session?.runtime_session_id === sessionId) {
-    store.write(marker, { at: now, mode: config.mode, signature_mode: config.signatureMode });
+    store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
   }
   return sessionId;
 }
@@ -134,10 +138,12 @@ export async function runHook(data, localConfig, dependencies = {}) {
     const remote = await resolveRemotePosture(localConfig, { api, store, now: now() });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
-    const checkedNote = message => fenceUnchanged() ? note(message) : pre ? deny(accessChanged) : note(accessChanged);
-    const config = { ...applyPosture(localConfig, remote.posture), ruleRollout: remote.ruleRollout,
+    const config = { ...applyPosture(localConfig, remote.posture, remote), ruleRollout: remote.ruleRollout,
       orgId: remote.orgId || localConfig.orgId };
-    const postureEvidence = { local_mode: localConfig.mode, effective_mode: config.mode,
+    const checkedNote = message => fenceUnchanged()
+      ? note([config.modeEvidence.warning, message].filter(Boolean).join(' '))
+      : pre ? deny(accessChanged) : note(accessChanged);
+    const postureEvidence = { ...config.modeEvidence,
       source: remote.source, scope: remote.scope || null, valid_until: remote.validUntil || null,
       revision: remote.revision, fallback: remote.source === 'unavailable' ? config.guardFailureMode : null };
     api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
@@ -170,7 +176,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
       } : undefined;
     if (rememberOperation && config.mode === 'observe' && remote.source === 'remote' && !remote.ruleRollout?.enabled) {
       context.hook_observation = { runtime_id: config.runtimeId, provider: config.provider ?? null,
-        local_mode: localConfig.mode, valid_until: remote.validUntil, revision: remote.revision };
+        local_mode: config.mode, valid_until: remote.validUntil, revision: remote.revision };
     }
     const result = await admitAction(context, { api, config, ...dependencies.admission, rememberOperation,
       beforeRelease: response => validateGitPublication(context, response) });
@@ -216,19 +222,19 @@ export async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, context, 'tool_allowed', result.actionId, { decision: result.observeRecorded ? 'observed_dispatch' : result.decision,
         ...(result.observeRecorded ? { observe_only: true, policy_recommendation: result.decision } : {}),
         approval_required: false, install_check: config.installCheck === true });
-      return checkedNote(config.mode === 'observe' && !result.ruleRolloutBinding ? 'Observe mode recorded a policy result; it does not enforce OSuite policy.' : result.decision === 'warn' ? 'OSuite authorized this call with a policy warning.' : '');
+      return checkedNote(config.mode === 'observe' && !result.ruleRolloutBinding ? '' : result.decision === 'warn' ? 'OSuite authorized this call with a policy warning.' : '');
     }
     if (result.reason === 'action_evidence_changed') await cancelUnreleased();
     if (result.decision === 'require_approval') {
       if (result.observeOnly !== true) updatePending(store, context, { action_id: result.actionId, agent_id: config.agentId,
         runtime_session_id: session, tool_input_digest: context.tool_input_digest, fingerprint: cavaFingerprint(result.response) });
       await emitRuntimeEvent(api, config, context, 'tool_requires_approval', result.actionId, { decision: result.observeOnly === true ? 'observe_would_require_approval' : result.response?.decision?.decision || 'require_approval' });
-      return result.observeOnly === true ? checkedNote('Observe mode: this call would require human approval; it is not authorized by a reviewer.')
+      return result.observeOnly === true ? checkedNote('Policy would require approval.')
         : deny(`Human approval is still required for action ${result.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
     }
     await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
       phase: result.phase || null, retry_same_operation: result.retrySameOperation === true, retry_after_seconds: result.retryAfterSeconds ?? null });
-    return result.observeOnly === true ? checkedNote('Observe mode: OSuite policy would block this call. It is not authorized by OSuite.')
+    return result.observeOnly === true ? checkedNote('Policy would block this call.')
       : deny(`OSuite policy did not authorize this exact action (${result.reason}). Do not retry automatically.`);
   } catch {
     return pre ? deny('Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.')

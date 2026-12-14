@@ -41,13 +41,13 @@ export function createMcpServer(localConfig, dependencies = {}) {
   const baseApi = () => dependencies.api || createApiClient(localConfig);
   const fenceUnchanged = active => rejectionFenceUnchanged(localConfig, ensureStore(), active.fence) === true;
   const accessChanged = () => failure('Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.');
-  const checkedResult = (active, data, error = false) => fenceUnchanged(active) ? result(data, error) : accessChanged();
+  const checkedResult = (active, data, error = false) => fenceUnchanged(active) ? result({ ...active.config.modeEvidence, ...data }, error) : accessChanged();
 
   async function current() {
     const remote = await resolveRemotePosture(localConfig, { api: baseApi(), store: ensureStore(), now: Date.now() });
     const fence = remote.rejectionFence;
     if (!remote.available || remote.blocked) return null;
-    const config = applyPosture(localConfig, remote.posture);
+    const config = applyPosture(localConfig, remote.posture, remote);
     if (config.signatureMode === 'required' && !config.privateKeyBase64) return null;
     return { config, fence, api: trackPostureRejections(dependencies.api || createApiClient(config), localConfig, store) };
   }
@@ -180,7 +180,7 @@ export function createMcpServer(localConfig, dependencies = {}) {
     const response = { jsonrpc: '2.0', id: request.id };
     if (request.method === 'initialize') return { ...response, result: {
       protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(request.params?.protocolVersion) ? request.params.protocolVersion : '2025-11-25',
-      capabilities: { tools: {} }, serverInfo: { name: 'osuite_runtime_governance', version: '1.1.1-node' }, instructions: COVERAGE,
+      capabilities: { tools: {} }, serverInfo: { name: 'osuite_runtime_governance', version: '1.1.2-node' }, instructions: COVERAGE,
     } };
     if (request.method === 'ping') return { ...response, result: {} };
     if (request.method === 'tools/list') return { ...response, result: { tools: MCP_TOOLS } };

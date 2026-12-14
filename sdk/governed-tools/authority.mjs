@@ -69,7 +69,9 @@ export function createStudioAuthority(config, journalPath) {
         || remote.posture.require_signature !== true || remote.posture.on_guard_unavailable !== 'block') {
       reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('posture', lastResponse));
     }
-    const effective = { ...config, mode: remote.posture.mode, guardFailureMode: 'block', signatureMode: 'required',
+    const effective = { ...config, mode: remote.posture.mode,
+      modeEvidence: { mode_source: remote.mode_source, local_mode: remote.local_mode,
+        remote_mode: remote.remote_mode, effective_mode: remote.posture.mode }, guardFailureMode: 'block', signatureMode: 'required',
       approvalWaitMs: 0, ruleRollout: remote.ruleRollout };
     return { api: createApiClient(effective, responseLimits), effective, fence: remote.rejectionFence };
   }
@@ -106,7 +108,7 @@ export function createStudioAuthority(config, journalPath) {
     const session = await api.request('POST', '/api/runtime-sessions', {
       runtime_session_id: record.sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
       runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper', client_name: 'osuite/governed-tools',
-      governance_posture: effective.mode, signature_mode: 'required', status: 'active',
+      governance_posture: effective.mode, metadata: effective.modeEvidence, signature_mode: 'required', status: 'active',
     });
     const actualSession = session.body?.session || session.body?.runtime_session;
     if (!session.ok || actualSession?.runtime_session_id !== record.sessionId

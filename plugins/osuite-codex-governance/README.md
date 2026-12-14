@@ -1,7 +1,7 @@
 # OSuite Codex Plugin
 
-Version 1.1.1 is the unpublished Node maintenance candidate for manually
-installed hook-capable hosts, aligned with the SDK 2.10.2 source candidate.
+Version 1.1.2 is the unpublished Node maintenance candidate for manually
+installed hook-capable hosts, aligned with the SDK 2.23.1 source candidate.
 Installing the files does not establish hook trust or invocation in a particular
 Codex app, CLI, or IDE release. Hook-bearing plugins are not public-directory
 qualified by the detached Node fixtures in this repository.
@@ -16,6 +16,8 @@ qualified by the detached Node fixtures in this repository.
 - plugin-local hook resolution through `PLUGIN_ROOT` so the package stays self-contained after install
 
 ## Default posture
+
+The stricter local or Studio mode wins. Observe only: actions are not blocked and approvals are not enforced.
 
 - `OSUITE_HOOK_MODE=enforce`
 - `OSUITE_GUARD_FAILURE_MODE=block`

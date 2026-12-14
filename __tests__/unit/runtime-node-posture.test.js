@@ -46,8 +46,8 @@ describe('scoped remote posture configuration', () => {
       expect(result).toMatchObject({ available: true, blocked: false, source: 'remote', posture });
     }
     expect(f.calls.map(call => call[1])).toEqual([
-      '/api/runtimes/claude_code_hooks/posture?agent_id=agent-a',
-      '/api/runtimes/claude_code_hooks/posture?agent_id=agent-a',
+      '/api/runtimes/claude_code_hooks/posture?agent_id=agent-a&local_mode=enforce',
+      '/api/runtimes/claude_code_hooks/posture?agent_id=agent-a&local_mode=enforce',
     ]);
     expect(f.store.read('posture').document).toEqual(document());
     expect(JSON.stringify(f.store.read('posture'))).not.toContain('key-a');
@@ -246,7 +246,7 @@ describe('scoped remote posture configuration', () => {
     const f = await fixture();
     const updated = document({ issued_at: new Date(now + 1000).toISOString(), posture: { ...posture, mode: 'observe' } });
     expect(await f.resolveRemotePosture(config, { ...f, api: f.respond(updated), now: now + 1000 }))
-      .toMatchObject({ posture: { mode: 'observe' }, source: 'remote' });
+      .toMatchObject({ posture: { mode: 'enforce' }, mode_source: 'local', source: 'remote' });
     expect(await f.resolveRemotePosture(config, { ...f, api: f.respond(document()), now: now + 1000 }))
       .toMatchObject({ source: 'cache', posture: { mode: 'enforce' } });
     expect(f.store.read('posture').document).toEqual(updated);
@@ -277,4 +277,26 @@ describe('scoped remote posture configuration', () => {
       .toMatchObject({ source: 'unavailable', blocked: true, posture: { mode: 'strict' } });
     expect(f.store.read('posture').document).toEqual(document());
   });
+});
+
+describe('local and remote minimum mode on live and cached posture', () => {
+  const modes = ['observe', 'enforce', 'strict'];
+  const runtimes = ['claude_desktop_extension', 'claude_code_hooks', 'codex_plugin', 'codex_hooks',
+    'cursor_hooks', 'sdk', 'mcp', 'xai_api', 'grok_business', 'grok_enterprise'];
+  it.each(runtimes.flatMap(runtime => modes.flatMap(local => modes.map(remote => [runtime, local, remote]))))(
+    '%s local %s remote %s', async (runtimeId, local, remote) => {
+      const f = await fixture();
+      const cfg = { ...config, runtimeId, mode: local };
+      const doc = document({ runtime_id: runtimeId, posture: { ...posture, runtime_id: runtimeId,
+        mode: remote, on_guard_unavailable: remote === 'strict' ? 'block' : 'allow' } });
+      const localWins = modes.indexOf(local) > modes.indexOf(remote);
+      const mode = localWins ? local : remote;
+      for (const api of [f.respond(doc), { request: async () => ({ status: 503, ok: false, error: 'http_error' }) }]) {
+        const result = await f.resolveRemotePosture(cfg, { api, store: f.store, now });
+        expect(result).toMatchObject({ available: true, posture: { mode }, mode_source: localWins ? 'local' : 'remote' });
+        if (mode === 'strict') expect(result.posture.on_guard_unavailable).toBe('block');
+        expect(Boolean(result.warning)).toBe(mode === 'observe');
+      }
+      expect(f.store.read('posture').document.posture.mode).toBe(remote);
+    });
 });

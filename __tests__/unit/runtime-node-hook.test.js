@@ -79,9 +79,12 @@ describe('Runnable Node hook orchestration', () => {
     expect(requests.filter(r => r.endpoint === '/api/guard')).toHaveLength(0);
   });
   it('preserves explicit fresh observe intent without reporting governance authorization', async () => {
-    const { result, requests, state } = await run({ remote: posture('observe'), guard: 'block' });
+    const { result, requests, state } = await run({ cfg: { mode: 'observe' }, remote: posture('observe'), guard: 'block' });
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.systemMessage).toMatch(/observe|not authorized/i);
+    const warning = 'Observe only: actions are not blocked and approvals are not enforced.';
+    expect(result.stdout.systemMessage).toContain(warning);
+    expect(requests.find(r => r.endpoint === '/api/runtime-sessions').body.metadata)
+      .toMatchObject({ mode_source: 'remote', effective_mode: 'observe', warning });
     expect(state.has('action:tool-test')).toBe(false);
     expect(requests.find(r => r.body?.event_type === 'tool_blocked')?.body.payload.decision).toBe('observe_would_block');
   });
@@ -102,7 +105,7 @@ describe('Runnable Node hook orchestration', () => {
   ].flatMap(row => [false, true].map(recover => [...row, recover])))('fences late %s/%s release after rejection (status=%s outage=%s event=%s recovery=%s)', async (guard, mode, status, failGuard, eventType, recover) => {
     const remote = posture(mode); remote.posture.on_guard_unavailable = 'allow';
     let rejected = false;
-    const { result, state } = await run({ remote, guard, status, failGuard, onRequest: async ({ body, store, api }) => {
+    const { result, state } = await run({ cfg: { mode }, remote, guard, status, failGuard, onRequest: async ({ body, store, api }) => {
       if (body?.event_type !== eventType) return;
       rejected = true;
       invalidatePostureCache(config, store, now);
@@ -158,7 +161,7 @@ describe('Runnable Node hook orchestration', () => {
     expect(second.requests.filter(request => request.endpoint === '/api/guard')).toHaveLength(0);
   });
   it.each([401, 403, 409])('observe mode does not ignore HTTP %s rejection while recording a would-block action', async status => {
-    const first = await run({ remote: posture('observe'), guard: 'block', failAction: { ok: false, status, error: 'http_error' } });
+    const first = await run({ cfg: { mode: 'observe' }, remote: posture('observe'), guard: 'block', failAction: { ok: false, status, error: 'http_error' } });
     expect(first.result.exitCode).toBe(2);
     expect(first.state.get('posture-rejection')).toMatchObject({ schema: 'osuite.posture-rejection.v1' });
   });

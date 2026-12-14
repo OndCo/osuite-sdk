@@ -109,9 +109,9 @@
     {
       "path": "__tests__/unit/runtime-node-cursor.test.js",
       "source": "__tests__/unit/runtime-node-cursor.test.js",
-      "size": 11275,
+      "size": 11363,
       "mode": 420,
-      "sha256": "e5f7c6606ce890aea062e97c6cc5fa6d1fcbdbcc169130c8133467d2aab1157f"
+      "sha256": "0188cd1303252d9fca776dcb8caa0f2b0bd1a065dbd96a16930a8e5720704d9a"
     },
     {
       "path": "__tests__/unit/runtime-node-error-boundary.test.js",
@@ -130,9 +130,9 @@
     {
       "path": "__tests__/unit/runtime-node-hook.test.js",
       "source": "__tests__/unit/runtime-node-hook.test.js",
-      "size": 18371,
+      "size": 18685,
       "mode": 420,
-      "sha256": "37561b9d2f0d802a2e686e791ed7ea7e368554e16ee7d666799e9bb07802c1b7"
+      "sha256": "27b1bfb7ae975406f71be0a35ba43b6f2a36e208a95f53e41384ef305a0abf51"
     },
     {
       "path": "__tests__/unit/runtime-node-install-freshness.test.js",
@@ -167,14 +167,14 @@
       "source": "__tests__/unit/runtime-node-plugin.test.js",
       "size": 5703,
       "mode": 420,
-      "sha256": "3ba8b84f0537b1b1590214a9c9dfbea763f116748bf14246bdfae26cf5e863ea"
+      "sha256": "e9f6655ee8abcd89e31bcb3f8e633a0c773e8095e5e889d993ff988167ec0cb8"
     },
     {
       "path": "__tests__/unit/runtime-node-posture.test.js",
       "source": "__tests__/unit/runtime-node-posture.test.js",
-      "size": 17105,
+      "size": 18629,
       "mode": 420,
-      "sha256": "117ec321b3069aaa1a6e1c23c4f030faf04d9efad0abff442cd13c1d87306ad3"
+      "sha256": "91c8421feb903a38bcbe0f8711485e09e6b7a58ebdeff1fc0e6f3789a57b6d90"
     },
     {
       "path": "__tests__/unit/runtime-node-transport.test.js",
@@ -216,7 +216,7 @@
       "source": "__tests__/unit/sdk-credential-storage.test.js",
       "size": 8273,
       "mode": 420,
-      "sha256": "7686d794aa669baf9ccf2e0a390615ba7d0e7aa21dd57d525b9193af792fd9df"
+      "sha256": "2015afc6c32bb95873cccc3c250f50d97e559c33e3062ad587e3b1254625d6d9"
     },
     {
       "path": "__tests__/unit/sdk-cursor-cli.test.js",
@@ -293,21 +293,21 @@
       "source": "scripts/sdk-release/template/package-lock.json",
       "size": 53252,
       "mode": 420,
-      "sha256": "3e164b717f42d8d8a7604611e3d0af36b4be689c75ebac226b0d05919d6d2a4d"
+      "sha256": "4f6e4a11dc8a0acfcc1104093a9eac4113c742e40ffe20095faa8cd89c0e5b08"
     },
     {
       "path": "package.json",
       "source": "scripts/sdk-release/template/package.json",
       "size": 1499,
       "mode": 420,
-      "sha256": "7109c263ae8e04e3c740fa004c79b7dd3722bd3517c51b35987bcd7bbcdcec0d"
+      "sha256": "aef948e914adf77583dfd05fec5cf7485d6e187a7b1ed3220c648b9618069d2e"
     },
     {
       "path": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",
       "source": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",
       "size": 1548,
       "mode": 420,
-      "sha256": "1de70f02e56b0c07db9e5cecc84173fa2bdd568c1bc78b182b443411d9bef1c9"
+      "sha256": "f9fc0dca6b19b2fde5358b050d286432091c1f94c6d7971f3324d2c7d1898c67"
     },
     {
       "path": "plugins/osuite-codex-governance/.mcp.json",
@@ -319,9 +319,9 @@
     {
       "path": "plugins/osuite-codex-governance/README.md",
       "source": "plugins/osuite-codex-governance/README.md",
-      "size": 4861,
+      "size": 4972,
       "mode": 420,
-      "sha256": "55612d501d287f88e1f5fd7d8ed70fe75523247d59d429bdc6e2ce32ec959cdb"
+      "sha256": "a6d3aa45208b8f905bcd6f4f11c14bc4ce68d4d22bb9f2a49a5291085a9bbf78"
     },
     {
       "path": "plugins/osuite-codex-governance/config.toml.partial",
@@ -361,9 +361,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 139492,
+      "size": 141525,
       "mode": 420,
-      "sha256": "ac4dabf430436ecfa64cabc5dc7060c12fca940a7cb13f823c68b8d74d192a20"
+      "sha256": "aa5945e1a6ef9babd27e44cf758a3282c43b063f0a6d7688c55b0fcf47cf9c97"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -501,9 +501,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 40279,
+      "size": 41242,
       "mode": 420,
-      "sha256": "b6e29e6e9ae973bfae67fb4b9650ffb2ccd29cc44915504803c3253c62f37ee6"
+      "sha256": "6fdadc5fa27b5ca746c427f0cb18605cf2c8e44dd99b8d7579d8d0bd2be34d2a"
     },
     {
       "path": "sdk/RECEIPTS.md",
@@ -515,9 +515,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 4279,
+      "size": 4834,
       "mode": 420,
-      "sha256": "1d4e29f0e6f3654804dd08199b576588ef76f075bf31ac6ecdae056ce98683a6"
+      "sha256": "c0c4c1a5a2ad0321607eabf973624b7341797d963ed355168d0875386dcb3f43"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -564,9 +564,9 @@
     {
       "path": "sdk/codexExec.mjs",
       "source": "sdk/codexExec.mjs",
-      "size": 6117,
+      "size": 6177,
       "mode": 420,
-      "sha256": "a7b08b089a9ad134a752fd0dcdaa8df48cf1464b7a0a5e638c530dba7d278935"
+      "sha256": "e1cc02f38f965603ef538d38e36b727729d89111256708c48b7005c2deb6c37d"
     },
     {
       "path": "sdk/codexTrust.mjs",
@@ -732,9 +732,9 @@
     {
       "path": "sdk/governed-tools/authority.mjs",
       "source": "sdk/governed-tools/authority.mjs",
-      "size": 14761,
+      "size": 14961,
       "mode": 420,
-      "sha256": "657cc2d6cc8b5582c795a1e99fc17bee56a76189c4fc88614326f441c05810bd"
+      "sha256": "8da3cd61b69dd7cdbeaa74097b03445b3873c2771531dc3ec2fb93fc5f379916"
     },
     {
       "path": "sdk/governed-tools/contract.mjs",
@@ -830,9 +830,9 @@
     {
       "path": "sdk/governed-tools/test/executor.test.mjs",
       "source": "sdk/governed-tools/test/executor.test.mjs",
-      "size": 29119,
+      "size": 29382,
       "mode": 420,
-      "sha256": "50c1dd5464d0c4f8a76e7e19e10d5e2756d6a1c95433fa1f0597fc23c8045435"
+      "sha256": "2abe701190c05a70f1c237a97d499ed4d46cb4d80ebccd4a4bc764744b12361e"
     },
     {
       "path": "sdk/governed-tools/test/journal.test.mjs",
@@ -1035,7 +1035,7 @@
       "source": "sdk/package.json",
       "size": 2450,
       "mode": 420,
-      "sha256": "f1981847a091ec55e2a2016ae439f2cf727ed07e74c8dac3427e940fd8285171"
+      "sha256": "d8df4cc521c11ea4600e9e5a03a81470a79714227a5c071c0deadd2b4835595d"
     },
     {
       "path": "sdk/projectHooks.js",
@@ -1096,9 +1096,9 @@
     {
       "path": "sdk/runtime/config.mjs",
       "source": "sdk/runtime/config.mjs",
-      "size": 3951,
+      "size": 4139,
       "mode": 420,
-      "sha256": "238c002a8b54275698368363bc1fcdddb480b7a71bfa7c4aa396a905bde240ca"
+      "sha256": "0532a789bd6fc7abbcca382dded0c28b8c9d1c13c3a79ee0188ee9da42158ba3"
     },
     {
       "path": "sdk/runtime/context.mjs",
@@ -1138,16 +1138,16 @@
     {
       "path": "sdk/runtime/hook.mjs",
       "source": "sdk/runtime/hook.mjs",
-      "size": 18474,
+      "size": 18767,
       "mode": 420,
-      "sha256": "5bd36d5c9fd1080b6aaf2130e1de0f0c00d5b2dff8f7e873fbfa62860851e4ae"
+      "sha256": "81d211df66c7e7874eb73d5c8c900071e30fff0bda7db8669a2ba1791b364071"
     },
     {
       "path": "sdk/runtime/mcp.mjs",
       "source": "sdk/runtime/mcp.mjs",
-      "size": 18659,
+      "size": 18705,
       "mode": 420,
-      "sha256": "2bb53e0b640ef7b54551d1318785aa1a6e54822f188292343c3a6ac951582c39"
+      "sha256": "0b96d8e802100567ca0984948f1847852b3d22d01315577493816f69c45953be"
     },
     {
       "path": "sdk/runtime/outcome.mjs",
@@ -1159,9 +1159,9 @@
     {
       "path": "sdk/runtime/posture.mjs",
       "source": "sdk/runtime/posture.mjs",
-      "size": 16053,
+      "size": 17710,
       "mode": 420,
-      "sha256": "6c3fb2df42e41729f637f7993db66eb7394d98a399e18410b73660304cbe5259"
+      "sha256": "9003f94c7b0ec32064476e819e609c12b928a9b7e5b3894627355f35a0a93c57"
     },
     {
       "path": "sdk/runtime/protocol.mjs",

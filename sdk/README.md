@@ -777,3 +777,21 @@ If older code depends on methods not listed in this SDK, migrate those calls to 
 
 ## License
 MIT
+
+## Runtime posture and approver evidence
+
+Codex hooks default to `enforce`. Saved workspace modes are preserved. The Node
+hooks and SDK use the stricter of a local request and Studio’s resolved mode
+(`strict` > `enforce` > `observe`). An unset local mode follows verified Studio
+configuration. Ties report `mode_source: remote`. Strict blocks guard outages.
+
+**Migration** — To keep observation, explicitly save `observe` in Studio and remove
+any stricter local setting. Studio displays this warning.
+
+> Observe only: actions are not blocked and approvals are not enforced.
+
+Studio records opted-in API-key votes as `programmatic_approver`. A policy role
+describes a requirement. Check the actual vote and its credential. Older receipts
+can still verify with `actor_id=api_key` and `actor_type=human_approver`. Treat
+that combination as programmatic. Verification checks tamper-evident records
+and cannot establish that a person approved an API-key request.

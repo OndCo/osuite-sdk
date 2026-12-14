@@ -1,3 +1,14 @@
+# SDK 2.23.1 release candidate
+
+Codex hooks now default to `enforce` in Studio. Explicit workspace modes persist.
+Node runtimes apply the stricter of local and remote requests on live and cached
+responses. The session records which side selected the mode. API-key approval
+receipts from updated Studio use `programmatic_approver`.
+
+**Migration** — Explicitly save `observe` and remove any stricter local request to keep the old behavior. Studio warns when observation is active.
+
+> Observe only: actions are not blocked and approvals are not enforced.
+
 # SDK 2.23.0 release notes
 
 - Issue signed Ambit receipts locally with `osuite receipt emit` for a synthetic refund or a recorded action on connected tool paths. Choose Ed25519, ML-DSA-65, or both.

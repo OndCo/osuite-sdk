@@ -492,8 +492,9 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
     const value = Number(get(name, fallback));
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
-  const requestedMode = get("HOOK_MODE", host === "cursor" ? "observe" : "enforce");
-  const mode = ["observe", "enforce", "strict"].includes(requestedMode) ? requestedMode : "strict";
+  const defaultMode = host === "cursor" ? "observe" : "enforce";
+  const requestedMode = get("HOOK_MODE", null);
+  const mode = requestedMode === null ? defaultMode : ["observe", "enforce", "strict"].includes(requestedMode) ? requestedMode : "strict";
   return {
     host,
     projectRoot: project ? path3.dirname(path3.resolve(installDir)) : void 0,
@@ -506,6 +507,8 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
     apiKey: get("API_KEY"),
     privateKeyBase64: get("PRIVATE_KEY_BASE64").trim(),
     signatureMode: get("SIGNATURE_MODE", hardened ? "required" : "workspace_key_optional"),
+    // An installation fallback isn't an explicit local minimum.
+    ...requestedMode === null ? { defaultMode } : {},
     mode,
     guardFailureMode: mode === "strict" ? "block" : get("GUARD_FAILURE_MODE", "block") === "allow" ? "allow" : "block",
     requireAssumptionCapture: get("REQUIRE_ASSUMPTION_CAPTURE") === "true",
@@ -529,6 +532,16 @@ import { createHmac, randomUUID as randomUUID2, timingSafeEqual } from "node:cry
 var POSTURE_SCHEMA = "osuite.runtime_posture.v1";
 var MAX_FRESHNESS_MS = 3e5;
 var MODE_STRENGTH = { observe: 0, enforce: 1, strict: 2 };
+var OBSERVE_WARNING = "Observe only: actions are not blocked and approvals are not enforced.";
+function effectiveMode(local, remote) {
+  const localWins = !remote || MODE_STRENGTH[local] > MODE_STRENGTH[remote];
+  const mode = localWins ? local : remote;
+  return {
+    mode,
+    mode_source: localWins ? "local" : "remote",
+    ...mode === "observe" ? { warning: OBSERVE_WARNING } : {}
+  };
+}
 var scopeKeys = ["org_id", "runtime_id", "agent_id", "provider", "connection_id"];
 function validAcknowledgement(value, config, now) {
   const binding = value?.device_binding, issued = Date.parse(value?.acknowledged_at), expires = Date.parse(value?.expires_at);
@@ -679,7 +692,28 @@ function invalidatePostureCache(config, store, now = Date.now()) {
     return signedCache(latest?.document || null, config, generation, true, id);
   }), config, now);
 }
-async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
+async function resolveRemotePosture(config, dependencies) {
+  const local = config.mode === config.defaultMode ? null : config.mode;
+  const result3 = await readRemotePosture(config, dependencies, local);
+  const remote = result3.remote_mode ?? (result3.source === "remote" ? result3.posture.mode : null);
+  const selected = remote ? effectiveMode(local, remote) : effectiveMode(result3.posture.mode, null);
+  const posture = { ...result3.posture, mode: selected.mode };
+  if (remote && selected.mode_source === "local") {
+    if (config.guardFailureMode === "block") posture.on_guard_unavailable = "block";
+    if (config.signatureMode === "required") posture.require_signature = true;
+    if (config.requireAssumptionCapture) posture.require_assumption_capture = true;
+  }
+  if (selected.mode === "strict") posture.on_guard_unavailable = "block";
+  return {
+    ...result3,
+    posture,
+    mode_source: selected.mode_source,
+    local_mode: local,
+    remote_mode: remote,
+    ...selected.warning ? { warning: selected.warning } : {}
+  };
+}
+async function readRemotePosture(config, { api, store, now = Date.now() }, local) {
   const capable = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY;
   const startedFence = readFence(store, config);
   if (!startedFence.valid) return { available: false, blocked: true, source: "unavailable", posture: localPosture(config), revision: null };
@@ -718,6 +752,7 @@ async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
   }
   const query = new URLSearchParams({ agent_id: config.agentId });
   if (config.provider) query.set("provider", config.provider);
+  if (local) query.set("local_mode", local);
   const response = await api.request("GET", `/api/runtimes/${encodeURIComponent(config.runtimeId)}/posture?${query}`, void 0, { timeoutMs: 2e3 });
   const validResponse = response.ok && response.status === 200 && validDocument(response.body, config, now) && (!capable || matchesAcknowledgement(response.body, acknowledged));
   const rejected = !validResponse && !isTransientFailure(response);
@@ -775,6 +810,7 @@ async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
       blocked: false,
       source: "cache",
       posture,
+      remote_mode: cached.posture.mode,
       revision: cached.revision,
       validUntil: cached.valid_until,
       ruleRollout: cached.rule_rollout,
@@ -1821,9 +1857,17 @@ function deny(message) {
   const reason = `[OSuite] ${message}`;
   return { exitCode: 2, stderr: reason, stdout: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } } };
 }
-function applyPosture(config, posture) {
+function applyPosture(config, posture, resolution = {}) {
+  const modeEvidence = {
+    local_mode: resolution.local_mode ?? null,
+    remote_mode: resolution.remote_mode ?? null,
+    effective_mode: posture.mode,
+    mode_source: resolution.mode_source || "local",
+    ...posture.mode === "observe" ? { warning: OBSERVE_WARNING } : {}
+  };
   return {
     ...config,
+    modeEvidence,
     mode: posture.mode,
     guardFailureMode: posture.mode === "strict" ? "block" : posture.on_guard_unavailable,
     signatureMode: posture.require_signature ? "required" : "workspace_key_optional",
@@ -1853,7 +1897,8 @@ async function openSession(api, config, data, store, now = Date.now()) {
   const sessionId = deriveSessionId(data, config);
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
-  if (cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 18e5) return sessionId;
+  const evidence = JSON.stringify(config.modeEvidence);
+  if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 18e5) return sessionId;
   const response = await api.request("POST", "/api/runtime-sessions", {
     runtime_session_id: sessionId,
     agent_id: config.agentId,
@@ -1867,10 +1912,10 @@ async function openSession(api, config, data, store, now = Date.now()) {
     settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true,
     status: "active",
-    metadata: { implementation: "node", runtime_adapter_id: config.runtimeId }
+    metadata: { ...config.modeEvidence, implementation: "node", runtime_adapter_id: config.runtimeId }
   }, { timeoutMs: 1500 });
   if (response.ok && response.body?.runtime_session?.runtime_session_id === sessionId) {
-    store.write(marker, { at: now, mode: config.mode, signature_mode: config.signatureMode });
+    store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
   }
   return sessionId;
 }
@@ -1967,15 +2012,14 @@ async function runHook(data, localConfig, dependencies = {}) {
     const remote = await resolveRemotePosture(localConfig, { api, store, now: now() });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
-    const checkedNote = (message) => fenceUnchanged() ? note(message) : pre ? deny(accessChanged) : note(accessChanged);
     const config = {
-      ...applyPosture(localConfig, remote.posture),
+      ...applyPosture(localConfig, remote.posture, remote),
       ruleRollout: remote.ruleRollout,
       orgId: remote.orgId || localConfig.orgId
     };
+    const checkedNote = (message) => fenceUnchanged() ? note([config.modeEvidence.warning, message].filter(Boolean).join(" ")) : pre ? deny(accessChanged) : note(accessChanged);
     const postureEvidence = {
-      local_mode: localConfig.mode,
-      effective_mode: config.mode,
+      ...config.modeEvidence,
       source: remote.source,
       scope: remote.scope || null,
       valid_until: remote.validUntil || null,
@@ -2015,7 +2059,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       context.hook_observation = {
         runtime_id: config.runtimeId,
         provider: config.provider ?? null,
-        local_mode: localConfig.mode,
+        local_mode: config.mode,
         valid_until: remote.validUntil,
         revision: remote.revision
       };
@@ -2083,7 +2127,7 @@ async function runHook(data, localConfig, dependencies = {}) {
         approval_required: false,
         install_check: config.installCheck === true
       });
-      return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "Observe mode recorded a policy result; it does not enforce OSuite policy." : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
+      return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "" : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
     }
     if (result3.reason === "action_evidence_changed") await cancelUnreleased();
     if (result3.decision === "require_approval") {
@@ -2095,7 +2139,7 @@ async function runHook(data, localConfig, dependencies = {}) {
         fingerprint: cavaFingerprint(result3.response)
       });
       await emitRuntimeEvent(api, config, context, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
-      return result3.observeOnly === true ? checkedNote("Observe mode: this call would require human approval; it is not authorized by a reviewer.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
+      return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
     }
     await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
       decision: result3.observeOnly === true ? "observe_would_block" : "block",
@@ -2104,7 +2148,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       retry_same_operation: result3.retrySameOperation === true,
       retry_after_seconds: result3.retryAfterSeconds ?? null
     });
-    return result3.observeOnly === true ? checkedNote("Observe mode: OSuite policy would block this call. It is not authorized by OSuite.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
+    return result3.observeOnly === true ? checkedNote("Policy would block this call.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
   } catch {
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");
   }
@@ -2183,12 +2227,12 @@ function createMcpServer(localConfig, dependencies = {}) {
   const baseApi = () => dependencies.api || createApiClient(localConfig);
   const fenceUnchanged = (active) => rejectionFenceUnchanged(localConfig, ensureStore(), active.fence) === true;
   const accessChanged2 = () => failure("Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.");
-  const checkedResult = (active, data, error = false) => fenceUnchanged(active) ? result2(data, error) : accessChanged2();
+  const checkedResult = (active, data, error = false) => fenceUnchanged(active) ? result2({ ...active.config.modeEvidence, ...data }, error) : accessChanged2();
   async function current() {
     const remote = await resolveRemotePosture(localConfig, { api: baseApi(), store: ensureStore(), now: Date.now() });
     const fence = remote.rejectionFence;
     if (!remote.available || remote.blocked) return null;
-    const config = applyPosture(localConfig, remote.posture);
+    const config = applyPosture(localConfig, remote.posture, remote);
     if (config.signatureMode === "required" && !config.privateKeyBase64) return null;
     return { config, fence, api: trackPostureRejections(dependencies.api || createApiClient(config), localConfig, store) };
   }
@@ -2349,7 +2393,7 @@ function createMcpServer(localConfig, dependencies = {}) {
     if (request.method === "initialize") return { ...response, result: {
       protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(request.params?.protocolVersion) ? request.params.protocolVersion : "2025-11-25",
       capabilities: { tools: {} },
-      serverInfo: { name: "osuite_runtime_governance", version: "1.1.1-node" },
+      serverInfo: { name: "osuite_runtime_governance", version: "1.1.2-node" },
       instructions: COVERAGE
     } };
     if (request.method === "ping") return { ...response, result: {} };

@@ -20,7 +20,7 @@ async function adapter() {
   expect(existsSync(path.resolve('sdk/runtime/cursor.mjs')), 'native Cursor protocol adapter exists').toBe(true);
   return import('../../sdk/runtime/cursor.mjs');
 }
-async function exercise({ data = input, guard = 'allow', available = true, state = new Map(), remoteMode = 'enforce' } = {}) {
+async function exercise({ data = input, guard = 'allow', available = true, state = new Map(), localMode = 'enforce', remoteMode = 'enforce' } = {}) {
   const { runCursorHook } = await adapter();
   const calls = [];
   const store = { read: key => state.get(key) ?? null, remove: key => state.delete(key),
@@ -46,7 +46,7 @@ async function exercise({ data = input, guard = 'allow', available = true, state
     if (endpoint === '/api/actions/act-held') return ok({ action: { action_id: 'act-held', status: 'running', approved_by: 'reviewer' } });
     return ok({ ok: true, event: body });
   } };
-  return { result: await runCursorHook(data, config, { store, api }), calls, state };
+  return { result: await runCursorHook(data, { ...config, mode: localMode }, { store, api }), calls, state };
 }
 
 describe('Cursor native hook protocol', () => {
@@ -87,7 +87,7 @@ describe('Cursor native hook protocol', () => {
   it('requires verified posture and a fresh action POST before returning Cursor allow', async () => {
     const { result, calls, state } = await exercise();
     expect(result).toEqual({ exitCode: 0, stdout: { permission: 'allow' }, stderr: '' });
-    expect(calls[0].endpoint).toBe('/api/runtimes/cursor_hooks/posture?agent_id=cursor-agent');
+    expect(calls[0].endpoint).toBe('/api/runtimes/cursor_hooks/posture?agent_id=cursor-agent&local_mode=enforce');
     expect(calls.find(call => call.endpoint === '/api/actions').body.tool_input_digest).toBe(toolInputDigest('Shell', input.tool_input));
     expect(state.get('action:cursor-tool')).toMatchObject({ runtime_session_id: input.conversation_id, tool_name: 'Shell', require_signature: true });
     expect(calls.find(call => call.body?.event_type === 'tool_preflight').body.payload.hook_mode).toBe('enforce');
@@ -109,7 +109,7 @@ describe('Cursor native hook protocol', () => {
   });
 
   it('preserves explicit verified observe intent without labelling it enforcement', async () => {
-    const { result, calls } = await exercise({ guard: 'block', remoteMode: 'observe' });
+    const { result, calls } = await exercise({ guard: 'block', localMode: 'observe', remoteMode: 'observe' });
     expect(result.stdout.permission).toBe('allow');
     expect(result.stdout.user_message).toMatch(/observe/i);
     expect(result.stderr).toMatch(/observe/i);

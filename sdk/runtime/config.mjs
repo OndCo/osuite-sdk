@@ -40,8 +40,9 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
     const value = Number(get(name, fallback));
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
-  const requestedMode = get('HOOK_MODE', host === 'cursor' ? 'observe' : 'enforce');
-  const mode = ['observe', 'enforce', 'strict'].includes(requestedMode) ? requestedMode : 'strict';
+  const defaultMode = host === 'cursor' ? 'observe' : 'enforce';
+  const requestedMode = get('HOOK_MODE', null);
+  const mode = requestedMode === null ? defaultMode : ['observe', 'enforce', 'strict'].includes(requestedMode) ? requestedMode : 'strict';
   return {
     host, projectRoot: project ? path.dirname(path.resolve(installDir)) : undefined,
     ruleRolloutCapability: get('SCOPED_RULE_ROLLOUT') === '1' ? RULE_ROLLOUT_CAPABILITY : undefined,
@@ -51,6 +52,8 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
     baseUrl: get('BASE_URL').replace(/\/+$/, ''), apiKey: get('API_KEY'),
     privateKeyBase64: get('PRIVATE_KEY_BASE64').trim(),
     signatureMode: get('SIGNATURE_MODE', hardened ? 'required' : 'workspace_key_optional'),
+    // An installation fallback isn't an explicit local minimum.
+    ...(requestedMode === null ? { defaultMode } : {}),
     mode, guardFailureMode: mode === 'strict' ? 'block' : (get('GUARD_FAILURE_MODE', 'block') === 'allow' ? 'allow' : 'block'),
     requireAssumptionCapture: get('REQUIRE_ASSUMPTION_CAPTURE') === 'true',
     approvalTimeoutSeconds: number('APPROVAL_TIMEOUT_SECONDS', 300, 1, 3600),

@@ -337,10 +337,17 @@ test('hard denial has no resource write or unnecessary review', async t => {
   assert.equal(f.counts.writes, 0); assert.equal(f.counts.reviews, 0); assert.equal(f.counts.creates, 0);
 });
 
-for (const setting of ['observe', 'missing-server-signature', 'revoked', 'unavailable']) {
+test('local enforcement holds approval-required calls even with a remote observe setting', async t => {
+  const f = await setup(t);
+  f.control.postureMode = 'observe';
+  f.control.decision = 'hold';
+  await assert.rejects(f.tools.run('append-1', params(), f.write), { code: 'AWAITING_APPROVAL' });
+  assert.equal(f.counts.writes, 0);
+});
+
+for (const setting of ['missing-server-signature', 'revoked', 'unavailable']) {
   test(`current posture ${setting} is not execution authority`, async t => {
     const f = await setup(t);
-    if (setting === 'observe') f.control.postureMode = 'observe';
     if (setting === 'missing-server-signature') f.control.signatureRequired = false;
     if (setting === 'revoked') f.control.revoked = true;
     if (setting === 'unavailable') f.control.postureUnavailable = true;

@@ -4,6 +4,15 @@ import { canonicalJson, isObject, isTransientFailure, safeId, sha256, RULE_ROLLO
 export const POSTURE_SCHEMA = 'osuite.runtime_posture.v1';
 const MAX_FRESHNESS_MS = 300000;
 const MODE_STRENGTH = { observe: 0, enforce: 1, strict: 2 };
+export const OBSERVE_WARNING = 'Observe only: actions are not blocked and approvals are not enforced.';
+
+export function effectiveMode(local, remote) {
+  const localWins = !remote || MODE_STRENGTH[local] > MODE_STRENGTH[remote];
+  const mode = localWins ? local : remote;
+  return { mode, mode_source: localWins ? 'local' : 'remote',
+    ...(mode === 'observe' ? { warning: OBSERVE_WARNING } : {}) };
+}
+
 const scopeKeys = ['org_id', 'runtime_id', 'agent_id', 'provider', 'connection_id'];
 
 function validAcknowledgement(value, config, now) {
@@ -174,7 +183,25 @@ export function invalidatePostureCache(config, store, now = Date.now()) {
   }), config, now);
 }
 
-export async function resolveRemotePosture(config, { api, store, now = Date.now() }) {
+// Cache only the verified workspace document. A local floor belongs to this
+// invocation and must be reapplied even when the same key reuses a cache.
+export async function resolveRemotePosture(config, dependencies) {
+  const local = config.mode === config.defaultMode ? null : config.mode;
+  const result = await readRemotePosture(config, dependencies, local);
+  const remote = result.remote_mode ?? (result.source === 'remote' ? result.posture.mode : null);
+  const selected = remote ? effectiveMode(local, remote) : effectiveMode(result.posture.mode, null);
+  const posture = { ...result.posture, mode: selected.mode };
+  if (remote && selected.mode_source === 'local') {
+    if (config.guardFailureMode === 'block') posture.on_guard_unavailable = 'block';
+    if (config.signatureMode === 'required') posture.require_signature = true;
+    if (config.requireAssumptionCapture) posture.require_assumption_capture = true;
+  }
+  if (selected.mode === 'strict') posture.on_guard_unavailable = 'block';
+  return { ...result, posture, mode_source: selected.mode_source, local_mode: local,
+    remote_mode: remote, ...(selected.warning ? { warning: selected.warning } : {}) };
+}
+
+async function readRemotePosture(config, { api, store, now = Date.now() }, local) {
   const capable = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY;
   const startedFence = readFence(store, config);
   if (!startedFence.valid) return { available: false, blocked: true, source: 'unavailable', posture: localPosture(config), revision: null };
@@ -201,6 +228,7 @@ export async function resolveRemotePosture(config, { api, store, now = Date.now(
   }
   const query = new URLSearchParams({ agent_id: config.agentId });
   if (config.provider) query.set('provider', config.provider);
+  if (local) query.set('local_mode', local);
   const response = await api.request('GET', `/api/runtimes/${encodeURIComponent(config.runtimeId)}/posture?${query}`, undefined, { timeoutMs: 2000 });
   const validResponse = response.ok && response.status === 200 && validDocument(response.body, config, now)
     && (!capable || matchesAcknowledgement(response.body, acknowledged));
@@ -245,7 +273,7 @@ export async function resolveRemotePosture(config, { api, store, now = Date.now(
   if (!rejected && !entry?.rejected && !fenced && !(capable && response.ok) && cached && Date.parse(cached.valid_until) > now
       && validNegotiation(cached, config, now)) {
     if (capable && !matchesAcknowledgement(cached, acknowledged)) return { available: false, blocked: true, source: 'unavailable', posture, revision: cached.revision };
-    return { available: true, blocked: false, source: 'cache', posture, revision: cached.revision,
+    return { available: true, blocked: false, source: 'cache', posture, remote_mode: cached.posture.mode, revision: cached.revision,
       validUntil: cached.valid_until, ruleRollout: cached.rule_rollout, orgId: cached.org_id, rejectionFence };
   }
   return { available: false, blocked: rejected || fenced || entry?.rejected === true || capable || posture.mode !== 'observe',
