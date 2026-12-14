@@ -276,7 +276,7 @@ await osuite.configureExternalVerifier({
 
 ### External Governor Receipts
 - `governance_stage_receipts` -- Preserve runtime-stage decisions such as `pre_input`, `pre_tool`, `post_tool`, and `pre_output`.
-- `approval_receipts` -- Preserve human approval workflow receipts alongside legacy approval fields.
+- `approval_receipts` -- Preserve human and programmatic approval receipts alongside legacy approval fields. Check `actor_type` and `actor_id` before attributing a vote to a person.
 - `protocol_lane` -- Declare interop lanes such as `trust_boundary_runtime` or `agentmesh_wire` so relay/registry evidence does not get confused with certificate authority.
 
 ### Partner Capability Boundaries

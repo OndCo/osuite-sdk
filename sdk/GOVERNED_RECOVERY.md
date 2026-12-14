@@ -240,7 +240,7 @@ Never change business IDs or reinitialize storage to bypass these boundaries.
 Run with Node 24, without installations or external model calls:
 
 ```sh
-/Users/jw/.nvm/versions/node/v24.22.0/bin/node --test sdk/governed-tools/test/*.test.mjs
+node --test sdk/governed-tools/test/*.test.mjs
 ```
 
 The recovery tests use actual localhost HTTP resources and a signed Studio wire

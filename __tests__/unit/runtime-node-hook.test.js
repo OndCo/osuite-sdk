@@ -78,6 +78,15 @@ describe('Runnable Node hook orchestration', () => {
     expect(result.exitCode).toBe(2);
     expect(requests.filter(r => r.endpoint === '/api/guard')).toHaveLength(0);
   });
+  it.each(['enforce', 'strict'])('records the local %s minimum over remote observation', async mode => {
+    const { result, requests } = await run({ cfg: { mode }, remote: posture('observe'), guard: 'block' });
+    expect(result.exitCode).toBe(2);
+    const session = requests.find(r => r.endpoint === '/api/runtime-sessions').body;
+    expect(session).toMatchObject({ governance_posture: mode, metadata: {
+      mode_source: 'local', local_mode: mode, remote_mode: 'observe', effective_mode: mode,
+    } });
+    expect(session.metadata).not.toHaveProperty('warning');
+  });
   it('preserves explicit fresh observe intent without reporting governance authorization', async () => {
     const { result, requests, state } = await run({ cfg: { mode: 'observe' }, remote: posture('observe'), guard: 'block' });
     expect(result.exitCode).toBe(0);

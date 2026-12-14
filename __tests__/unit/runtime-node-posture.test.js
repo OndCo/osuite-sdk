@@ -242,7 +242,7 @@ describe('scoped remote posture configuration', () => {
     expect(await old).toMatchObject({ available: false, blocked: true });
   });
 
-  it('permits a fresh administrator downgrade but not an older response racing it', async () => {
+  it('caches a fresh administrator change without relaxing the local minimum or accepting a stale response', async () => {
     const f = await fixture();
     const updated = document({ issued_at: new Date(now + 1000).toISOString(), posture: { ...posture, mode: 'observe' } });
     expect(await f.resolveRemotePosture(config, { ...f, api: f.respond(updated), now: now + 1000 }))

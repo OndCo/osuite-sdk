@@ -130,9 +130,9 @@
     {
       "path": "__tests__/unit/runtime-node-hook.test.js",
       "source": "__tests__/unit/runtime-node-hook.test.js",
-      "size": 18685,
+      "size": 19261,
       "mode": 420,
-      "sha256": "27b1bfb7ae975406f71be0a35ba43b6f2a36e208a95f53e41384ef305a0abf51"
+      "sha256": "5b4a4cfa68a5cc6833b079ec9d12050cc3f554e6fcfe1a4f71c10641a33088f9"
     },
     {
       "path": "__tests__/unit/runtime-node-install-freshness.test.js",
@@ -172,9 +172,9 @@
     {
       "path": "__tests__/unit/runtime-node-posture.test.js",
       "source": "__tests__/unit/runtime-node-posture.test.js",
-      "size": 18629,
+      "size": 18654,
       "mode": 420,
-      "sha256": "91c8421feb903a38bcbe0f8711485e09e6b7a58ebdeff1fc0e6f3789a57b6d90"
+      "sha256": "bfe60430c618dbe75b71b75c2aef7f7de519bd5a05f0c85882ecf9c36cda9502"
     },
     {
       "path": "__tests__/unit/runtime-node-transport.test.js",
@@ -480,9 +480,9 @@
     {
       "path": "sdk/GOVERNED_RECOVERY.md",
       "source": "sdk/GOVERNED_RECOVERY.md",
-      "size": 14163,
+      "size": 14121,
       "mode": 420,
-      "sha256": "1fc6bd620b3e6ae81205c05b0c31e3641a4b7ad8a6fed7b2cb0fc6c409fe5912"
+      "sha256": "226fbeb388ceb63f57b7f572d14a9a2b0bfcc0aea58807136378516ff336d345"
     },
     {
       "path": "sdk/GOVERNED_TOOLS.md",
@@ -501,9 +501,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 41242,
+      "size": 41323,
       "mode": 420,
-      "sha256": "6fdadc5fa27b5ca746c427f0cb18605cf2c8e44dd99b8d7579d8d0bd2be34d2a"
+      "sha256": "1a192658bd2d13e59ab1b3be58a3a47b8d4196c350a919bc97b97b9d714a69c5"
     },
     {
       "path": "sdk/RECEIPTS.md",
