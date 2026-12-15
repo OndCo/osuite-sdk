@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 
-import { helpText, resolvePath } from './cli/registry.mjs';
+import { helpText, registry } from './cli/registry.mjs';
+import { parse, topics } from './cli/parser.mjs';
+import { completion } from './cli/completion.mjs';
+import { output } from './cli/output.mjs';
+import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
+import { observeResponses } from './cli/transport.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,7 +16,7 @@ import { runTryFlow } from './tryFlow.js';
 import { runDoctorWithMeasurement } from './activationMetrics.js';
 import { auditCodexTrust, codexExecArguments, inspectCodexTrust } from './codexTrust.mjs';
 import { runCodexExec } from './codexExec.mjs';
-import { onboardingWelcome, runOnboardingLogin, runOnboardingTest, showOnboardingError } from './onboardingCli.js';
+import { onboardingWelcome, runOnboardingLogin, runOnboardingTest, setOnboardingOutput } from './onboardingCli.js';
 import {
   credentialDigest, getInstallationIdentity, migrateMcpInstallation, parseInstallationIdentity,
   readInstallationBundle, readInstallationIdentity, readMcpMigration,
@@ -122,7 +127,8 @@ function c(value, color) {
 }
 
 function write(value = '') {
-  process.stdout.write(`${value}\n`);
+  checkIdentity();
+  io.line(value);
 }
 
 function parseEnvBody(body = '') {
@@ -139,9 +145,9 @@ function parseEnvBody(body = '') {
   return env;
 }
 
-function loadProjectEnvironment() {
+function loadProjectEnvironment(command) {
   // Enrollment selects one whole runtime bundle, never a merged global env.
-  if (!process.argv[2] || ['connect', 'codex', 'login', 'test', 'demo'].includes(process.argv[2]) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
+  if (!command || ['connect', 'codex', 'login', 'test', 'demo'].includes(command) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
   for (const relativePath of [...CLI_CREDENTIAL_PATHS, '.env']) {
     let body;
     try { body = readCredentialFile(process.cwd(), relativePath, { maxBytes: 65536 }); }
@@ -152,33 +158,9 @@ function loadProjectEnvironment() {
   }
 }
 
-function parseArgs(argv) {
-  const [command = '', ...rest] = argv;
-  const args = { _: [] };
-  for (let index = 0; index < rest.length; index += 1) {
-    const token = rest[index];
-    if (token.startsWith('--')) {
-      const key = token.slice(2);
-      const next = rest[index + 1];
-      if (!next || next.startsWith('--')) args[key] = true;
-      else {
-        args[key] = next;
-        index += 1;
-      }
-    } else {
-      args._.push(token);
-    }
-  }
-  return { command, args };
-}
-
-// Hooks run with the agent's environment, not the values this CLI loads from project .env files.
+// Keep the agent's shell separate from merged project dotenv files.
 const SHELL_ENV = { ...process.env };
-const CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(process.argv[2])
-  && process.argv.slice(3).some(value => /^--(?:controlled-transfers|require-controlled-transfers)(?:=|$)/.test(value));
-const NATIVE_RUNTIME_DOCTOR = process.argv[2] === 'doctor'
-  && process.argv.slice(3).some(value => /^--runtime(?:=|$)/.test(value));
-
+let CONTROLLED_TRANSFER_CLI, NATIVE_RUNTIME_DOCTOR, io, opts, checkIdentity = () => {};
 
 function envValue(name, fallback) {
   return process.env[name] || process.env[fallback] || '';
@@ -198,12 +180,7 @@ function readConfig(env = process.env) {
 
 function requireClient() {
   const config = readConfig();
-  if (!config.baseUrl || !config.apiKey) {
-    write(c('OSuite is not connected yet.', ANSI.yellow));
-    write('Set OSUITE_BASE_URL and OSUITE_API_KEY, or run:');
-    write('  osuite init');
-    process.exit(1);
-  }
+  if (!config.baseUrl || !config.apiKey) throw disconnected();
   return new OSuite(config);
 }
 
@@ -429,7 +406,7 @@ async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, inst
 // --no-browser or OSUITE_NO_BROWSER=1, in CI, over SSH, without a terminal or
 // a Linux display: there the printed link is opened by hand.
 function shouldOpenBrowser(args = {}, env = process.env) {
-  if (args['no-browser']) return false;
+  if (opts['no-input'] || args['no-browser']) return false;
   if (['1', 'true', 'yes'].includes(String(env.OSUITE_NO_BROWSER || '').trim().toLowerCase())) return false;
   if (env.CI || env.SSH_CONNECTION || env.SSH_TTY) return false;
   if (process.platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false;
@@ -462,6 +439,7 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
         poll_token: pollToken,
       }, onboarding ? Math.max(1, Math.min(15000, deadline - Date.now())) : 15000);
     } catch (error) {
+      checkIdentity();
       if (protocolVersion !== 2) throw error;
       await sleep(Math.max(10, intervalMs));
       continue;
@@ -515,6 +493,7 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
         key_id: credential.key_id, ack_token: credential.ack_token,
       });
     } catch {
+      checkIdentity();
       // A lost response may mean the transaction committed. Retry the same receipt.
     }
     validateLive();
@@ -727,6 +706,7 @@ async function managedCodexExec(raw) {
     ...(trust.guidance ? { message: trust.guidance } : {}),
   })}\n`);
   await auditCodexTrust(projectRoot, SHELL_ENV, trust);
+  checkIdentity();
   if (blocked) { process.exitCode = 2; return; }
   if (trust.status === 'trusted') { process.exitCode = await runCodexExec(projectRoot, args, SHELL_ENV, installation, { strict }); return; }
   process.exitCode = await new Promise((resolve, reject) => {
@@ -878,7 +858,7 @@ function enterpriseAdapter(args = {}) {
     const filePath = args._[1] || '.osuite/adapters/enterprise-runtime.json';
     const mapping = readProjectJsonFile(filePath);
     const validation = printEnterpriseAdapterValidation(mapping, filePath);
-    if (!validation.ok) process.exit(1);
+    if (!validation.ok) throw new Error('Invalid adapter mapping.');
     return;
   }
 
@@ -886,7 +866,7 @@ function enterpriseAdapter(args = {}) {
     const filePath = args._[1] || '.osuite/adapters/enterprise-runtime.json';
     const mapping = readProjectJsonFile(filePath);
     const validation = printEnterpriseAdapterValidation(mapping, filePath);
-    if (!validation.ok) process.exit(1);
+    if (!validation.ok) throw new Error('Invalid adapter mapping.');
 
     const config = readConfig();
     write(c('Deploy status', ANSI.bold));
@@ -1159,6 +1139,7 @@ function riskBand(score) {
 
 function printExplanation(command) {
   const result = classifyCommand(command);
+  if (opts.json) return io.data(result);
   const band = riskBand(result.risk);
   const bandColor = band === 'High' ? ANSI.red : band === 'Moderate' ? ANSI.yellow : ANSI.green;
 
@@ -1301,9 +1282,7 @@ async function doctor() {
   if (!ok || !hooksOk) {
     write(c('Next step', ANSI.bold));
     if (!ok) {
-      write('  osuite init');
-      write('  export OSUITE_BASE_URL=https://studio.osuite.ai');
-      write('  export OSUITE_API_KEY=<workspace-api-key>');
+      write('  ' + nextSteps.NOT_CONNECTED[1]);
     }
     hookChecks.filter((check) => !check.ok).forEach((check) => {
       if (!check.installation.hostEnabled) {
@@ -1345,11 +1324,12 @@ async function tryWalkthrough(args) {
   }
   const config = readConfig();
   const result = await runTryFlow({
-    client: requireClient(), emit: write,
+    client: requireClient(), emit: io.progress,
     timeoutMs: args['timeout-ms'] === undefined ? 300000 : Number(args['timeout-ms']),
     privateKeyBase64: envValue('OSUITE_PRIVATE_KEY_BASE64', 'DASHCLAW_PRIVATE_KEY_BASE64'),
     signatureRequired: config.signatureMode === 'required',
   });
+  if (opts.json) return io.data(result);
   write(`Walkthrough completed. Evidence: ${result.replayUrl}`);
 }
 
@@ -1381,6 +1361,7 @@ async function approvals(args) {
   const payload = await client.getPendingApprovals(limit, offset);
   const actions = payload.actions || [];
 
+  if (opts.json) return io.data(actions);
   write(c('OSuite Approval Inbox', `${ANSI.bold}${ANSI.cyan}`));
   write(c('Actions waiting for human authority.', ANSI.dim));
   write('');
@@ -1399,19 +1380,18 @@ async function approvals(args) {
 
 async function review(actionId) {
   if (!actionId) {
-    write('Missing actionId. Usage: osuite review <actionId>');
-    process.exit(1);
+    throw usage('Missing actionId. Usage: osuite review <actionId>');
   }
   const client = requireClient();
   const payload = await client.getAction(actionId);
   const action = payload.action || payload;
+  if (opts.json) return io.data(action);
   write(buildReviewSurface(action, { baseUrl: client.baseUrl }));
 }
 
 async function decide(actionId, decision, args) {
   if (!actionId) {
-    write(`Missing actionId. Usage: osuite ${decision === 'allow' ? 'approve' : 'deny'} <actionId>`);
-    process.exit(1);
+    throw usage('Missing actionId.');
   }
   const client = requireClient();
   let result;
@@ -1421,12 +1401,13 @@ async function decide(actionId, decision, args) {
     // Agents share this machine's API key, so the workspace only accepts
     // decisions from a person signed in to Studio.
     if (error?.response?.code === 'HUMAN_APPROVER_REQUIRED') {
-      write(c('Approvals are made by a person signed in to OSuite Studio.', ANSI.yellow));
-      write(`Open this request to ${decision === 'allow' ? 'approve' : 'deny'} it: ${error.response.review_url || `${client.baseUrl}/approvals?action=${encodeURIComponent(actionId)}`}`);
-      process.exit(1);
+      const review_url = error.response.review_url || `${client.baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
+      process.exitCode = 5;
+      return io.data({ status: 'needs_human', review_url }, `HUMAN_APPROVER_REQUIRED  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
     }
     throw error;
   }
+  if (opts.json) return io.data(result);
   const label = decision === 'allow' ? 'Approved' : 'Denied';
   write(c(`${label} ${actionId}`, decision === 'allow' ? ANSI.green : ANSI.red));
   if (result?.action?.status) write(`New status           ${result.action.status}`);
@@ -1493,7 +1474,7 @@ async function external(args = {}) {
 
   if (subcommand === 'status' || subcommand === 'providers') {
     const payload = await client.getExternalVerifierConfig();
-    if (args.json) return write(JSON.stringify(payload, null, 2));
+    if (opts.json) return io.data(payload);
     printExternalVerifierStatus(payload);
     return;
   }
@@ -1505,12 +1486,15 @@ async function external(args = {}) {
       providers: [provider],
     };
     if (args['dry-run']) {
+      if (provider.api_key) provider.api_key = '[redacted]';
+      if (opts.json) return io.data(request);
       write(c('External Verifier Network', `${ANSI.bold}${ANSI.cyan}`));
       write('Dry run: would POST this configuration to Studio.');
       write(JSON.stringify(request, null, 2));
       return;
     }
     const payload = await client.configureExternalVerifier(request);
+    if (opts.json) return io.data(payload);
     write(c('External Verifier Network configured', ANSI.green));
     write(`Provider            ${provider.provider_id}`);
     write(`Mode                ${provider.mode}`);
@@ -1523,6 +1507,7 @@ async function external(args = {}) {
   if (subcommand === 'disable') {
     const providerId = String(args.provider || args._[1] || 'babyblue_invinoveritas');
     const payload = await client.disableExternalVerifier(providerId);
+    if (opts.json) return io.data(payload);
     write(c('External Verifier Network provider disabled', ANSI.yellow));
     write(`Provider            ${providerId}`);
     write('');
@@ -1530,9 +1515,7 @@ async function external(args = {}) {
     return;
   }
 
-  write(`Unknown external verifier command: ${subcommand}`);
-  write('Usage: osuite external [status|configure|disable]');
-  process.exit(1);
+  throw usage('Usage: osuite external [status|configure|disable]');
 }
 
 async function init(target = 'generic', args = {}) {
@@ -1835,27 +1818,22 @@ function migrateLegacyMcp(args) {
   write('Run osuite connect mcp to resume a saved handoff or rotate with the same identity. SDK continues to use .osuite/.env.');
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
-  const beforeEnd = argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length);
-  const help = argv[0] === 'help' || beforeEnd.some(token => ['--help', '-h'].includes(token));
-  const tokens = argv.slice(Number(argv[0] === 'help'));
-  const words = tokens.slice(0, tokens.findIndex(t => t.startsWith('-')) < 0 ? tokens.length : tokens.findIndex(t => t.startsWith('-')));
-  const entry = resolvePath(words);
-  if (help) return write(helpText(entry, pkg.version));
-  const { command, args } = parseArgs(argv);
-  if (!['checkpoint', 'receipt'].includes(command)) loadProjectEnvironment();
-
-  if (command === 'codex') return managedCodexExec(process.argv.slice(3));
-  if (!command) return onboardingWelcome();
-  if (['version', '--version', '-v'].includes(command)) return write(pkg.version);
+async function dispatch({ entry, args, sub, raw }) {
+  const command = entry.handler;
+  args._.unshift(...sub);
+  if (['login', 'demo', 'connect', 'init', 'external'].includes(command)) {
+    for (const key of ['base-url', 'no-browser', 'no-input']) if (opts[key] !== undefined) args[key] = opts[key];
+  }
+  if (command === 'completion') return io.data(completion(sub[0]));
+  if (command === 'codex') return managedCodexExec([...sub, ...raw]);
+  if (command === 'version') return io.data({ version: pkg.version }, pkg.version);
   if (command === 'receipt') {
     const { runReceiptCommand } = await import('./receiptCli.mjs');
-    return runReceiptCommand(process.argv.slice(3), write);
+    return runReceiptCommand([...sub, ...raw], write);
   }
   if (command === 'checkpoint') {
     const { runCheckpointCommand } = await import('./checkpointCli.mjs');
-    return runCheckpointCommand(process.argv.slice(3), write);
+    return runCheckpointCommand([...sub, ...raw], write);
   }
   if (CONTROLLED_TRANSFER_CLI) return controlledTransferCommand(command, args);
   if (NATIVE_RUNTIME_DOCTOR) {
@@ -1904,29 +1882,63 @@ async function main() {
     const sample = command === 'demo';
     const deps = { startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
       parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
-    const onInterrupt = () => {
-      write(`\nSetup paused. Run osuite ${command} again to resume.`);
-      process.exit(130);
-    };
-    process.once('SIGINT', onInterrupt);
+    setOnboardingOutput(opts.json ? io.progress : write);
     try {
-      if (command === 'test') await runOnboardingTest(args, deps);
-      else await runOnboardingLogin(args, deps, { sample });
+      const result = command === 'test' ? await runOnboardingTest(args, deps) : await runOnboardingLogin(args, deps, { sample });
+      if (opts.json) io.data(result || { status: 'connected' });
     } catch (error) {
-      showOnboardingError(error, command);
-      process.exitCode = 1;
-    } finally { process.removeListener('SIGINT', onInterrupt); }
+      checkIdentity();
+      const message = error.publicOnboardingError ? error.message : 'Could not finish this step. Check the Studio address and local project files.';
+      throw Object.assign(new Error(message), { code: error.code, next: [`osuite ${error.code === 'NOT_CONNECTED' ? 'login' : command}`] });
+    }
     return;
   }
-
-  resolvePath([command]);
-  throw Object.assign(new Error('Usage: osuite mcp --controlled-transfers'), { exit: 2 });
+  throw usage('Usage: osuite mcp --controlled-transfers');
 }
 
-main().catch((error) => {
-  const message = CONTROLLED_TRANSFER_CLI
-    ? /^[A-Z][A-Z0-9_]{0,63}$/.test(error?.code) ? `Matoi ${error.code}` : 'Matoi CONTROLLED_TRANSFER_COMMAND_FAILED'
-    : error?.message || String(error);
-  process.stderr.write(`${message}\n`);
-  process.exit(error.exit || 1);
+async function main() {
+  const parsed = parse(process.argv.slice(2));
+  const { entry, args, command, help, topic } = parsed;
+  opts = parsed.opts;
+  io = output(opts);
+  if (help || ['completion', 'checkpoint', 'receipt', 'adapter', 'codex'].includes(entry?.path)) {
+    if (topic) return io.data({ topic, text: topics[topic] }, topics[topic]);
+    return io.data(entry || registry, helpText(entry, pkg.version));
+  }
+  if (opts.project) process.chdir(opts.project);
+  if (opts.json || opts['no-input'] || opts['no-color']) process.env.NO_COLOR = '1';
+  if (!command) {
+    setOnboardingOutput(write);
+    onboardingWelcome();
+    return io.flush();
+  }
+  if (opts.debug) io.progress(`[osuite] ${entry.path}`);
+  CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(command)
+    && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
+  NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
+  if (!['checkpoint', 'receipt', 'completion', 'version'].includes(command)) loadProjectEnvironment(command);
+  if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
+    process.env.OSUITE_BASE_URL = opts['base-url'];
+  }
+  checkIdentity = observeResponses(opts);
+  const interrupt = () => {
+    const message = ['login', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run osuite ${command} again to resume.` : 'Interrupted.';
+    reportError(Object.assign(new Error(message), { code: 'INTERRUPTED' }), opts.json);
+    process.exit(130);
+  };
+  process.once('SIGINT', interrupt);
+  try {
+    await dispatch(parsed);
+    checkIdentity();
+    if (!['codex', 'mcp'].includes(command)) io.flush();
+  } finally { process.removeListener('SIGINT', interrupt); }
+}
+
+main().catch(error => {
+  try { checkIdentity(); }
+  catch (fatal) { error = fatal; }
+  if (CONTROLLED_TRANSFER_CLI && error.code !== 'AGENT_IDENTITY_REVOKED') {
+    error = new Error(/^[A-Z][A-Z0-9_]{0,63}$/.test(error?.code) ? `Matoi ${error.code}` : 'Matoi CONTROLLED_TRANSFER_COMMAND_FAILED');
+  }
+  reportError(error, opts?.json ?? process.argv.slice(2).some(arg => /^--json(?:=|$)/.test(arg)));
 });

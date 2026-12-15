@@ -1,9 +1,80 @@
+const option = (name, type, description, value = null, short = null) =>
+  ({ name, short, type, default: value, description });
+const bool = (name, description, short) => option(name, 'boolean', description, false, short);
+const value = (name, description, fallback, short) => option(name, 'string', description, fallback, short);
+const number = (name, description, fallback) => option(name, 'integer', description, fallback);
+export const globals = [
+  bool('help', 'Show command help.', 'h'),
+  option('json', 'fields', 'Print JSON, optionally selecting comma-separated fields.'),
+  value('project', 'Run from this project directory.', '.', 'C'),
+  value('base-url', 'Studio URL (provider URL for external configure).'),
+  bool('no-input', 'Disable prompts, animation and color.'),
+  bool('no-browser', 'Print the handoff link without opening it.'),
+  bool('no-color', 'Disable ANSI colors. Also respects NO_COLOR.'),
+  bool('quiet', 'Suppress progress messages.', 'q'),
+  bool('debug', 'Show command and response diagnostics without credentials.'),
+];
+const force = bool('force', 'Replace eligible project files, preserving explicit hook disablement.');
+const dryRun = bool('dry-run', 'Preview changes without applying them.');
+const timeout = number('poll-timeout-ms', 'Maximum handoff wait in milliseconds.');
+const init = [value('from', 'Read a local bootstrap JSON file.'), force];
+const files = names => names.split(' ').map(name => value(name, `Local ${name.replaceAll('-', ' ')} file.`));
+const hybrid = bool('require-hybrid', 'Require a hybrid signature.');
+const digest = value('digest', 'Expected sha256:HEX digest.');
+const provider = value('provider', 'Verifier provider ID.', 'babyblue_invinoveritas');
+const controlled = bool('controlled-transfers', 'Use only controlled transfers on Node 24.');
+const page = [number('limit', 'Maximum results.', 20), number('offset', 'Skip results.', 0)];
+const reason = [value('reason', 'Reason for the decision.'), value('reasoning', 'Alias for --reason.')];
+const flags = {
+  login: [value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
+    bool('yes', 'Accept eligible local changes.'), timeout, bool('test', 'Record a test decision.'), bool('no-test', 'Skip the test.')],
+  demo: [timeout],
+  doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.')],
+  mcp: [controlled],
+  try: [number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
+  approvals: page, approve: reason, deny: reason,
+  'adapter init': [value('name', 'Name of the adapter.', 'enterprise-runtime'), force],
+  'receipt emit': [value('out', 'New directory.'), value('signature', 'hybrid, ed25519 or ml-dsa-65.', 'hybrid'),
+    value('synthetic', 'Use the refund fixture.'), ...files('input signing-keys evidence-map')],
+  'receipt sample': [value('out', 'New directory.')],
+  'receipt verify': [value('format', 'ambit-receipt-v1, osuite, file-sha256 or cava.receipt.v1.'),
+    ...files('file keys trust evidence-map'), digest, hybrid],
+  'checkpoint verify': [...files('bundles checkpoint keys witness-key scope'), hybrid],
+  'checkpoint verify-cohort': [...files('bundles checkpoint keys scope'), hybrid],
+  'checkpoint witness': files('bundles candidate checkpoint-key scope witness-key out'),
+  'external configure': [provider, value('mode', 'Provider mode.', 'shadow'), value('enabled', 'true or false.', 'true'),
+    value('account-model', 'Provider account model.', 'customer_managed'), value('accountModel', 'Alias for --account-model.'),
+    value('api-key', 'Provider credential.'), value('account-id', 'Provider account.'), value('expected-source-class', 'Expected verifier class.'), dryRun],
+  'external disable': [provider],
+  connect: [...init, timeout, number('poll-interval-ms', 'Time between polls in milliseconds.'),
+    value('agent-id', 'Select the project agent.'), dryRun, value('code', 'Preview code for dry runs.'), bool('migrate-legacy', 'Move legacy MCP files locally.')],
+  init,
+  'codex exec': [bool('strict', 'Require trusted hooks (default).'), bool('osuite-observe', 'Allow observation only.'),
+    bool('ephemeral', 'Use an ephemeral session.'), bool('skip-git-repo-check', 'Skip Git repository check.'),
+    value('model', 'Codex model.'), value('sandbox', 'read-only or workspace-write.')],
+};
+const examples = {
+  help: 'help doctor', explain: 'explain "git status"', review: 'review act_123', approve: 'approve act_123', deny: 'deny act_123',
+  'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
+  'receipt verify': 'receipt verify receipt.json --trust trust.json', 'receipt emit': 'receipt emit --out samples --synthetic refund',
+  'receipt sample': 'receipt sample --out samples', 'external configure': 'external configure --dry-run',
+};
+
+
 // Keep discovery independent of configuration, authentication and command imports.
 export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
-  registry.push({ path, summary, usage: `osuite ${path} ${usage}`.trim(), aliases });
+  const handler = path.split(' ')[0];
+  const connected = ['test', 'try', 'status', 'review', 'approve', 'deny', 'approvals', 'external'].includes(handler);
+  const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
+  registry.push({ path, aliases, summary, usage: `osuite ${path} ${usage}`.trim(),
+    flags: [...globals, ...(flags[path] || flags[handler] || [])], auth: connected ? 'project credentials' : 'none',
+    supportsJson: true, examples: [`osuite ${example}`], handler });
+
 }
 
+add('completion', 'Generate shell completion scripts.', '<shell>');
+for (const shell of ['bash', 'zsh', 'fish', 'powershell']) add(`completion ${shell}`, `Generate completion for ${shell}.`);
 add('help', 'Show help for a command.', '[command]');
 add('version', 'Print the installed CLI version.', '', ['--version', '-v']);
 add('login', 'Approve this terminal in Studio and configure detected runtimes.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
@@ -90,6 +161,13 @@ export function helpText(entry, version) {
   const commands = children(entry?.path).filter(p => paths.get(p).path === p);
   if (commands.length) lines.push('', 'Commands', ...commands.map(p => `  osuite ${p.padEnd(20)} ${paths.get(p).summary}`));
   if (entry?.aliases.length) lines.push('', `Aliases  ${entry.aliases.join(', ')}`);
+  lines.push('', 'Options', ...(entry?.flags || globals).map(flag => {
+    const label = (flag.short ? `-${flag.short}, ` : '') + '--' + flag.name
+      + (flag.type === 'fields' ? ' [fields]' : flag.type === 'boolean' ? '' : ' VALUE');
+    return `  ${label.padEnd(32)} ${flag.description}`;
+  }));
+  if (entry) lines.push('', 'Examples', ...entry.examples.map(line => `  ${line}`));
+  else lines.push('', 'Topics  osuite help agents | exit-codes | json | environment');
   if (!entry) lines.push('', 'Run "osuite help <command>" for usage.');
   return lines.join('\n');
 }

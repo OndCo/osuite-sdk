@@ -79,6 +79,13 @@
       "sha256": "cb2853ec759ae050a997a5c7743e91ded98595f3e9f5594f35fb14acaf8c5e2d"
     },
     {
+      "path": "__tests__/unit/cli-parser.test.js",
+      "source": "__tests__/unit/cli-parser.test.js",
+      "size": 2598,
+      "mode": 420,
+      "sha256": "22eb57b8fe4198a9366671dd088b8f9dfe266cd749f3112ad11595402c36c34d"
+    },
+    {
       "path": "__tests__/unit/matoi-cli.test.js",
       "source": "__tests__/unit/matoi-cli.test.js",
       "size": 20724,
@@ -571,16 +578,51 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 91279,
+      "size": 92498,
       "mode": 493,
-      "sha256": "27fc19a2e71f96e162681b49778d4d81c4fb9870a4472dbf9cb2b4117f849e20"
+      "sha256": "d369097e97433ba22cbea63d1f64159e83b68e7a4c87efc3ae3a59d4850355fb"
+    },
+    {
+      "path": "sdk/cli/completion.mjs",
+      "source": "sdk/cli/completion.mjs",
+      "size": 1951,
+      "mode": 420,
+      "sha256": "7bfa24ddea17881a7f17c7072dc295736afbd0e52af0cce3d923d58a99039d42"
+    },
+    {
+      "path": "sdk/cli/errors.mjs",
+      "source": "sdk/cli/errors.mjs",
+      "size": 2597,
+      "mode": 420,
+      "sha256": "0efe27073bd2eb07dfb5710e0bfafdd47cdfe65a97dc0589b348cbcff153d760"
+    },
+    {
+      "path": "sdk/cli/output.mjs",
+      "source": "sdk/cli/output.mjs",
+      "size": 1239,
+      "mode": 420,
+      "sha256": "7f140e90c1cc527725140043aeb8a97ab9fe3a240e79717c2671405d742f6afc"
+    },
+    {
+      "path": "sdk/cli/parser.mjs",
+      "source": "sdk/cli/parser.mjs",
+      "size": 5705,
+      "mode": 420,
+      "sha256": "f62fad2c852877ca9d069afdc17ac0633086b3fc41eb7285e109af111f686ac8"
     },
     {
       "path": "sdk/cli/registry.mjs",
       "source": "sdk/cli/registry.mjs",
-      "size": 6071,
+      "size": 12077,
       "mode": 420,
-      "sha256": "7322d99718a4e4fe9be6b1b7ea2ef746b7d384f48da5bd158dcf6cd916996efe"
+      "sha256": "6c9f9f06238f1bca0b5f9d9f6056a31c7aa9da8a987dc257a514e167c4703f0c"
+    },
+    {
+      "path": "sdk/cli/transport.mjs",
+      "source": "sdk/cli/transport.mjs",
+      "size": 1331,
+      "mode": 420,
+      "sha256": "c395bb178353270be256eadf35f0804ee1d1ce1a5a0dca2b4ef0ffe9ec89853b"
     },
     {
       "path": "sdk/codexExec.mjs",
@@ -1033,9 +1075,9 @@
     {
       "path": "sdk/onboardingCli.js",
       "source": "sdk/onboardingCli.js",
-      "size": 28084,
+      "size": 27624,
       "mode": 420,
-      "sha256": "2ad43a2688d316aab096dfff33707da3c663ca4ae18e06abbe1024961cc3d328"
+      "sha256": "e0a0566bfa0197afbd72340f2b4b6764ee985f23a708357c26a0e6fdfffd0adb"
     },
     {
       "path": "sdk/osuite.d.ts",
