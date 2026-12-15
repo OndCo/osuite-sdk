@@ -1,3 +1,8 @@
+# SDK 2.23.2 release candidate
+
+- Guard refuses revoked agent identities with `AGENT_IDENTITY_REVOKED`. In `enforce` and `strict`, hooks block the call.
+- When Studio confirms `observe` for the call, hooks warn the user and let the host continue. The MCP bridge returns `warn` with `authorized: false`. Neither path registers the refused action or grants permission to execute it.
+
 # SDK 2.23.1 release candidate
 
 Codex hooks now default to `enforce` in Studio. Explicit workspace modes persist.

@@ -2421,7 +2421,7 @@ function createMcpServer(localConfig, dependencies = {}) {
     if (request.method === "initialize") return { ...response, result: {
       protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(request.params?.protocolVersion) ? request.params.protocolVersion : "2025-11-25",
       capabilities: { tools: {} },
-      serverInfo: { name: "osuite_runtime_governance", version: "1.1.2-node" },
+      serverInfo: { name: "osuite_runtime_governance", version: "1.1.3-node" },
       instructions: COVERAGE
     } };
     if (request.method === "ping") return { ...response, result: {} };
