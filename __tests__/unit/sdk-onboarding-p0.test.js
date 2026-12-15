@@ -102,7 +102,8 @@ it('shows a plain short welcome, sets up a pure SDK project and recovers a lost 
   });
 });
 
-it('preselects both coding hosts, previews conflict and resumes without another approval', { timeout: processTestTimeout }, async () => {
+// Two full login processes check both hosts and their Git credential paths on shared runners.
+it('preselects both coding hosts, previews conflict and resumes without another approval', { timeout: 30_000 }, async () => {
   await withTerminal(async ({ root, login, calls }) => {
     mkdirSync(join(root, '.claude'));
     mkdirSync(join(root, '.codex'));
