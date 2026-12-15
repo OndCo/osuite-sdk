@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import { setupText } from './cli/text.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
-import { acquireCredentialLock, readCredentialFile, removeCredentialFile, writeCredentialFile } from './credentials.js';
+import { inspectCredentialFile, acquireCredentialLock, readCredentialFile, removeCredentialFile, writeCredentialFile } from './credentials.js';
 import { credentialDigest, getInstallationIdentity, SDK_ENV_PATH, TERMINAL_ENV_PATH } from './installationIdentity.js';
 import { buildNodeRuntimeBootstrap, findHookInstallations, installProjectFile, planProjectFile, resolveProjectPath } from './projectHooks.js';
 import { createApiClient, validatedBaseUrl } from './runtime/protocol.mjs';
@@ -19,13 +20,6 @@ const plain = () => !process.stdout.isTTY || Object.hasOwn(process.env, 'NO_COLO
 function status(kind, message) {
   const label = marks[kind];
   print(`${plain() ? label : `${colors[kind]}${label}\x1b[0m`}  ${safeText(message)}`);
-}
-
-function current(message) {
-  const line = safeText(message);
-  const width = line.length + 4;
-  if (plain() || (process.stdout.columns || 80) < width) { print(line); return; }
-  print(`${colors.active}┌${'─'.repeat(width - 2)}┐\n│ ${line} │\n└${'─'.repeat(width - 2)}┘\x1b[0m`);
 }
 
 function failure(code, message) {
@@ -117,26 +111,21 @@ function writePreview(runtime, preview) {
 }
 
 function sdkSteps() {
-  print('  SDK wrapper for Node.js');
-  print('    1. Install the project dependency with npm install osuite.');
-  print(`    2. On Node 24 start with node --env-file=${TERMINAL_ENV_PATH} your-agent.mjs.`);
-  print('    3. Import createGovernedTools from osuite/governed-tools. Bind your tool name and arguments to a private journal,');
-  print('       then call tools.run(operationId, { name, arguments: args }, ({ arguments: input }) => originalTool(input)).');
-  print('       Keep the operation ID across retries. See node_modules/osuite/GOVERNED_TOOLS.md for the config and journal setup.');
+  print('  SDK  Integrate createGovernedTools on Node 24 and verify the application path.');
 }
 
 async function confirm(prompt, args) {
   if (args.yes) return true;
-  if (args['no-input'] || !process.stdin.isTTY || !process.stdout.isTTY) return false;
-  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  if (args['no-input'] || !process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) return false;
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
   try { return ['', 'y', 'yes'].includes((await terminal.question(`${prompt} [Y/n] `)).trim().toLowerCase()); }
   finally { terminal.close(); }
 }
 
 async function selectRuntimeChanges(ready, args) {
   if (args.yes) return ready;
-  if (args['no-input'] || !process.stdin.isTTY || !process.stdout.isTTY) return null;
-  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  if (args['no-input'] || !process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) return null;
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
   try {
     const answer = (await terminal.question(`Apply Hook changes? Enter for all, choose ${ready.join(',')} or n to pause: `)).trim().toLowerCase();
     if (!answer || answer === 'y' || answer === 'yes') return ready;
@@ -149,9 +138,9 @@ async function waitForApproval(run) {
   if (plain()) return run();
   let tick = 0;
   const frames = ['⠋', '⠙', '⠹', '⠸'];
-  const timer = setInterval(() => process.stdout.write(`\r${colors.active}${frames[tick++ % frames.length]}\x1b[0m Waiting for Studio…`), 140);
+  const timer = setInterval(() => process.stderr.write(`\r${colors.active}${frames[tick++ % frames.length]}\x1b[0m Waiting for Studio…`), 140);
   try { return await run(); }
-  finally { clearInterval(timer); if (tick) process.stdout.write('\r\x1b[2K'); }
+  finally { clearInterval(timer); if (tick) process.stderr.write('\r\x1b[2K'); }
 }
 
 function apiFromEnv(root, envPath, deps) {
@@ -187,10 +176,16 @@ export async function runOnboardingTest(args, deps, { sample = false } = {}) {
       throw failure('TEST_STATE', 'The pending test belongs to a different connection. Inspect the original workspace before retrying.');
     }
     if (!saved) writeCredentialFile(root, pendingPath, `${JSON.stringify(run)}\n`);
-    current('3/3  Record test decision');
+    const ui = setupText(print);
+    ui.test();
     const response = await api.request('POST', endpoint, { operation: 'test', action_id: run.actionId });
     const receipt = testResponse(response, { orgId, actionId: run.actionId, sample });
     removeCredentialFile(root, pendingPath);
+    if (deps.wizard && !sample) {
+      ui.decision(baseUrl, receipt.decision, receipt.action_id);
+      ui.next();
+      return receipt;
+    }
     const decision = { allow: 'Allowed', warn: 'Allowed with warnings', block: 'Blocked', require_approval: 'Review required',
       require_dual_approval: 'Dual review required', simulate_first: 'Simulation required' }[receipt.decision] || 'Recorded';
     status('done', `Test decision recorded · ${decision}`);
@@ -259,7 +254,6 @@ async function deliver({ lane, state, envPath, root, args, deps, save, terminal 
   }
   deps.assertConnectionCredentialScope(lane.credential, scope);
   validateLive();
-  if (terminal) print('  Browser approved. Confirming the saved connection with Studio…');
   await deps.finalizeDeviceConnect({ credential: lane.credential, session: lane.request, base_url: state.baseUrl }, null, validateLive);
   validateLive();
   const body = deps.formatEnvBody(lane.credential.env);
@@ -282,7 +276,6 @@ function handoffLink(session, baseUrl) {
 export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
   const root = process.cwd();
   const envPath = sample ? demoEnv : TERMINAL_ENV_PATH;
-  const command = sample ? 'demo' : 'login';
   const releases = [];
   try {
     releases.push(acquireCredentialLock(root, envPath));
@@ -295,6 +288,8 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     const save = () => writeCredentialFile(root, statePath(envPath), `${JSON.stringify(state)}\n`);
     const detected = sample ? {} : detectProjectRuntimes(root);
     const wanted = state?.wanted || requestedHosts(args, detected, sample);
+    const ui = setupText(print);
+    ui.start(Object.keys(detected).filter(key => detected[key]));
     for (const runtime of wanted) releases.push(acquireCredentialLock(root, scopeEnv[runtime]));
     if (!state || state.renew) {
       const primaryEnv = readCredentialFile(root, envPath);
@@ -325,9 +320,6 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
         requests.push({ runtime, agent_id: host.agent_id, installation_id: host.installation_id });
         lanes[runtime] = { runtime, agentId: host.agent_id, before: null };
       }
-      current('1/3  Connect terminal');
-      print(`  Project   ${safeText(path.basename(root))}`);
-      print(`  Studio    ${baseUrl}`);
       const session = await deps.startDeviceConnect({ baseUrl, runtime: primary, agentId: identity.agent_id, installationId: identity.installation_id,
         onboarding: true, sample, requests, expectedOrgId: state?.workspace?.id,
         previousKey: primaryEnv ? deps.parseEnvBody(primaryEnv).OSUITE_API_KEY : undefined });
@@ -344,15 +336,14 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
       const { device_code, poll_token } = session;
       lanes.sdk.request = { device_code, poll_token };
       state = { version: 1, baseUrl, wanted, sample, lanes, link: handoffLink(session, baseUrl), code: session.user_code,
-        connectionId: session.connection_id, workspace: state?.workspace, skipped: state?.skipped || [] };
+        expiresIn: session.expires_in, connectionId: session.connection_id, workspace: state?.workspace, skipped: state?.skipped || [] };
       save();
-    } else if (!state.lanes.sdk.envDigest) current('1/3  Resume terminal connection');
+    }
 
     if (!state.lanes.sdk.envDigest) {
-      print(`  Open     ${baseUrl}/connect?source=login`);
-      print(`  Device code  ${state.code}`);
-      if (deps.shouldOpenBrowser(args)) deps.openInBrowser(state.link);
-      print('  Approve this terminal in Studio. Press Ctrl+C to pause.');
+      const link = handoffLink({ verification_uri_complete: state.link, user_code: state.code }, baseUrl);
+      ui.wait(state.code, link, state.expiresIn);
+      if (deps.shouldOpenBrowser(args)) deps.openInBrowser(link);
       try { await deliver({ lane: state.lanes.sdk, state, envPath, root, args, deps, save, terminal: true }); }
       catch (error) {
         if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND'].includes(error.code)
@@ -369,6 +360,7 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     }
     const { api, orgId } = apiFromEnv(root, envPath, deps);
     const connection = await api.request('GET', `${endpoint}?runtimes=1`);
+    deps.checkIdentity?.();
     if (!connection.ok || connection.body.workspace?.id !== orgId || connection.body.connection_id !== state.connectionId) {
       if (sample && [401, 403].includes(connection.status)) {
         removeCredentialFile(root, envPath);
@@ -381,10 +373,12 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     delete state.code;
     delete state.link;
     save();
-    status('done', `1/3  Connected to ${state.workspace.name}${sample ? ' · Sample' : ''}`);
+    ui.approved();
+    if (sample) status('done', `Connected to ${state.workspace.name} · Sample`);
+    if (wanted.length) ui.install();
+    else ui.saved(inspectCredentialFile(root, envPath).storagePath);
 
     if (!sample) {
-      current('2/3  Configure this project');
       const primaryHost = state.lanes[state.lanes.sdk.runtime];
       if (primaryHost?.shared && primaryHost.installed) {
         syncSharedCredential(root, primaryHost.runtime, primaryHost, envPath);
@@ -394,6 +388,7 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
         .map(runtime => [runtime, previewRuntime(root, runtime, state.lanes[runtime], state.lanes[runtime]?.shared ? state.lanes.sdk.envDigest : undefined)]));
       for (const runtime of [...hosts, 'sdk']) {
         const selected = runtime === 'sdk' ? detected.sdk || args.runtimes?.includes('sdk') : wanted.includes(runtime);
+        if (!selected || (args.yes && !previews[runtime]?.blocked)) continue;
         print(`  [${selected ? 'x' : ' '}] ${labels[runtime]}${selected && runtime !== 'sdk' ? ' · Add project Hook' : ''}`);
         writePreview(runtime, previews[runtime]);
       }
@@ -430,8 +425,10 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
           } else await deliver({ lane, state, envPath: scopeEnv[runtime], root, args, deps, save, terminal: false });
           for (const entry of previews[runtime].entries) installProjectFile(root, entry.relativePath, entry.contents, { expectedDigest: entry.before });
           lane.installed = true;
+          ui.added(runtime);
           save();
         } catch (error) {
+          deps.checkIdentity?.();
           if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND', 'RUNTIME_APPROVAL_FAILED'].includes(error.code)) {
             state.renew = true;
             save();
@@ -442,12 +439,11 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
       for (const runtime of hosts.filter(runtime => wanted.includes(runtime))) {
         const lane = state.lanes[runtime];
         const evidence = connection.body.runtimes?.[runtime];
-        print(`  ${labels[runtime]}  Files written: ${lane?.installed ? 'yes' : state.skipped?.includes(runtime) ? 'skipped' : 'pending'}  ·  Host loaded: ${evidence?.host_loaded ? 'yes' : 'unconfirmed'}  ·  Test action: ${evidence?.action_recorded ? 'recorded' : 'pending'}`);
+        if (!lane?.installed || !args.yes) print(`  ${labels[runtime]}  Files written: ${lane?.installed ? 'yes' : state.skipped?.includes(runtime) ? 'skipped' : 'pending'}  ·  Host loaded: ${evidence?.host_loaded ? 'yes' : 'unconfirmed'}  ·  Test action: ${evidence?.action_recorded ? 'recorded' : 'pending'}`);
         if (lane?.installed && runtime === 'codex') print('     Open Codex in this project and review the OSuite entries in /hooks to confirm host trust.');
-        if (lane?.installed && !evidence?.action_recorded) print(`     After opening ${labels[runtime]} here, ask it to run a read-only project command such as git status.`);
+        if (!args.yes && lane?.installed && !evidence?.action_recorded) print(`     After opening ${labels[runtime]} here, ask it to run a read-only project command such as git status.`);
       }
-      if (detected.sdk || wanted.length === 0 || args.runtimes?.includes('sdk')) sdkSteps();
-      if (state.lanes.sdk.runtime === 'sdk') print(`  SDK  Files written: credential saved  ·  Wrapper: ${connection.body.runtimes?.sdk?.action_recorded ? 'verified by a recorded action' : 'awaiting an application action'}`);
+      if (!wanted.length || args.runtimes?.includes('sdk')) sdkSteps();
     }
 
     if (sample || wanted.every(runtime => state.lanes[runtime]?.installed || state.skipped?.includes(runtime))) {
@@ -457,10 +453,14 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
       }
       state.configured = true;
       save();
-      status('done', '2/3  Runtime setup recorded');
     } else status('attention', '2/3  Some project runtime changes still need attention. Resume with osuite login.');
 
     if (sample || args.test || (!args['no-test'] && await confirm('Run test now?', { yes: false, 'no-input': args['no-input'] }))) return await runOnboardingTest(args, deps, { sample });
-    else print(`Next  osuite ${command === 'demo' ? 'demo' : 'test'}`);
+    else {
+      ui.test();
+      print('  Run osuite test to record a decision.');
+      ui.next();
+      return { status: state.configured ? 'connected' : 'pending', workspace: state.workspace };
+    }
   } finally { releases.reverse().forEach(release => release()); }
 }

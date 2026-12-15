@@ -170,9 +170,9 @@ describe('CLI acknowledgement and recovery', () => {
       expect(result.stdout + result.stderr).not.toContain('synthetic-new-key');
       expect(result.stdout + result.stderr).not.toContain('synthetic-new-private-key');
       expect(result.stdout + result.stderr).not.toContain('synthetic-ack-token');
-      expect(result.stdout).toContain('osuite doctor --runtime sdk');
-      expect(result.stdout).not.toContain('project hook lane');
-      expect(result.stdout).not.toContain('Run osuite doctor, then');
+      expect(result.stderr).toContain('osuite doctor --runtime sdk');
+      expect(result.stdout + result.stderr).not.toContain('project hook lane');
+      expect(result.stdout + result.stderr).not.toContain('Run osuite doctor, then');
     });
   });
 
@@ -267,7 +267,7 @@ describe('CLI acknowledgement and recovery', () => {
       expect(state.acks).toBe(1);
       expect(fs.readFileSync(path.join(cwd, envPath), 'utf8')).toBe(changed);
       expect(JSON.parse(fs.readFileSync(path.join(cwd, journalPath), 'utf8'))).toHaveProperty('credential');
-      expect(result.stdout).not.toContain('Connected to OSuite');
+      expect(result.stdout + result.stderr).not.toContain('Connected to OSuite');
     });
   });
 

@@ -876,7 +876,7 @@ export function hookCredentials(projectRoot, installation, shellEnv = process.en
 }
 
 function runShell(command, { cwd, env, input, timeoutMs }) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -885,6 +885,10 @@ function runShell(command, { cwd, env, input, timeoutMs }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (result.code === 4 && stderr.includes('AGENT_IDENTITY_REVOKED')) {
+        reject(Object.assign(new Error('AGENT_IDENTITY_REVOKED'), { code: 'AGENT_IDENTITY_REVOKED' }));
+        return;
+      }
       resolve({ stdout, stderr, ...result });
     };
     const timer = setTimeout(() => {
@@ -932,6 +936,7 @@ async function fetchSessionEvents(fetchImpl, { baseUrl, apiKey, sessionId }) {
     const payload = await response.json().catch(() => ({}));
     return { status: response.status, items: Array.isArray(payload?.items) ? payload.items : [] };
   } catch (error) {
+    if (error.code === 'AGENT_IDENTITY_REVOKED') throw error;
     return { status: 0, items: [], error: error.message };
   }
 }
@@ -1097,6 +1102,8 @@ export async function runHookCheck({
   });
   if (!outcome) return fail('Governance', 'Not verified: telemetry arrived, but no matching enforced policy outcome was recorded for the sample call');
   state.governed = true;
+  state.actionId = outcome.action_id;
+  state.decision = outcome.payload.decision;
   const detail = outcome.event_type === 'install_check_policy_result'
     ? `verified policy would require ${outcome.payload.decision === 'require_dual_approval' ? 'two-person approval' : 'approval'}; the probe was not executed and no request was sent to reviewers`
     : `verified ${outcome.payload.decision} policy outcome for the direct hook probe; the sample command was not executed`;

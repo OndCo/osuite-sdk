@@ -36,4 +36,3 @@ ${rows.map(([p, list]) => `    '${p}') candidates='${list}' ;;`).join('\n')}
 }
 ${zsh ? 'compdef _osuite osuite' : 'complete -F _osuite osuite'}`;
 }
-

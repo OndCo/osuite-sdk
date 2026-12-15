@@ -90,11 +90,8 @@ node /absolute/path/to/osuite-sdk/sdk/cli.js doctor
 node /absolute/path/to/osuite-sdk/sdk/cli.js try
 ```
 
-For this version, use `npx osuite@2.14.0 connect` only after confirming availability
-with `npm view osuite@2.14.0 version`. A source checkout or this document alone
-does not establish registry publication, and npm's `latest` may differ from the
-checked-out version. The stable credential-recovery behavior and the new
-native-call operation journal are different mechanisms.
+Use `osuite version` to check which CLI you are running. A source checkout
+can differ from npm's published `latest`.
 
 The alternative installer follows npm's published `latest`:
 
@@ -619,49 +616,52 @@ OSuite uses standard HTTP status codes and custom error classes:
 
 ---
 
-## CLI Approval Channel
+## CLI
 
-Install the OSuite CLI from the project root where your agent works. For Codex and Claude Code, the installer adds project-scoped hook files (`.codex` or `.claude`) while the CLI remains the control surface for doctor, explain, review, and approval:
-
-```bash
-curl -fsSL https://studio.osuite.ai/install.sh | bash
-```
-
-The default installer auto-detects common project lanes and starts a browser handoff. If auto-detection is wrong, force a lane with `OSUITE_INSTALL_TARGET=codex`, `OSUITE_INSTALL_TARGET=claude`, `OSUITE_INSTALL_TARGET=sdk`, or `OSUITE_INSTALL_TARGET=mcp`.
-
-If you prefer npm directly:
+Run `osuite login` from the project root. Studio approves a project identity.
+Use `osuite connect codex|claude-code|cursor|sdk|mcp` for a single runtime.
+Codex and Claude Code default to enforce. Cursor defaults to observe.
+Observe only: actions are not blocked and approvals are not enforced.
 
 ```bash
-npm install -g osuite
+osuite status --json
+osuite doctor
+osuite decisions list --since 1h --json id,verdict,agent,summary
+osuite approvals watch --json
+osuite logs tail --agent my-agent
+osuite logs export --since 7d --format csv -o activity.csv
+osuite receipts get act_123 -o receipt.json
+osuite receipts verify --file receipt.json --digest "$TRUSTED_DIGEST"
 ```
 
-```bash
-osuite                         # branded welcome and command map
-osuite connect auto            # detect the current project and start browser handoff
-osuite doctor                  # check env, Studio health, runtime, and signature posture
-osuite try                     # review a fixed local acknowledgement (CLI 2.10.1+)
-osuite status                  # show the current Studio connection
-osuite init codex              # install .codex hook files into the current project
-osuite init claude             # install .claude hook files into the current project
-osuite explain "git push origin main"
-osuite adapters                 # explain Runtime Coverage tiers
-osuite adapters coverage        # show workspace coverage path
-osuite adapter init acme-erp    # scaffold an enterprise custom adapter mapping
-osuite adapter test .osuite/adapters/acme-erp.json
-osuite approvals               # approval inbox
-osuite review <actionId>       # Decision V2 review surface
-osuite approve <actionId>      # approve from the CLI where the workspace allows it; otherwise prints the Studio link
-osuite deny <actionId>         # deny a specific action
-```
+| Commands | Operations |
+| --- | --- |
+| `decisions` | list, show, trace |
+| `approvals` | list, show, watch, approve, deny |
+| `receipts` | get online, verify, sample and emit offline |
+| `policies` | list, show, test, simulate |
+| `agents` | list, show, identities list (workspace admin key) |
+| `runtimes` | list, show, posture get |
+| `logs`, `keys`, `api` | tail or export logs, list key metadata, read Studio paths with GET or HEAD |
+| `completion` | bash, zsh, fish, powershell |
 
-For local CLI agents, `osuite connect auto` opens the browser handoff in your browser (or prints the link with `--no-browser`, in CI, over SSH, or without a terminal), waits as long as the one-time code is valid (about 10 minutes), and installs the project hook lane when it can detect Codex or Claude Code. If browser handoff is unavailable, use your runtime secret manager or an owner-only, untracked and explicitly ignored project environment file. Do not commit credentials or put them into a broadly readable file. The CLI is intentionally more than an API wrapper:
-- `doctor` tells a developer what is missing before they connect an agent.
-- `try` waits for explicit approval of a synthetic action, prints one fixed local acknowledgement, and records its outcome. It never executes a supplied command or calls an external tool. A stricter workspace denial remains a denial. Missing, denied, expired or ambiguous approval produces no acknowledgement; an uncertain outcome is not retried automatically. Slack/email notifications require workspace configuration.
-- `explain` gives a local CAVA preview before a command reaches OSuite.
-- `adapters` explains the three Runtime Coverage tiers: reference adapters, managed OSuite adapters, and enterprise custom adapters.
-- `adapter init/test` lets an enterprise team map a private runtime event into a CAVA-ready action object before registering it in Studio.
-- `approvals` provides a readable approval inbox instead of raw JSON.
-- `review` renders a PCAA/CAVA/Decision V2 review card with action understanding, evidence confidence, control posture, and score dimensions when present.
+Run `osuite help <command>` for examples and `osuite help --json` for the registry.
+Use `-C DIR` to select a project. See `osuite help agents`, `help json`,
+`help environment` and `help exit-codes` for automation. Streams use NDJSON with
+`--json`. Date filters apply to Studio's returned results. Activity export
+covers up to 1,000 actions and 1,000 workspace logs.
+
+Downloading a receipt counts against the workspace receipt quota. Compare
+a basic v1 receipt with an independently trusted SHA-256 digest. A download
+alone does not establish trust. File outputs create new files.
+
+A project key cannot cast a human vote. When Studio returns
+`HUMAN_APPROVER_REQUIRED`, share the review URL with the reviewer and stop
+(exit 5). Where Studio explicitly allows key decisions, those remain
+programmatic. The aliases `approvals`, `approve`, `deny`, `review`, `receipt`
+and `coverage` remain available. Use `osuite try` for a fixed demonstration
+requiring explicit human approval. It never runs an arbitrary command.
+
 
 Project installation refuses settings or hook paths whose symlinks resolve outside the project's real root, including linked parent directories. Credential storage also refuses any symlink, hardlink or Git-tracked destination; successful POSIX writes use mode `0600` and exact ignore entries. A browser approval alone does not retire the previous runtime credential: the versioned connection protocol waits for durable local storage and acknowledgement. If interrupted, resume the same `osuite connect` command rather than deleting its recovery journal. Manual API keys and other runtime connections are not replaced. Existing settings are merged; `disableAllHooks: true` and explicit Codex hook-disable flags stay disabled even with `--force`. Disabled setup is reported as not ready, not as a successful connection.
 

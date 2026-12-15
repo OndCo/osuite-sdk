@@ -1,3 +1,5 @@
+import { usage } from './errors.mjs';
+
 export function selectFields(data, selection) {
   if (typeof selection !== 'string') return data;
   const fields = selection.split(',');
@@ -25,13 +27,13 @@ export function output(opts) {
       if (opts.json) lines.push(line);
       else print(line);
     },
-    flush() {
+    flush(entry) {
       if (!opts.json || sent) return;
       let result;
       try { result = JSON.parse(lines.join('\n')); }
       catch { result = { ok: !process.exitCode, lines }; }
+      if (entry?.handler === 'receipts' && result?.code === 'usage_error') throw usage(`Usage: ${entry.usage}`);
       this.data(result);
     },
   };
 }
-

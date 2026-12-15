@@ -65,7 +65,7 @@ async function withTerminal(run) {
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', value => { output += redact(String(value)); });
     const exit = new Promise(resolve => child.once('close', code => resolve({ code, output })));
-    const waiting = new Promise(resolve => child.stdout.on('data', value => { if (String(value).includes('Press Ctrl+C')) resolve(); }));
+    const waiting = new Promise(resolve => child.stderr.on('data', value => { if (String(value).includes('Ctrl+C to pause')) resolve(); }));
     return { child, exit, waiting };
   }
   const login = (...args) => launch('login', '--base-url', baseUrl, '--no-browser', ...args);
@@ -114,7 +114,7 @@ it('preselects both coding hosts, previews conflict and resumes without another 
     calls.approved = true;
     const first = await login('--yes', '--no-test').exit;
     expect(first.code).toBe(0);
-    expect(first.output).toContain('[x] Claude Code');
+    expect(first.output).toContain('✓ Added OSuite hooks to .claude/ (enforce by default)');
     expect(first.output).toContain('[x] Codex');
     expect(first.output).toContain('Resolve the existing configuration');
     expect(readFileSync(codexConfig, 'utf8')).toBe(disabled);
@@ -122,7 +122,8 @@ it('preselects both coding hosts, previews conflict and resumes without another 
     writeFileSync(codexConfig, '[features]\nhooks = true\n');
     const resumed = await login('--yes', '--test').exit;
     expect(resumed.code).toBe(0);
-    expect(resumed.output).toContain('Codex  Files written: yes  ·  Host loaded: unconfirmed');
+    expect(resumed.output).toContain('✓ Added OSuite hooks to .codex/ (enforce by default)');
+    expect(resumed.output).not.toContain('Host loaded: yes');
     expect(resumed.output).toContain('/hooks');
     expect(calls.starts).toEqual([{ runtime: 'claude', hosts: ['codex'] }]);
     expect(calls.ack).toEqual(['key_claude_code_hooks', 'key_codex_hooks']);
@@ -142,7 +143,9 @@ it('resumes the same no-browser device handoff after a timeout and SIGINT', { ti
     calls.approved = true;
     const final = await login('--test').exit;
     expect(final.code).toBe(0);
-    expect(final.output).toContain('Connected to Test workspace');
+    expect(final.output).toContain('✓ Approved in Studio');
+    expect(final.output).toContain('✓ First decision recorded · block');
+    expect(final.output).toContain('/decisions/' + calls.actions[0]);
     expect(calls.starts.length).toBe(1);
   });
 });

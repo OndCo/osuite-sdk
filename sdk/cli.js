@@ -2,6 +2,11 @@
 
 import { helpText, registry } from './cli/registry.mjs';
 import { parse, topics } from './cli/parser.mjs';
+import { setupText } from './cli/text.mjs';
+import { status } from './cli/status.mjs';
+import { decisions, watch, receipt } from './cli/actions.mjs';
+import { inspectStudio } from './cli/api.mjs';
+import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
 import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
@@ -128,6 +133,7 @@ function c(value, color) {
 
 function write(value = '') {
   checkIdentity();
+  if (opts.connecting) return io.progress(value);
   io.line(value);
 }
 
@@ -145,6 +151,7 @@ function parseEnvBody(body = '') {
   return env;
 }
 
+const credentialSources = new Map();
 function loadProjectEnvironment(command) {
   // Enrollment selects one whole runtime bundle, never a merged global env.
   if (!command || ['connect', 'codex', 'login', 'test', 'demo'].includes(command) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
@@ -153,7 +160,10 @@ function loadProjectEnvironment(command) {
     try { body = readCredentialFile(process.cwd(), relativePath, { maxBytes: 65536 }); }
     catch { continue; } // Doctor and connect provide the repair details.
     for (const [key, value] of Object.entries(parseEnvBody(body || ''))) {
-      if (!process.env[key]) process.env[key] = value;
+      if (!process.env[key]) {
+        process.env[key] = value;
+        if (value && ['OSUITE_API_KEY', 'DASHCLAW_API_KEY'].includes(key)) credentialSources.set(key, relativePath);
+      }
     }
   }
 }
@@ -220,7 +230,7 @@ function buildConnectHandoffUrl({ baseUrl, runtime, code }) {
   const url = new URL('/connect', normalizedBaseUrl(baseUrl));
   url.searchParams.set('runtime', runtime);
   url.searchParams.set('source', 'cli');
-  url.searchParams.set('code', code);
+  url.hash = new URLSearchParams({ code }).toString();
   return url.toString();
 }
 
@@ -636,10 +646,10 @@ async function loadRuntimeBootstrap(spec, args, config) {
   return response.json();
 }
 
-async function installRuntimeProjectBootstrap(target, args = {}, { nextSteps = true } = {}) {
+async function installRuntimeProjectBootstrap(target, args = {}, { nextSteps = true, prepared } = {}) {
   const spec = PROJECT_BOOTSTRAPS[target];
   const config = readConfig();
-  const bootstrap = buildNodeRuntimeBootstrap(target, await loadRuntimeBootstrap(spec, args, config));
+  const bootstrap = buildNodeRuntimeBootstrap(target, prepared ?? await loadRuntimeBootstrap(spec, args, config));
   const force = Boolean(args.force);
   const results = [];
 
@@ -652,6 +662,7 @@ async function installRuntimeProjectBootstrap(target, args = {}, { nextSteps = t
   }
 
   const blockers = installBlockers(results);
+  if (!nextSteps && !opts.debug && !blockers.length) return { ok: true, results, blockers };
   const colors = { created: ANSI.green, merged: ANSI.green, replaced: ANSI.green, failed: ANSI.red, kept: ANSI.yellow };
 
   write(c(spec.label, ANSI.bold));
@@ -694,7 +705,7 @@ async function managedCodexExec(raw) {
   const strict = rest[0] !== '--osuite-observe';
   const args = ['--strict', '--osuite-observe'].includes(rest[0]) ? rest.slice(1) : rest;
   if (command !== 'exec' || !codexExecArguments(args)) {
-    throw new Error('Usage: osuite codex exec [--strict|--osuite-observe] [--json] [--model NAME] [--sandbox read-only|workspace-write] PROMPT');
+    throw usage('Usage: osuite codex exec [--strict|--osuite-observe] [--json] [--model NAME] [--sandbox read-only|workspace-write] PROMPT');
   }
   const projectRoot = process.cwd();
   const [installation] = findHookInstallations(projectRoot, ['codex'], { diagnose: true });
@@ -716,14 +727,27 @@ async function managedCodexExec(raw) {
   });
 }
 
-function writeCheckLine(status, label, detail) {
+const diagnosisReport = { checks: [] };
+function writeCheckLine(status, label, detail, fix) {
+  if (status !== 'ok') {
+    fix ||= ({
+      'MCP migration': 'osuite connect mcp --migrate-legacy',
+      'Connection recovery': 'osuite connect',
+      'Studio health': 'osuite help environment',
+      'Codex hook trust': 'osuite help codex exec',
+      'Credential file': 'osuite help environment',
+      'Host hooks enabled': 'osuite help connect',
+    })[label] || (/hook|install|governance/i.test(label) ? 'osuite connect' : nextSteps.NOT_CONNECTED[1]);
+  }
+  diagnosisReport.checks.push({ status, label, detail, fix });
+  if (opts.connecting && !opts.debug && status === 'ok') return;
   const tags = {
     ok: c('OK ', ANSI.green),
     miss: c('MISS', ANSI.yellow),
     warn: c('WARN', ANSI.yellow),
     fail: c('FAIL', ANSI.red),
   };
-  write(`${tags[status]}  ${label.padEnd(18)} ${detail}`);
+  write(`${tags[status]}  ${label.padEnd(18)} ${detail}${fix ? ` → ${fix}` : ''}`);
 }
 
 // A telemetry-only result must never count as successful governance.
@@ -740,7 +764,10 @@ async function verifyProjectHooks(runtimes) {
     if (diagnostics.status !== 'current') {
       writeCheckLine('warn', 'Install next step', `Upgrade the OSuite CLI, then run osuite connect ${installation.runtime}; review preserved custom differences before replacing files. Disabled hooks remain disabled.`);
     }
-    const check = await runHookCheck({ projectRoot: process.cwd(), installation, shellEnv: SHELL_ENV });
+    checkIdentity();
+    const probe = new URL('./cli/probe.mjs', import.meta.url).href;
+    const shellEnv = { ...SHELL_ENV, NODE_OPTIONS: [SHELL_ENV.NODE_OPTIONS, `--import=${probe}`].filter(Boolean).join(' ') };
+    const check = await runHookCheck({ projectRoot: process.cwd(), installation, shellEnv });
     check.steps.forEach((step) => writeCheckLine(step.ok ? 'ok' : step.warning ? 'warn' : 'fail', step.label, `${installation.label}: ${step.detail}`));
     (check.warnings || []).forEach((warning) => writeCheckLine('warn', 'Hook warning', `${installation.label}: ${warning}`));
     checks.push({ installation, ...check });
@@ -1187,7 +1214,9 @@ async function controlledTransferDiagnosis({ strict = false, runtime = 'sdk' } =
   } catch (error) {
     status = { ...await probeMatoiStatus(), code: error.code || 'INVALID_CONFIGURATION' };
   }
+  diagnosisReport.controlled_transfers = status;
   write(formatMatoiStatus(status));
+  if (strict && !status.configured) writeCheckLine('fail', 'Controlled transfers', status.code || 'not configured', 'osuite help environment');
   if (strict && !status.configured) process.exitCode = 1;
   return status.configured === true;
 }
@@ -1254,7 +1283,7 @@ async function doctor() {
 
   checks.forEach(([label, passed, detail]) => {
     if (!passed && (label === 'OSUITE_BASE_URL' || label === 'OSUITE_API_KEY')) ok = false;
-    write(`${passed ? c('OK ', ANSI.green) : c('MISS', ANSI.yellow)}  ${label.padEnd(18)} ${detail}`);
+    writeCheckLine(passed ? 'ok' : ['OSUITE_BASE_URL', 'OSUITE_API_KEY'].includes(label) ? 'fail' : 'miss', label, detail);
   });
 
   if (config.baseUrl) {
@@ -1265,10 +1294,10 @@ async function doctor() {
       const body = await response.json();
       const healthy = response.ok && body.status === 'healthy';
       ok = ok && healthy;
-      write(`${healthy ? c('OK ', ANSI.green) : c('WARN', ANSI.yellow)}  ${'Studio health'.padEnd(18)} HTTP ${response.status}`);
+      writeCheckLine(healthy ? 'ok' : 'fail', 'Studio health', `HTTP ${response.status}`);
     } catch (error) {
       ok = false;
-      write(`${c('FAIL', ANSI.red)}  ${'Studio health'.padEnd(18)} ${error.message}`);
+      writeCheckLine('fail', 'Studio health', error.message);
     }
   }
 
@@ -1331,18 +1360,6 @@ async function tryWalkthrough(args) {
   });
   if (opts.json) return io.data(result);
   write(`Walkthrough completed. Evidence: ${result.replayUrl}`);
-}
-
-async function status() {
-  const config = readConfig();
-  write(c('OSuite Status', `${ANSI.bold}${ANSI.cyan}`));
-  write(`Base URL             ${config.baseUrl || 'not configured'}`);
-  write(`Agent ID             ${config.agentId}`);
-  write(`Runtime adapter      ${config.runtimeAdapterId || 'not declared'}`);
-  if (!config.baseUrl) return;
-
-  const response = await fetch(`${config.baseUrl.replace(/\/$/, '')}/api/health`);
-  write(`Studio health        HTTP ${response.status}`);
 }
 
 function renderActionRow(action) {
@@ -1589,7 +1606,8 @@ async function connectProject(target = 'auto', args = {}) {
   let connectPayload = null;
   let code = dryRunCode;
   let handoffUrl = buildConnectHandoffUrl({ baseUrl, runtime, code });
-  const hasApiKey = Boolean(config.apiKey);
+  const ui = setupText(io.progress);
+  if (!args['dry-run']) ui.start([runtime]);
   if (!args['dry-run']) {
     if (journal) {
       connectPayload = journal.session;
@@ -1604,151 +1622,119 @@ async function connectProject(target = 'auto', args = {}) {
         }
         saveJournal();
       } else {
-        if (hasApiKey && liveEnv !== null) {
+        if (config.apiKey && liveEnv !== null) {
           throw new Error('This Studio does not support acknowledged reconnect. Upgrade Studio before replacing existing credentials; they were left unchanged.');
         }
-        write(c('Legacy Studio protocol: secure file storage is available, but delivery has no acknowledgement or interruption recovery. Upgrade Studio for safe reconnect.', ANSI.yellow));
+        io.progress(c('Legacy Studio protocol: secure file storage is available, but delivery has no acknowledgement or interruption recovery. Upgrade Studio for safe reconnect.', ANSI.yellow));
       }
     }
     code = connectPayload.user_code;
-    handoffUrl = connectPayload.verification_uri_complete || buildConnectHandoffUrl({ baseUrl, runtime, code });
+    const link = new URL(connectPayload.verification_uri_complete || buildConnectHandoffUrl({ baseUrl, runtime, code }));
+    // Older Studio versions return code as a query parameter for source=cli.
+    link.searchParams.delete('code');
+    link.hash = new URLSearchParams({ code }).toString();
+    handoffUrl = link.href;
   }
 
-  write(c('OSuite Connect', `${ANSI.bold}${ANSI.cyan}`));
-  write(c('Project-root setup for governed agent actions.', ANSI.dim));
-  write('');
-  write(`Detected runtime     ${runtime}`);
-  write(`Project root         ${process.cwd()}`);
-  write(`Browser handoff      ${handoffUrl}`);
-  write(`One-time code        ${code}`);
-  write('');
-  const opened = !args['dry-run'] && shouldOpenBrowser(args) && openInBrowser(handoffUrl);
-  write(c('What happens next', ANSI.bold));
-  write(opened
-    ? '  1. Studio opened in your browser. Check the code matches, then approve this terminal.'
-    : '  1. Open the browser handoff URL, check the code matches, then approve this terminal in Studio.');
-  write(PROJECT_BOOTSTRAPS[runtime]
-    ? '  2. OSuite prepares the runtime identity, project hook lane, and signed env for this project.'
-    : '  2. OSuite prepares this signed SDK/MCP connection. No project Hook is installed.');
-  write(`  3. Return here; the CLI will finish automatically and then you can run osuite doctor${PROJECT_BOOTSTRAPS[runtime] ? '' : ` --runtime ${runtime}`}.`);
-  write('');
-
-  let install = null;
-  if (PROJECT_BOOTSTRAPS[runtime]) {
-    if (args['dry-run']) {
+  if (args['dry-run']) {
+    write(`Detected runtime     ${runtime}`);
+    write(`Browser handoff      ${handoffUrl}`);
+    if (PROJECT_BOOTSTRAPS[runtime]) {
       write(`Dry run: would install project hook files for ${runtime}.`);
       if (runtime === 'codex') writeCheckLine('warn', 'Codex hook trust', 'review the installed OSuite entries with /hooks in Codex after connecting.');
-    } else {
-      install = await installRuntimeProjectBootstrap(runtime, { ...args, 'base-url': baseUrl }, { nextSteps: false });
-      if (runtime === 'codex') {
-        const [installation] = findHookInstallations(process.cwd(), ['codex'], { diagnose: true });
-        await codexTrustCheck(installation);
+    } else write(`Dry run: would save credentials to ${envPath}.`);
+    return;
+  }
+  if (!connectPayload.verification_uri_complete) io.progress('Browser handoff');
+  ui.wait(code, handoffUrl, connectPayload.expires_in);
+  if (shouldOpenBrowser(args)) openInBrowser(handoffUrl);
+  // Fetch from the selected project origin while waiting. Installation is
+  // deferred until Studio approves and the credential is durably saved.
+  const prepared = PROJECT_BOOTSTRAPS[runtime]
+    ? await loadRuntimeBootstrap(PROJECT_BOOTSTRAPS[runtime], { ...args, 'base-url': baseUrl }, config)
+    : undefined;
+  // Wait as long as the code is valid, so approving late still connects.
+  const expiresInSeconds = Math.max(30, Number(connectPayload.expires_in || 600));
+  const timeoutMs = parsePositiveInt(args['poll-timeout-ms'], expiresInSeconds * 1000);
+  const intervalMs = parsePositiveInt(
+    args['poll-interval-ms'],
+    Math.max(1000, Number(connectPayload.interval_seconds || 2) * 1000),
+  );
+
+  let credential = journal?.credential;
+  if (!credential) {
+    try {
+      credential = await pollDeviceConnect({
+        baseUrl,
+        deviceCode: connectPayload.device_code,
+        pollToken: connectPayload.poll_token,
+        timeoutMs,
+        intervalMs,
+        protocolVersion: connectPayload.protocol_version || 1,
+      });
+    } catch (error) {
+      if (journal && error.code === 'DEVICE_CONNECT_EXPIRED') {
+        validateLive();
+        removeCredentialFile(process.cwd(), journalPath);
       }
+      throw error;
     }
-  } else {
-    write(c('Runtime setup', ANSI.bold));
-    write('  This runtime uses the embedded SDK/MCP lane. Install the SDK in the app code path that dispatches actions.');
-    if (runtime === 'sdk') write('  npm install osuite');
-    if (runtime === 'mcp') write('  Wrap consequential tool calls with OSuite preflight, wait-for-approval, and complete-action steps.');
   }
 
-  if (!args['dry-run'] && connectPayload) {
-    // Wait as long as the code is valid, so approving late still connects.
-    const expiresInSeconds = Math.max(30, Number(connectPayload.expires_in || 600));
-    const timeoutMs = parsePositiveInt(args['poll-timeout-ms'], expiresInSeconds * 1000);
-    const intervalMs = parsePositiveInt(
-      args['poll-interval-ms'],
-      Math.max(1000, Number(connectPayload.interval_seconds || 2) * 1000),
-    );
-
-    write('');
-    write(c('Waiting for browser approval', ANSI.bold));
-    write(`  Code ${code} expires in about ${Math.round(expiresInSeconds / 60)} minutes. Press Ctrl+C to stop waiting.`);
-
-    let credential = journal?.credential;
-    if (!credential) {
-      try {
-        credential = await pollDeviceConnect({
-          baseUrl,
-          deviceCode: connectPayload.device_code,
-          pollToken: connectPayload.poll_token,
-          timeoutMs,
-          intervalMs,
-          protocolVersion: connectPayload.protocol_version || 1,
-        });
-      } catch (error) {
-        if (journal && error.code === 'DEVICE_CONNECT_EXPIRED') {
-          validateLive();
-          removeCredentialFile(process.cwd(), journalPath);
-        }
-        throw error;
-      }
+  if (credential?.env) {
+    if (journal) {
+      // Check both a fresh delivery and a journal resumed after process death.
+      assertConnectionCredentialScope(credential, { baseUrl, runtime, agentId });
+      validateLive();
+      journal = { ...journal, credential };
+      // fsync both the file and its directory before telling the server to retire
+      // the old key. The live env stays unchanged until that transaction commits.
+      saveJournal();
+      await finalizeDeviceConnect(journal, journalPath, validateLive);
+      validateLive();
     }
-
-    if (credential?.env) {
-      if (journal) {
-        // Check both a fresh delivery and a journal resumed after process death.
-        assertConnectionCredentialScope(credential, { baseUrl, runtime, agentId });
-        validateLive();
-        journal = { ...journal, credential };
-        // fsync both the file and its directory before telling the server to retire
-        // the old key. The live env stays unchanged until that transaction commits.
-        saveJournal();
-        await finalizeDeviceConnect(journal, journalPath, validateLive);
-        validateLive();
-      }
-      const result = writeCredentialFile(process.cwd(), envPath, formatEnvBody(credential.env));
-      if (journal) removeCredentialFile(process.cwd(), journalPath);
-      write('');
-      write(`Saved credentials to ${result.relativePath}`);
-      if (!PROJECT_BOOTSTRAPS[runtime]) {
-        write(c('Connected to OSuite', ANSI.green));
-        write(`  Run osuite doctor --runtime ${runtime} to check this connection without invoking project Hooks.`);
-        write('  Connection readiness is not business-workflow qualification. Integrate and test the actual consequential tool path.');
-      } else if (!install?.ok) {
-        write(c('Not connected: OSuite hook setup is not ready, so this agent is not governed.', ANSI.red));
-        (install?.blockers || []).forEach((blocker) => write(`  ${blocker}`));
-        write(`  Fix the file above, then run osuite connect ${runtime} again.`);
-        process.exitCode = 1;
-      } else {
-        write('');
-        write(c('Checking the installed hook', ANSI.bold));
-        const checks = await verifyProjectHooks([runtime]);
-        write('');
-        if (checks.length && checks.every((check) => check.ok)) {
-          write(c('Connected to OSuite', ANSI.green));
-          write(`  The direct ${PROJECT_BOOTSTRAPS[runtime].label.replace(/ hook runtime$/, '')} hook probe was governed and reached Studio; host invocation still needs runtime verification.`);
-          write(`  ${PROJECT_BOOTSTRAPS[runtime].runLine}`);
-        } else {
-          write(c('Not connected: credentials are saved, but the hook check failed, so this agent is not governed yet.', ANSI.red));
-          write('  Fix the FAIL line above, then run osuite doctor.');
-          process.exitCode = 1;
-        }
-      }
-    } else {
-      write('');
-      write(c('Not connected: nobody approved this terminal in the browser in time.', ANSI.yellow));
-      write(journal
-        ? `  Run osuite connect ${runtime} again to resume this same pending connection; no new request is created while this code remains valid.`
-        : `  Run osuite connect ${runtime} again for a new code${install?.ok ? '; the hook files are already installed, only the credentials are missing' : ''}.`);
-      write('  If the browser did not open, copy the handoff link above into it.');
+    const result = writeCredentialFile(process.cwd(), envPath, formatEnvBody(credential.env));
+    if (journal) removeCredentialFile(process.cwd(), journalPath);
+    ui.approved();
+    let install;
+    if (PROJECT_BOOTSTRAPS[runtime]) {
+      ui.install();
+      install = await installRuntimeProjectBootstrap(runtime, { ...args, 'base-url': baseUrl }, { nextSteps: false, prepared });
+      if (install.ok) ui.added(runtime);
+    } else ui.saved(result.relativePath);
+    ui.test();
+    if (!PROJECT_BOOTSTRAPS[runtime]) {
+      write(c('Connected to OSuite', ANSI.green));
+      write(`  Run osuite doctor --runtime ${runtime} to check this connection without invoking project Hooks.`);
+      write('  Connection readiness is not business-workflow qualification. Integrate and test the actual consequential tool path.');
+    } else if (!install?.ok) {
+      write(c('Not connected: OSuite hook setup is not ready, so this agent is not governed.', ANSI.red));
+      (install?.blockers || []).forEach((blocker) => write(`  ${blocker}`));
+      write(`  Fix the file above, then run osuite connect ${runtime} again.`);
       process.exitCode = 1;
+    } else {
+      const checks = await verifyProjectHooks([runtime]);
+      if (checks.length && checks.every((check) => check.ok)) {
+        const { decision, actionId } = checks[0];
+        if (actionId && decision) ui.decision(baseUrl, decision, actionId);
+        write('  Direct hook probe passed. Host invocation still needs verification.');
+      } else {
+        write(c('Not connected: credentials are saved, but the hook check failed, so this agent is not governed yet.', ANSI.red));
+        write('  Fix the FAIL line above, then run osuite doctor.');
+        process.exitCode = 1;
+      }
     }
+  } else {
+    write('');
+    write(c('Not connected: nobody approved this terminal in the browser in time.', ANSI.yellow));
+    write(journal
+      ? `  Run osuite connect ${runtime} again to resume this same pending connection; no new request is created while this code remains valid.`
+      : `  Run osuite connect ${runtime} again for a new code.`);
+    write('  If the browser did not open, copy the handoff link above into it.');
+    process.exitCode = 1;
   }
 
-  write('');
-  write(c('API key fallback', ANSI.bold));
-  if (!PROJECT_BOOTSTRAPS[runtime]) {
-    write('  A raw API key alone is not equivalent to this signed SDK/MCP connection.');
-    write(`  Retain the complete private credential bundle and use osuite doctor --runtime ${runtime}; do not mix credentials from other runtime folders.`);
-  } else if (hasApiKey) {
-    write('  OSUITE_API_KEY is already present in this shell or project env. Browser handoff can be skipped for this project.');
-  } else if (PROJECT_BOOTSTRAPS[runtime]) {
-    write('  If browser handoff is unavailable, supply OSUITE_BASE_URL and OSUITE_API_KEY through your secret manager or process environment.');
-    write('  Do not copy secrets into an unprotected project file; run osuite doctor before relying on the connection.');
-  } else {
-    write('  If browser handoff is unavailable, export OSUITE_BASE_URL and OSUITE_API_KEY before running the agent.');
-  }
+  if (!process.exitCode) ui.next();
 }
 
 async function connect(target = 'auto', args = {}) {
@@ -1820,6 +1806,28 @@ function migrateLegacyMcp(args) {
 
 async function dispatch({ entry, args, sub, raw }) {
   const command = entry.handler;
+  const [id] = args._;
+  const [op] = sub;
+  if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)
+      || entry.path === 'receipts get') {
+    const required = Boolean(entry.positional);
+    if (args._.length !== Number(required) || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
+    if (Number(args.limit) === 0 || Number(args.limit) > 200) throw usage('Use --limit between 1 and 200.');
+    if (command === 'decisions') return decisions(requireClient(), op, args, io);
+    if (command === 'approvals') {
+      if (!op || op === 'list') return approvals(args);
+      if (op === 'watch') return watch(requireClient(), args, io);
+      if (op === 'show') return review(id);
+      return decide(id, op === 'approve' ? 'allow' : 'deny', args);
+    }
+    if (command === 'logs') return op === 'tail' ? tail(requireClient(), args, io) : exportLogs(requireClient(), args, io, opts);
+    if (command === 'receipts') return receipt(requireClient(), args, io, opts);
+    return inspectStudio({ entry, args }, requireClient, io);
+  }
+  if (args._.length && ['version', 'completion', 'test', 'login', 'connect', 'init', 'demo', 'status', 'adapters'].includes(command)) {
+    throw usage(`Usage: ${entry.usage}`);
+  }
+  if (command === 'explain' && !args._.length) throw usage(entry.usage);
   args._.unshift(...sub);
   if (['login', 'demo', 'connect', 'init', 'external'].includes(command)) {
     for (const key of ['base-url', 'no-browser', 'no-input']) if (opts[key] !== undefined) args[key] = opts[key];
@@ -1827,13 +1835,19 @@ async function dispatch({ entry, args, sub, raw }) {
   if (command === 'completion') return io.data(completion(sub[0]));
   if (command === 'codex') return managedCodexExec([...sub, ...raw]);
   if (command === 'version') return io.data({ version: pkg.version }, pkg.version);
-  if (command === 'receipt') {
-    const { runReceiptCommand } = await import('./receiptCli.mjs');
-    return runReceiptCommand([...sub, ...raw], write);
-  }
-  if (command === 'checkpoint') {
-    const { runCheckpointCommand } = await import('./checkpointCli.mjs');
-    return runCheckpointCommand([...sub, ...raw], write);
+  if (command === 'receipts' || command === 'checkpoint') {
+    const run = command === 'receipts' ? (await import('./receiptCli.mjs')).runReceiptCommand
+      : (await import('./checkpointCli.mjs')).runCheckpointCommand;
+    try {
+      return run([...sub, ...raw], write);
+    } catch (error) {
+      // Legacy offline verification has a separate, published result-code contract.
+      if (command === 'receipts' && !opts.json) throw error;
+      if (/^osuite (checkpoint|receipt) /.test(error.message) || error.code?.startsWith('ERR_PARSE_ARGS_')) {
+        throw usage(`Usage: ${entry.usage}`);
+      }
+      throw error;
+    }
   }
   if (CONTROLLED_TRANSFER_CLI) return controlledTransferCommand(command, args);
   if (NATIVE_RUNTIME_DOCTOR) {
@@ -1843,13 +1857,15 @@ async function dispatch({ entry, args, sub, raw }) {
     try {
       const { diagnoseNativeRuntime } = await import('./nativeDoctor.mjs');
       const diagnosis = await diagnoseNativeRuntime({ runtime: args.runtime, projectRoot: process.cwd(), shellEnv: SHELL_ENV });
+      diagnosisReport.native = diagnosis;
       write(`Native ${args.runtime} connection configuration and current Studio posture verified.`);
       write(`Workspace: ${diagnosis.orgId}`);
       write('No tool was executed. This is not business-workflow qualification or proof of resource enforcement.');
       write('Integrate the native wrapper, retain business IDs/journal, and verify one real resource outcome next.');
     } catch (error) {
       const code = /^[A-Z][A-Z0-9_]+$/.test(error?.code || '') ? error.code : 'DIAGNOSIS_FAILED';
-      write(`Native ${args.runtime} diagnosis: ${code}`);
+      writeCheckLine('fail', 'Native runtime', `Native ${args.runtime} diagnosis: ${code}`,
+        code === 'MCP_MIGRATION_PENDING' ? 'osuite connect mcp --migrate-legacy' : 'osuite help environment');
       write('Preserve credentials and recovery files.');
       if (code === 'CONNECTION_RECOVERY_PENDING') {
         write('If another connect process is running, wait for it to finish.');
@@ -1865,24 +1881,37 @@ async function dispatch({ entry, args, sub, raw }) {
     }
     return;
   }
-  if (command === 'doctor') return runDoctorWithMeasurement(doctor, { config: readConfig(), emit: write });
+  if (command === 'doctor') return runDoctorWithMeasurement(doctor, { config: readConfig(), emit: io.progress });
   if (command === 'try') return tryWalkthrough(args);
-  if (command === 'status') return status();
+  if (command === 'status') {
+    const config = readConfig();
+    const key = process.env.OSUITE_API_KEY ? 'OSUITE_API_KEY' : 'DASHCLAW_API_KEY';
+    const source = config.apiKey ? credentialSources.get(key) || 'environment' : null;
+    return status({ config, getClient: requireClient, source, env: SHELL_ENV, version: pkg.version, io });
+  }
   if (command === 'explain') return printExplanation(args._.join(' '));
-  if (command === 'approvals') return approvals(args);
-  if (command === 'review') return review(args._[0]);
-  if (command === 'approve') return decide(args._[0], 'allow', args);
-  if (command === 'deny') return decide(args._[0], 'deny', args);
-  if (command === 'adapters' || command === 'coverage') return printRuntimeCoverage(args);
+  if (command === 'adapters') return printRuntimeCoverage(args);
   if (command === 'adapter') return enterpriseAdapter(args);
   if (command === 'external') return external(args);
-  if (command === 'connect') return connect(args._[0] || 'auto', args);
+  if (command === 'connect') {
+    opts.connecting = !args['dry-run'] && !args['migrate-legacy'];
+    await connect(args._[0] || 'auto', args);
+    if (opts.json && opts.connecting) {
+      if (process.exitCode) {
+        const failure = diagnosisReport.checks.find(check => check.status === 'fail');
+        throw new Error(failure?.detail || 'Connection incomplete. Review the project and resume the same command.');
+      }
+      return io.data({ status: 'connected', runtime: detectRuntimeTarget(args._[0]) });
+    }
+    return;
+  }
   if (command === 'init') return init(args._[0] || 'generic', args);
   if (['login', 'test', 'demo'].includes(command)) {
     const sample = command === 'demo';
-    const deps = { startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
+    const deps = { wizard: command !== 'test', checkIdentity, startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
       parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
-    setOnboardingOutput(opts.json ? io.progress : write);
+    if (opts.json) args['no-input'] = true;
+    setOnboardingOutput(command === 'test' && !opts.json ? write : io.progress);
     try {
       const result = command === 'test' ? await runOnboardingTest(args, deps) : await runOnboardingLogin(args, deps, { sample });
       if (opts.json) io.data(result || { status: 'connected' });
@@ -1901,12 +1930,18 @@ async function main() {
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
   io = output(opts);
-  if (help || ['completion', 'checkpoint', 'receipt', 'adapter', 'codex'].includes(entry?.path)) {
-    if (topic) return io.data({ topic, text: topics[topic] }, topics[topic]);
+  if (help || ['completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
+    'agents identities', 'keys', 'policies', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
+    if (topic) {
+      const extra = topic === 'agents' ? '\n\n' + helpText(registry.find(item => item.path === 'agents'), pkg.version) : '';
+      return io.data({ topic, text: topics[topic] }, topics[topic] + extra);
+    }
     return io.data(entry || registry, helpText(entry, pkg.version));
   }
-  if (opts.project) process.chdir(opts.project);
-  if (opts.json || opts['no-input'] || opts['no-color']) process.env.NO_COLOR = '1';
+  if (opts.project) {
+    try { process.chdir(opts.project); } catch { throw usage('Cannot open the selected project directory.'); }
+  }
+  if (opts.json || opts.quiet || opts['no-input'] || opts['no-color'] || !process.stdin.isTTY || !process.stderr.isTTY) process.env.NO_COLOR = '1';
   if (!command) {
     setOnboardingOutput(write);
     onboardingWelcome();
@@ -1916,11 +1951,11 @@ async function main() {
   CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(command)
     && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
   NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
-  if (!['checkpoint', 'receipt', 'completion', 'version'].includes(command)) loadProjectEnvironment(command);
+  if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
   if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
     process.env.OSUITE_BASE_URL = opts['base-url'];
   }
-  checkIdentity = observeResponses(opts);
+  checkIdentity = observeResponses({ debug: opts.debug && !opts.json, onRevoked: command === 'mcp' ? () => process.stdin.destroy() : undefined });
   const interrupt = () => {
     const message = ['login', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run osuite ${command} again to resume.` : 'Interrupted.';
     reportError(Object.assign(new Error(message), { code: 'INTERRUPTED' }), opts.json);
@@ -1930,14 +1965,21 @@ async function main() {
   try {
     await dispatch(parsed);
     checkIdentity();
-    if (!['codex', 'mcp'].includes(command)) io.flush();
+    if (command === 'doctor' && opts.json) {
+      io.data({ ok: !process.exitCode, ...diagnosisReport });
+      if (process.exitCode) {
+        const failed = diagnosisReport.checks.find(check => check.status === 'fail') || diagnosisReport.checks.find(check => check.fix);
+        throw Object.assign(new Error(failed?.detail || 'Diagnosis failed.'), { code: 'DIAGNOSIS_FAILED', next: [failed?.fix || 'osuite doctor'] });
+      }
+    }
+    if (!['codex', 'mcp'].includes(command)) io.flush(entry);
   } finally { process.removeListener('SIGINT', interrupt); }
 }
 
 main().catch(error => {
   try { checkIdentity(); }
   catch (fatal) { error = fatal; }
-  if (CONTROLLED_TRANSFER_CLI && error.code !== 'AGENT_IDENTITY_REVOKED') {
+  if (CONTROLLED_TRANSFER_CLI && !['AGENT_IDENTITY_REVOKED', 'DIAGNOSIS_FAILED'].includes(error.code)) {
     error = new Error(/^[A-Z][A-Z0-9_]{0,63}$/.test(error?.code) ? `Matoi ${error.code}` : 'Matoi CONTROLLED_TRANSFER_COMMAND_FAILED');
   }
   reportError(error, opts?.json ?? process.argv.slice(2).some(arg => /^--json(?:=|$)/.test(arg)));

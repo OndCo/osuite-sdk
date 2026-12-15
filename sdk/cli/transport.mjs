@@ -3,7 +3,7 @@ import { revoked } from './errors.mjs';
 // Some older SDK transports intentionally discard non-success bodies. Observe
 // them at the bin boundary, before a diagnostic can turn revocation into a
 // generic failure or a retry. Keep the original response for all other codes.
-export function observeResponses({ debug }) {
+export function observeResponses({ debug, onRevoked }) {
   const fetch = globalThis.fetch;
   let fatal;
   const check = () => { if (fatal) throw fatal; };
@@ -26,9 +26,9 @@ export function observeResponses({ debug }) {
       } catch { /* The original handler owns malformed and interrupted responses. */ }
       finally { reader.cancel().catch(() => {}); }
     }
+    if (fatal) onRevoked?.(fatal);
     check();
     return response;
   };
   return check;
 }
-

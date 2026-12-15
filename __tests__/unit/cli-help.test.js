@@ -48,4 +48,3 @@ it('keeps all original and registered help paths offline and read-only', { timeo
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-

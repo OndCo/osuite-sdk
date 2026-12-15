@@ -8,4 +8,3 @@ for (const module of ['node:http', 'node:https']) {
 }
 require('node:child_process').spawn = deny;
 require('node:module').syncBuiltinESMExports();
-

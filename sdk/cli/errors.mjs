@@ -33,4 +33,3 @@ export function reportError(error, json) {
   const extra = group === 'USAGE' ? '' : `\n${detail.hint}${detail.next.length && group !== 'AGENT_IDENTITY_REVOKED' ? `\nNext  ${detail.next.join(' · ')}` : ''}`;
   process.stderr.write((json ? JSON.stringify({ error: detail }) : message + extra) + '\n');
 }
-

@@ -1,0 +1,207 @@
+import { expect, it, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { mockStudio, digest, workspace } from '../fixtures/cli-studio.mjs';
+import { loadRuntimeConfig } from '../../sdk/runtime/config.mjs';
+import { OBSERVE_WARNING } from '../../sdk/runtime/posture.mjs';
+
+let studio, root;
+const cli = path.resolve('sdk/cli.js');
+beforeEach(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'osuite-studio-'));
+  studio = await mockStudio();
+});
+afterEach(async () => {
+  await studio.close();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+async function run(args, { connected = true, stopAfter, onLine } = {}) {
+  const env = { PATH: path.dirname(process.execPath) + ':/usr/bin:/bin', HOME: root, TMPDIR: root, OSUITE_NO_BROWSER: '1',
+    OSUITE_BASE_URL: studio.url, OSUITE_STATE_DIR: path.join(root, 'state'), ...connected && {
+      OSUITE_API_KEY: studio.key, OSUITE_AGENT_ID: 'mock-agent', OSUITE_RUNTIME_ADAPTER_ID: 'codex_hooks',
+    } };
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', signaled = false;
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(Error('Timeout ' + args.join(' '))); }, 12000);
+    child.stdout.on('data', data => {
+      stdout += data;
+      onLine?.();
+      if (!signaled && stdout.trim().split('\n').length >= stopAfter) {
+        signaled = true;
+        child.kill('SIGINT');
+      }
+    });
+    child.stderr.on('data', data => { stderr += data; });
+    child.once('error', reject);
+    child.once('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+  });
+}
+
+const commands = [
+  'status', 'doctor', 'decisions list', 'decisions show act_1', 'decisions trace act_1',
+  'approvals list', 'approvals show act_1', 'approvals approve act_1', 'approvals deny act_1', 'approvals watch',
+  'receipts get act_1', 'logs tail', 'logs export', 'policies list', 'policies show pol_1', 'policies test',
+  'policies simulate --policy-type risk_threshold --rules {}', 'agents list', 'agents show mock-agent',
+  'agents identities list', 'runtimes list', 'runtimes show codex', 'runtimes posture get codex', 'keys list', 'api /api/actions',
+];
+it.each(commands)('%s handles Studio responses, authorization failures, revocation and disconnects', async command => {
+  const stream = ['logs tail', 'approvals watch'].includes(command);
+  for (const [failure, exit] of [[null, 0], [401, 3], [403, 4], [404, 1], ['revoked', 4], ['offline', 1]]) {
+    studio.requests.length = 0;
+    studio.failure = failure;
+    const r = await run([...command.split(' '), '--json'], { stopAfter: stream ? 1 : undefined });
+    const diagnosis = command === 'doctor' && failure && failure !== 'revoked';
+    expect(r.code, JSON.stringify({ failure, ...r })).toBe(diagnosis ? 1 : stream && !failure ? 130 : exit);
+    expect(r.stdout + r.stderr).not.toMatch(/secret-marker|synthetic-project-key|PRIVATE KEY/);
+    if (!failure || diagnosis) {
+      const result = JSON.parse(r.stdout);
+      if (command === 'status') expect(result).toMatchObject({ cli: JSON.parse(fs.readFileSync('sdk/package.json')).version, credential_source: 'environment',
+        workspace, project: { agent_id: 'mock-agent', identity: 'active' }, pending_approvals: 1, studio: { reachable: true } });
+      if (command === 'keys list') expect(result).toEqual([{ id: 'k1', role: 'member' }]);
+      if (command === 'doctor') expect(result.ok).toBe(!failure);
+      if (command === 'receipts get act_1') expect(result.quota).toMatch(/workspace receipt quota/);
+      if (command.startsWith('approvals approve') || command.startsWith('approvals deny')) {
+        expect(result.actor_type).toBe('programmatic_approver');
+      }
+    } else {
+      const { error } = JSON.parse(r.stderr);
+      expect(error).toMatchObject({ message: expect.any(String), hint: expect.any(String), next: expect.any(Array) });
+      if (failure === 403 && command.includes('identities')) expect(error.hint).toContain('needs a workspace admin key');
+      if (failure === 'revoked') {
+        expect(error.code).toBe('AGENT_IDENTITY_REVOKED');
+        expect(error.hint).toContain('osuite connect (needs confirmation in Studio)');
+        expect(studio.requests).toHaveLength(1);
+      }
+    }
+  }
+});
+
+it('keeps the approval boundary and both legacy spellings without retries', async () => {
+  studio.human = true;
+  for (const cmd of ['approve', 'deny', 'approvals approve', 'approvals deny']) {
+    const r = await run([...cmd.split(' '), 'act_1', '--reason=review', '--json']);
+    expect(r.code).toBe(5);
+    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
+    expect(studio.requests.at(-1)).toMatchObject({ method: 'POST', path: '/api/approvals/act_1',
+      body: { decision: cmd.endsWith('approve') ? 'allow' : 'deny', reasoning: 'review' } });
+  }
+  expect(studio.requests).toHaveLength(4);
+  expect((await run(['review', 'act_1'])).code).toBe(0);
+  expect((await run(['approvals'])).stdout).toContain('act_1');
+});
+
+it('filters decisions, selects fields, exports CSV, saves and verifies exact receipt bytes', async () => {
+  const rows = await run(['decisions', 'list', '--since', '1h', '--status=pending_approval', '--agent', 'mock-agent',
+    '--offset=0', '--limit', '2', '--json', 'id,agent,summary,verdict']);
+  expect(JSON.parse(rows.stdout)).toEqual([{ id: 'act_1', agent: 'mock-agent', summary: 'npm test', verdict: 'pending_approval' }]);
+  expect(Object.fromEntries(studio.requests[0].query)).toEqual({ status: 'pending_approval', agent_id: 'mock-agent', limit: '2', offset: '0' });
+  const csv = await run(['logs', 'export', '--since=7d', '--format', 'csv', '-o', 'activity.csv']);
+  expect(csv.code).toBe(0);
+  const file = fs.readFileSync(path.join(root, 'activity.csv'), 'utf8');
+  expect(file).toContain('"Hello, world"');
+  expect(file).not.toContain('2000-01-01');
+  const get = await run(['receipt', 'get', 'act_1', '-o', 'r.json']);
+  expect(get.stdout).toContain('workspace receipt quota');
+  const verify = await run(['receipts', 'verify', '--file', 'r.json', '--digest', digest], { connected: false });
+  expect(JSON.parse(verify.stdout).verified).toBe(true);
+});
+
+it('GET and HEAD remain on Studio, preserve repeated queries and reject writes before authentication', async () => {
+  for (const input of [['/actions', '-X', 'POST'], ['/api/actions', '--method=DELETE'], ['https://example.invalid'], ['//example.invalid'], ['../admin']]) {
+    expect((await run(['api', ...input], { connected: false })).code).toBe(2);
+  }
+  expect(studio.requests).toHaveLength(0);
+  const r = await run(['api', 'actions', '-X', 'HEAD', '-f', 'a=b', '--query=a=c']);
+  expect(r.code).toBe(0);
+  expect(studio.requests[0].query.getAll('a')).toEqual(['b', 'c']);
+  expect(studio.requests[0].method).toBe('HEAD');
+});
+
+it('resumes SSE using Last-Event-ID, filters events and handles SIGINT', async () => {
+  const r = await run(['logs', 'tail', '--type=action.created', '--agent', 'mock-agent', '--json', 'event_id'], { stopAfter: 3 });
+  expect(r.code).toBe(130);
+  expect(r.stdout.trim().split('\n').map(JSON.parse)).toEqual(['1', '2', '3'].map(event_id => ({ event_id })));
+  expect(studio.requests[1].cursor).toBe('1');
+});
+
+it('only emits changed approval records', async () => {
+  const r = await run(['approvals', 'watch', '--interval=1', '--json'], { stopAfter: 2, onLine() { studio.actions = []; } });
+  expect(r.code).toBe(130);
+  expect(r.stdout.trim().split('\n').map(line => JSON.parse(line).type)).toEqual(['pending', 'removed']);
+});
+
+it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio approval and preserves default mode', async runtime => {
+  studio.failure = 'revoked';
+  studio.failAt = '/poll';
+  const cmd = ['connect', runtime, '--base-url', studio.url, '--no-browser'];
+  const first = await run(cmd, { connected: false });
+  expect(first.code).toBe(4);
+  expect(studio.requests.filter(r => r.path.endsWith('/poll'))).toHaveLength(1);
+  expect(fs.existsSync(path.join(root, '.' + runtime, 'hooks'))).toBe(false);
+  studio.failure = null;
+  const second = await run(cmd, { connected: false });
+  const ack = studio.requests.findIndex(r => r.path.endsWith('/ack'));
+  expect(ack).toBeGreaterThan(0);
+  expect(studio.requests.findIndex(r => r.path.endsWith('/posture'))).toBeGreaterThan(ack);
+  expect(fs.existsSync(path.join(root, '.' + runtime, 'hooks/osuite_pretool.mjs'))).toBe(true);
+  expect(second.code, second.stderr).toBe(runtime === 'cursor' ? 1 : 0);
+  expect(second.stdout).toBe('');
+  expect(second.stderr).not.toContain('Installing project files into');
+  expect(second.stderr).toMatch(/Approve this terminal[\s\S]*Approved in Studio[\s\S]*Install hooks[\s\S]*3\/3  Test/);
+  expect(second.stderr).toMatch(/#code=OS-K7QP2M/);
+  expect(second.stderr).not.toMatch(/[?&]code=/);
+  expect(second.stderr).toContain('expires in 7 min');
+  const mode = loadRuntimeConfig({ host: runtime, env: {}, installDir: path.join(root, '.' + runtime) }).mode;
+  expect(mode).toBe(runtime === 'cursor' ? 'observe' : 'enforce');
+  if (runtime === 'cursor') expect(second.stderr).toContain(OBSERVE_WARNING);
+  else expect(second.stderr).toContain('enforce by default');
+});
+
+it('handles revoked ACK and signed terminal test without a second attempt', async () => {
+  const login = ['login', '--base-url', studio.url, '--no-browser', '--test'];
+  studio.failure = 'revoked';
+  studio.failAt = '/ack';
+  expect((await run(login, { connected: false })).code).toBe(4);
+  expect(studio.requests.filter(r => r.path.endsWith('/ack'))).toHaveLength(1);
+  studio.failure = null;
+  const success = await run(login, { connected: false });
+  expect(success.code, success.stderr).toBe(0);
+  expect(success.stderr).toContain('First decision recorded · allow');
+  studio.failure = 'revoked';
+  studio.failAt = '/first-decision';
+  const r = await run(['test', '--json'], { connected: false });
+  expect(r.code).toBe(4);
+  expect(JSON.parse(r.stderr).error.code).toBe('AGENT_IDENTITY_REVOKED');
+});
+
+
+it('propagates revocation from the inert child hook before the event lookup', async () => {
+  const bootstrap = await run(['connect', 'claude', '--base-url', studio.url, '--no-browser'], { connected: false });
+  expect(bootstrap.code, bootstrap.stderr + bootstrap.stdout).toBe(0);
+  studio.failure = 'revoked';
+  studio.failAt = '/posture';
+  studio.requests.length = 0;
+  const result = await run(['doctor', '--json'], { connected: false });
+  expect(result.code, result.stdout + result.stderr).toBe(4);
+  expect(JSON.parse(result.stderr).error.code).toBe('AGENT_IDENTITY_REVOKED');
+  expect(studio.requests.map(item => item.path)).toEqual(['/api/health', '/api/runtimes/claude_code_hooks/posture']);
+});
+
+it('reports missing inputs before any network request and keeps offline verifier result codes', async () => {
+  studio.failure = 'offline';
+  const result = await run(['status', '--json'], { connected: false });
+  expect(result.code).toBe(3);
+  expect(JSON.parse(result.stderr).error.code).toBe('NOT_CONNECTED');
+  for (const name of ['codex exec', 'checkpoint verify', 'receipts verify', 'receipt emit']) {
+    const invalid = await run([...name.split(' '), '--json'], { connected: false });
+    expect([invalid.code, invalid.stdout], name).toEqual([2, '']);
+    expect(JSON.parse(invalid.stderr).error.code).toBe('USAGE');
+  }
+  const invalidReceipt = await run(['receipt', 'verify'], { connected: false });
+  expect(JSON.parse(invalidReceipt.stdout).code).toBe('usage_error');
+  expect(studio.requests).toHaveLength(0);
+});

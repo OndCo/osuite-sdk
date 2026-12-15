@@ -67,23 +67,37 @@
     {
       "path": "__tests__/fixtures/cli-deny.cjs",
       "source": "__tests__/fixtures/cli-deny.cjs",
-      "size": 340,
+      "size": 339,
       "mode": 420,
-      "sha256": "3b13fe440aff85853cd3eff844249d1e81ecc2d1c0476cae2f4b780b2294287b"
+      "sha256": "9e02f68b44ebf03d61eaee9f298a304071ad5e64eaf2d3f22360a6d4f5e26f78"
+    },
+    {
+      "path": "__tests__/fixtures/cli-studio.mjs",
+      "source": "__tests__/fixtures/cli-studio.mjs",
+      "size": 8301,
+      "mode": 420,
+      "sha256": "6d9c65c72fe6ec896be41daf328b617edc4b02fb2e4f88ecc09c9d8ee71755ba"
     },
     {
       "path": "__tests__/unit/cli-help.test.js",
       "source": "__tests__/unit/cli-help.test.js",
-      "size": 2656,
+      "size": 2655,
       "mode": 420,
-      "sha256": "cb2853ec759ae050a997a5c7743e91ded98595f3e9f5594f35fb14acaf8c5e2d"
+      "sha256": "7497edf9528696105f81e74569e7830534a9f842bf96c4f1723dd888de4c6009"
     },
     {
       "path": "__tests__/unit/cli-parser.test.js",
       "source": "__tests__/unit/cli-parser.test.js",
-      "size": 2598,
+      "size": 2597,
       "mode": 420,
-      "sha256": "22eb57b8fe4198a9366671dd088b8f9dfe266cd749f3112ad11595402c36c34d"
+      "sha256": "5303879642847e8130703eb841bf4ff014f96f13ae6b7b77390edf77fd8575bb"
+    },
+    {
+      "path": "__tests__/unit/cli-studio.test.js",
+      "source": "__tests__/unit/cli-studio.test.js",
+      "size": 11823,
+      "mode": 420,
+      "sha256": "973d00ea9c503eb46d8f33583421b65082f82d283ab58e908b10150876ade7b3"
     },
     {
       "path": "__tests__/unit/matoi-cli.test.js",
@@ -249,9 +263,9 @@
     {
       "path": "__tests__/unit/sdk-device-connect-recovery.test.js",
       "source": "__tests__/unit/sdk-device-connect-recovery.test.js",
-      "size": 19365,
+      "size": 19413,
       "mode": 420,
-      "sha256": "684bfce24eb07a783619950da561b976e0d807bc4ba016f24517007815e86ff9"
+      "sha256": "0a5e7e11bb597ade664152c5a3db07295cdc2c20f7be3a8a8bd32a3f0ba1e9c6"
     },
     {
       "path": "__tests__/unit/sdk-governed-tools-package.test.js",
@@ -291,9 +305,9 @@
     {
       "path": "__tests__/unit/sdk-onboarding-p0.test.js",
       "source": "__tests__/unit/sdk-onboarding-p0.test.js",
-      "size": 8343,
+      "size": 8588,
       "mode": 420,
-      "sha256": "f02fb5d298076e6a46baed3240ffa8fa0f8fdfc00887ef286cf0151c81e32944"
+      "sha256": "ca11052087bfe9374cd59b29ab4fa873fafb53955959487645273c3c73d3e020"
     },
     {
       "path": "__tests__/unit/sdk-package-contract.test.js",
@@ -522,9 +536,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 41323,
+      "size": 39766,
       "mode": 420,
-      "sha256": "1a192658bd2d13e59ab1b3be58a3a47b8d4196c350a919bc97b97b9d714a69c5"
+      "sha256": "dd9e714ef4396c6ef4b4b015af3e18f384b914d311bd0a5b13b48048b3169871"
     },
     {
       "path": "sdk/RECEIPTS.md",
@@ -578,51 +592,93 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 92498,
+      "size": 94924,
       "mode": 493,
-      "sha256": "d369097e97433ba22cbea63d1f64159e83b68e7a4c87efc3ae3a59d4850355fb"
+      "sha256": "a4e77cbfb400f01b2d26df09ec5cafc50f17a7a2310f41b6c40c901f4b12ec0a"
+    },
+    {
+      "path": "sdk/cli/actions.mjs",
+      "source": "sdk/cli/actions.mjs",
+      "size": 3471,
+      "mode": 420,
+      "sha256": "29170205da456cfe2e28cc8c783f7191899f8443f693e6af5c15b77ccca5615b"
+    },
+    {
+      "path": "sdk/cli/api.mjs",
+      "source": "sdk/cli/api.mjs",
+      "size": 5137,
+      "mode": 420,
+      "sha256": "4f943215f6867a5610a9f8da429b9d1fa7f303428a23eaff378aed23393b9742"
     },
     {
       "path": "sdk/cli/completion.mjs",
       "source": "sdk/cli/completion.mjs",
-      "size": 1951,
+      "size": 1950,
       "mode": 420,
-      "sha256": "7bfa24ddea17881a7f17c7072dc295736afbd0e52af0cce3d923d58a99039d42"
+      "sha256": "c627f2c0bcdac09e0348a0b39106f7c69035b92693b16941f3582bc6517e8de1"
     },
     {
       "path": "sdk/cli/errors.mjs",
       "source": "sdk/cli/errors.mjs",
-      "size": 2597,
+      "size": 2596,
       "mode": 420,
-      "sha256": "0efe27073bd2eb07dfb5710e0bfafdd47cdfe65a97dc0589b348cbcff153d760"
+      "sha256": "477223ba3fc32f10a79a9ac4102035307f2f6586bc7f85900e98fa949facfd93"
+    },
+    {
+      "path": "sdk/cli/logs.mjs",
+      "source": "sdk/cli/logs.mjs",
+      "size": 4814,
+      "mode": 420,
+      "sha256": "e9e4534eb6052d6c0509de104982ad0af832d664138887697f80d640929bc819"
     },
     {
       "path": "sdk/cli/output.mjs",
       "source": "sdk/cli/output.mjs",
-      "size": 1239,
+      "size": 1395,
       "mode": 420,
-      "sha256": "7f140e90c1cc527725140043aeb8a97ab9fe3a240e79717c2671405d742f6afc"
+      "sha256": "202638c1d42b253f57a36c3bf29e00d2180c4cd9612531481dcc900b1ada5a28"
     },
     {
       "path": "sdk/cli/parser.mjs",
       "source": "sdk/cli/parser.mjs",
-      "size": 5705,
+      "size": 5927,
       "mode": 420,
-      "sha256": "f62fad2c852877ca9d069afdc17ac0633086b3fc41eb7285e109af111f686ac8"
+      "sha256": "f825df8bb16ed1640a843107891d8b38e4e0fcc9e7b30ff6162cddb0161b383c"
+    },
+    {
+      "path": "sdk/cli/probe.mjs",
+      "source": "sdk/cli/probe.mjs",
+      "size": 376,
+      "mode": 420,
+      "sha256": "b0c821c9c41ecc2b3b7215fa9af7340f475f1c6f723a732eb6386afb5ef4847f"
     },
     {
       "path": "sdk/cli/registry.mjs",
       "source": "sdk/cli/registry.mjs",
-      "size": 12077,
+      "size": 16799,
       "mode": 420,
-      "sha256": "6c9f9f06238f1bca0b5f9d9f6056a31c7aa9da8a987dc257a514e167c4703f0c"
+      "sha256": "2f716162a13b1a791add95f0499ba188f8f164fb6ffdb30712242eec5225b873"
+    },
+    {
+      "path": "sdk/cli/status.mjs",
+      "source": "sdk/cli/status.mjs",
+      "size": 4326,
+      "mode": 420,
+      "sha256": "8051b92a0f97b84ea11d3c612f62de8b4fca55edf37c2b6cab03efc4410d87c8"
+    },
+    {
+      "path": "sdk/cli/text.mjs",
+      "source": "sdk/cli/text.mjs",
+      "size": 1815,
+      "mode": 420,
+      "sha256": "19ef38181966a5a76f7a37e9f67e0b9fb657ea434c28177efb98efeabc3e2eac"
     },
     {
       "path": "sdk/cli/transport.mjs",
       "source": "sdk/cli/transport.mjs",
-      "size": 1331,
+      "size": 1376,
       "mode": 420,
-      "sha256": "c395bb178353270be256eadf35f0804ee1d1ce1a5a0dca2b4ef0ffe9ec89853b"
+      "sha256": "e90f18575dc6bb20390c0f441ccdc50ced8e61b9eed22208807cd10c41a9c753"
     },
     {
       "path": "sdk/codexExec.mjs",
@@ -1075,9 +1131,9 @@
     {
       "path": "sdk/onboardingCli.js",
       "source": "sdk/onboardingCli.js",
-      "size": 27624,
+      "size": 26947,
       "mode": 420,
-      "sha256": "e0a0566bfa0197afbd72340f2b4b6764ee985f23a708357c26a0e6fdfffd0adb"
+      "sha256": "5ec8876336dd89c45518cfa89423ade924b15d3f2e457850e362146c66fe269d"
     },
     {
       "path": "sdk/osuite.d.ts",
@@ -1103,9 +1159,9 @@
     {
       "path": "sdk/projectHooks.js",
       "source": "sdk/projectHooks.js",
-      "size": 58533,
+      "size": 58890,
       "mode": 420,
-      "sha256": "bb06b88e96b05adff413bab777350befe893ed9982b9d6ad9947e5e0d905aa7d"
+      "sha256": "dc2b31818de71f6c38ea7ee0d27faea75c4f287c3a97a88431688c1dac6b75ee"
     },
     {
       "path": "sdk/receipt-crypto.mjs",

@@ -49,7 +49,8 @@ export function parse(argv) {
       helpPrefix = help = true;
       continue;
     }
-    if (helpPrefix && !words.length && Object.hasOwn(topics, token)) {
+    if (helpPrefix && !words.length && Object.hasOwn(topics, token)
+        && (!paths.has(token) || tokens.slice(i + 1).every(t => t.startsWith('-')))) {
       topic = token;
       continue;
     }
@@ -79,9 +80,9 @@ export function parse(argv) {
     const forwarded = !globals.includes(spec) || (name === 'json' && entry?.path === 'codex exec');
     if (type === 'fields') {
       if (value === undefined && next && /^[\w.,-]+$/.test(next) && !next.startsWith('-')
-          && !paths.has([...words, next].join(' ')) && !Object.hasOwn(topics, next)
-          && (entry || next.includes(',') || paths.has(tokens[i + 2]))) {
-        const needsArgument = entry && / <(actionId|id|path|runtime)>| PROMPT| "git /.test(entry.usage) && !args._.length;
+          && !paths.has([...words, next].join(' ')) && !(helpPrefix && Object.hasOwn(topics, next))
+          && (entry || helpPrefix || next.includes(',') || paths.has(tokens[i + 2]))) {
+        const needsArgument = (entry?.positional || entry?.path === 'receipts verify') && !args._.length;
         if (!needsArgument || next.includes(',') || tokens[i + 2] && !tokens[i + 2].startsWith('-')) value = tokens[++i];
       }
       if (value !== undefined && !/^[\w.-]+(,[\w.-]+)*$/.test(value)) throw usage('Use --json or --json field,field.');
@@ -92,13 +93,14 @@ export function parse(argv) {
     } else {
       if (value === undefined && next && !next.startsWith('-')) value = tokens[++i];
       // Offline verification owns the format-specific validation and exit codes.
-      if (!value && !help && !['receipt', 'checkpoint'].includes(entry?.handler)) throw usage(`Expected a value for ${key}.`);
+      if (!value && !help && (globals.includes(spec) || entry?.path === 'receipts get' || !['receipts', 'checkpoint'].includes(entry?.handler))) throw usage(`Expected a value for ${key}.`);
       if (type === 'integer' && !help && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
         throw usage(`Expected a non-negative integer for ${key}.`);
       }
     }
     if (forwarded) {
-      if (type === 'boolean' || type === 'fields') raw.push(token);
+      if (type === 'fields') raw.push('--json');
+      else if (type === 'boolean') raw.push(token);
       else if (value === undefined) raw.push(key);
       else raw.push('--' + name, value);
     }
@@ -108,10 +110,10 @@ export function parse(argv) {
   }
   if (end >= 0) raw.push('--', ...tail);
   args._.push(...tail);
+  if (opts.help) help = true;
   const [command, ...sub] = entry?.path.split(' ') || [];
   if (entry?.handler === 'codex' && opts.json && !raw.includes('--json')) {
     raw.splice(Number(['--strict', '--osuite-observe'].includes(raw[0])), 0, '--json');
   }
   return { command, entry, opts, args, sub, raw, help, topic };
 }
-

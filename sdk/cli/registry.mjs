@@ -7,7 +7,7 @@ export const globals = [
   bool('help', 'Show command help.', 'h'),
   option('json', 'fields', 'Print JSON, optionally selecting comma-separated fields.'),
   value('project', 'Run from this project directory.', '.', 'C'),
-  value('base-url', 'Studio URL (provider URL for external configure).'),
+  value('base-url', 'Studio URL. For external configure this sets the provider URL.'),
   bool('no-input', 'Disable prompts, animation and color.'),
   bool('no-browser', 'Print the handoff link without opening it.'),
   bool('no-color', 'Disable ANSI colors. Also respects NO_COLOR.'),
@@ -25,19 +25,33 @@ const provider = value('provider', 'Verifier provider ID.', 'babyblue_invinoveri
 const controlled = bool('controlled-transfers', 'Use only controlled transfers on Node 24.');
 const page = [number('limit', 'Maximum results.', 20), number('offset', 'Skip results.', 0)];
 const reason = [value('reason', 'Reason for the decision.'), value('reasoning', 'Alias for --reason.')];
+const out = value('output', 'Write a new file instead of printing the payload.', null, 'o');
+const since = value('since', 'ISO date or duration such as 1h or 7d.');
+const agent = value('agent', 'Filter by agent ID.');
+const evaluator = value('evaluator', 'Studio evaluator ID.');
 const flags = {
+  'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
+  'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
+  'approvals approve': reason, 'approvals deny': reason,
+  'approvals list': page, 'approvals show': [],
+  'receipts get': [out],
+  'logs tail': [agent, value('type', 'Filter by SSE event type.')],
+  'logs export': [since, value('until', 'ISO date or duration.'), value('format', 'csv or json.', 'csv'), out],
+  'policies test': [evaluator],
+  'policies simulate': [value('policy-type', 'Policy type.'), value('rules', 'Rules as a JSON object.'), number('days', 'History window.', 7), evaluator],
+  api: [value('method', 'GET or HEAD.', 'GET', 'X'), option('query', 'repeat', 'Append a k=v query parameter.', [], 'f')],
   login: [value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
     bool('yes', 'Accept eligible local changes.'), timeout, bool('test', 'Record a test decision.'), bool('no-test', 'Skip the test.')],
   demo: [timeout],
   doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.')],
   mcp: [controlled],
   try: [number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
-  approvals: page, approve: reason, deny: reason,
+  approvals: page,
   'adapter init': [value('name', 'Name of the adapter.', 'enterprise-runtime'), force],
-  'receipt emit': [value('out', 'New directory.'), value('signature', 'hybrid, ed25519 or ml-dsa-65.', 'hybrid'),
+  'receipts emit': [value('out', 'New directory.'), value('signature', 'hybrid, ed25519 or ml-dsa-65.', 'hybrid'),
     value('synthetic', 'Use the refund fixture.'), ...files('input signing-keys evidence-map')],
-  'receipt sample': [value('out', 'New directory.')],
-  'receipt verify': [value('format', 'ambit-receipt-v1, osuite, file-sha256 or cava.receipt.v1.'),
+  'receipts sample': [value('out', 'New directory.')],
+  'receipts verify': [value('format', 'ambit-receipt-v1, osuite, file-sha256 or cava.receipt.v1.'),
     ...files('file keys trust evidence-map'), digest, hybrid],
   'checkpoint verify': [...files('bundles checkpoint keys witness-key scope'), hybrid],
   'checkpoint verify-cohort': [...files('bundles checkpoint keys scope'), hybrid],
@@ -54,10 +68,18 @@ const flags = {
     value('model', 'Codex model.'), value('sandbox', 'read-only or workspace-write.')],
 };
 const examples = {
-  help: 'help doctor', explain: 'explain "git status"', review: 'review act_123', approve: 'approve act_123', deny: 'deny act_123',
+  'decisions list': 'decisions list --since 1h --json id,verdict,agent,summary',
+  'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
+  'approvals approve': 'approvals approve act_123 --reason "release window"', 'approvals deny': 'approvals deny act_123',
+  'approvals show': 'approvals show act_123', 'receipts get': 'receipts get act_123 -o receipt.json',
+  'policies show': 'policies show pol_123', 'policies simulate': `policies simulate --policy-type risk_threshold --rules '{"threshold":70}'`,
+  'agents show': 'agents show codex', 'runtimes show': 'runtimes show codex', 'runtimes posture get': 'runtimes posture get codex',
+  'logs export': 'logs export --since 7d --format csv', 'logs tail': 'logs tail --json',
+  api: 'api /api/actions --query limit=5',
+  help: 'help doctor', explain: 'explain "git status"',
   'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
-  'receipt verify': 'receipt verify receipt.json --trust trust.json', 'receipt emit': 'receipt emit --out samples --synthetic refund',
-  'receipt sample': 'receipt sample --out samples', 'external configure': 'external configure --dry-run',
+  'receipts verify': 'receipts verify receipt.json --trust trust.json', 'receipts emit': 'receipts emit --out samples --synthetic refund',
+  'receipts sample': 'receipts sample --out samples', 'external configure': 'external configure --dry-run',
 };
 
 
@@ -65,12 +87,17 @@ const examples = {
 export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
   const handler = path.split(' ')[0];
-  const connected = ['test', 'try', 'status', 'review', 'approve', 'deny', 'approvals', 'external'].includes(handler);
+  const connected = ['test', 'try', 'status', 'decisions', 'approvals', 'external', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
+    || path === 'receipts get' || path === 'codex exec' || path === 'mcp';
+  const positional = {
+    'decisions show': 'id', 'decisions trace': 'id', 'approvals show': 'actionId', 'approvals approve': 'actionId',
+    'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'agents show': 'id',
+    'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
+  }[path];
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
-  registry.push({ path, aliases, summary, usage: `osuite ${path} ${usage}`.trim(),
+  registry.push({ path, aliases, summary, ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
     flags: [...globals, ...(flags[path] || flags[handler] || [])], auth: connected ? 'project credentials' : 'none',
     supportsJson: true, examples: [`osuite ${example}`], handler });
-
 }
 
 add('completion', 'Generate shell completion scripts.', '<shell>');
@@ -85,10 +112,37 @@ add('mcp', 'Serve controlled transfer tools over stdio on Node 24.', '--controll
 add('try', 'Rehearse a fixed terminal acknowledgement.', '[--timeout-ms N]');
 add('status', 'Inspect the project connection to Studio.');
 add('explain', 'Preview how CAVA interprets a command.', '"git push origin main"');
-add('approvals', 'List pending approvals.', '[--limit N] [--offset N]');
-add('review', 'Render a decision review card.', '<actionId>');
-add('approve', 'Request approval subject to Studio authorization.', '<actionId> [--reason TEXT]');
-add('deny', 'Deny an action subject to Studio authorization.', '<actionId> [--reason TEXT]');
+add('decisions', 'Browse recorded decisions.', '<command>');
+add('decisions list', 'List recent decisions.', '[--status STATUS] [--agent ID] [--since TIME] [--limit N] [--offset N]');
+add('decisions show', 'Inspect a decision.', '<id>');
+add('decisions trace', 'Read the action trace.', '<id>');
+add('approvals', 'List pending approvals or select a review operation.', '[command]');
+add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
+add('approvals show', 'Render a decision review card.', '<actionId>', ['review']);
+add('approvals watch', 'Poll pending approvals and print changes.', '[--interval SECONDS]');
+add('approvals approve', 'Request approval subject to Studio authorization.', '<actionId> [--reason TEXT]', ['approve']);
+add('approvals deny', 'Deny an action subject to Studio authorization.', '<actionId> [--reason TEXT]', ['deny']);
+add('logs', 'Read workspace activity.', '<command>');
+add('logs tail', 'Stream Studio events and resume after disconnects.', '[--agent ID] [--type EVENT]');
+add('logs export', 'Export recent activity within the Studio export window.', '[--since TIME] [--until TIME] [--format csv|json] [-o FILE]');
+add('policies', 'Read, test and simulate policies.', '<command>');
+add('policies list', 'List workspace policies.');
+add('policies show', 'Inspect one policy.', '<id>');
+add('policies test', 'Run Studio tests against active policies. Studio records the test run.', '[--evaluator ID]');
+add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
+add('agents', 'Inspect workspace agents.', '<command>');
+add('agents list', 'List workspace agents.');
+add('agents show', 'Inspect an agent.', '<id>');
+add('agents identities', 'Inspect registered agent identities.', 'list');
+add('agents identities list', 'List identities with a workspace admin key.');
+add('runtimes', 'Read runtime and posture information.', '<command>');
+add('runtimes list', 'List runtime adapters.');
+add('runtimes show', 'Inspect a runtime.', '<runtime>');
+add('runtimes posture', 'Read Studio governance posture.', 'get <runtime>');
+add('runtimes posture get', 'Read posture for this project agent.', '<runtime>');
+add('keys', 'Inspect workspace key metadata.', 'list');
+add('keys list', 'List key metadata without secrets.');
+add('api', 'Read a Studio API path. Only GET and HEAD are available.', '<path> [--method GET|HEAD] [--query k=v]');
 add('adapters', 'Inspect runtime coverage.', '[status|coverage]', ['coverage']);
 add('adapters status', 'List runtime coverage tiers.', '', ['coverage status']);
 add('adapters coverage', 'Show workspace coverage links.', '', ['coverage coverage']);
@@ -96,10 +150,11 @@ add('adapter', 'Work with enterprise adapter mappings.', '<command>');
 add('adapter init', 'Create an enterprise adapter mapping.', '[name] [--force]');
 add('adapter test', 'Validate an adapter mapping.', '[file]');
 add('adapter deploy', 'Validate a mapping and show registration instructions.', '[file]');
-add('receipt', 'Issue or verify receipts offline.', '<command>');
-add('receipt emit', 'Issue a receipt from synthetic or signed claims.', '--out DIR (--synthetic refund | --input FILE --signing-keys FILE)');
-add('receipt sample', 'Write sample receipts and public trust data.', '--out DIR');
-add('receipt verify', 'Verify a receipt locally.', 'FILE [--format FORMAT] [--trust FILE] or --file FILE [--keys FILE]');
+add('receipts', 'Get receipts online or issue and verify offline.', '<command>', ['receipt']);
+add('receipts get', 'Downloading counts against the workspace receipt quota. Verify basic receipts with --file and a trusted --digest.', '<actionId> [-o FILE]', ['receipt get']);
+add('receipts emit', 'Issue a receipt from synthetic or signed claims.', '--out DIR (--synthetic refund | --input FILE --signing-keys FILE)', ['receipt emit']);
+add('receipts sample', 'Write sample receipts and public trust data.', '--out DIR', ['receipt sample']);
+add('receipts verify', 'Verify a receipt locally.', 'FILE [--format FORMAT] [--trust FILE] or --file FILE [--keys FILE]', ['receipt verify']);
 add('checkpoint', 'Witness or verify checkpoints offline.', '<command>');
 add('checkpoint witness', 'Countersign a candidate checkpoint.', '--bundles FILE --candidate FILE --checkpoint-key FILE --scope FILE --witness-key FILE --out FILE');
 add('checkpoint verify', 'Verify a checkpoint and witness.', '--bundles FILE --checkpoint FILE --keys FILE --witness-key FILE');
@@ -171,4 +226,3 @@ export function helpText(entry, version) {
   if (!entry) lines.push('', 'Run "osuite help <command>" for usage.');
   return lines.join('\n');
 }
-

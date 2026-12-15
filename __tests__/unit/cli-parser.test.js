@@ -40,4 +40,3 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {
     expect(result.status, result.stderr).toBe(0);
   });
 }
-
