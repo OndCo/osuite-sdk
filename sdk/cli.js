@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { helpText, resolvePath } from './cli/registry.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -177,7 +178,7 @@ const CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(process.argv[2])
   && process.argv.slice(3).some(value => /^--(?:controlled-transfers|require-controlled-transfers)(?:=|$)/.test(value));
 const NATIVE_RUNTIME_DOCTOR = process.argv[2] === 'doctor'
   && process.argv.slice(3).some(value => /^--runtime(?:=|$)/.test(value));
-if (!['checkpoint', 'receipt'].includes(process.argv[2])) loadProjectEnvironment();
+
 
 function envValue(name, fallback) {
   return process.env[name] || process.env[fallback] || '';
@@ -765,57 +766,6 @@ async function verifyProjectHooks(runtimes) {
     checks.push({ installation, ...check });
   }
   return checks;
-}
-
-function banner() {
-  return [
-    c('OSUITE', `${ANSI.bold}${ANSI.cyan}`),
-    c('Governed action layer for AI agents', ANSI.bold),
-    c('PCAA authority  |  CAVA action understanding  |  Decision V2 review', ANSI.dim),
-  ].join('\n');
-}
-
-function printHelp() {
-  write(banner());
-  write('');
-  write(c(`OSuite CLI v${pkg.version}`, ANSI.dim));
-  write('');
-  write(c('Useful commands', ANSI.bold));
-  write('  osuite login [--no-browser]           Connect this project and configure detected runtimes');
-  write('  osuite test                          Record a test decision in the connected workspace');
-  write('  osuite demo [--base-url URL]          Record a labeled sample in a loopback Demo Studio');
-  write('  osuite doctor                         Check connection, then run the project hook with a sample call');
-  write('  osuite doctor --runtime sdk|mcp        Check only that native connection; never run project hooks');
-  write('  osuite doctor --controlled-transfers  Read strict profile capabilities only (Node 24; --runtime sdk|mcp)');
-  write('                --require-controlled-transfers is an alias; this does not certify deployment qualification');
-  write('  osuite mcp --controlled-transfers     Three controlled-ledger tools over bounded NDJSON stdio (Node 24)');
-  write('  osuite try                            Review one fixed, harmless terminal acknowledgement');
-  write('  osuite status                         Ping Studio and show current workspace connection');
-  write('  osuite explain "git push origin main" Explain how CAVA/Decision V2 will read a command');
-  write('  osuite approvals --limit 20           Show pending approval inbox');
-  write('  osuite review <actionId>              Render the decision review card');
-  write('  osuite approve <actionId>             Approve from the CLI where the workspace allows it;');
-  write('                                        otherwise prints the Studio link to approve it');
-  write('  osuite deny <actionId> --reason "Outside change window"');
-  write('  osuite adapters [status|coverage]       Explain Runtime Coverage tiers and next steps');
-  write('  osuite adapter init <name>             Scaffold an enterprise custom adapter mapping');
-  write('  osuite adapter test <file>             Validate an enterprise custom adapter mapping');
-  write('  osuite receipt emit|sample|verify      Issue, generate examples or verify receipts offline');
-  write('  osuite checkpoint witness|verify      Countersign or verify a native checkpoint offline');
-  write('  osuite external status                Show external verifier network setup and usage');
-  write('  osuite external configure --provider babyblue_invinoveritas --mode shadow --api-key <key> --expected-source-class independent_mediator');
-  write('  osuite connect [auto|codex|claude|cursor|sdk|mcp]  Detect runtime and start browser handoff');
-  write('                                        --no-browser prints the link instead of opening it');
-  write('  osuite connect mcp --migrate-legacy       Move legacy MCP state locally; no enrollment or ACK');
-  write('  osuite codex exec PROMPT                 Check native hook trust before running Codex');
-  write('  osuite init [sdk|codex|claude|cursor|mcp]    Prepare a runtime lane');
-  write('');
-  write(c('Environment', ANSI.bold));
-  write('  OSUITE_BASE_URL     Studio URL, for example https://studio.osuite.ai');
-  write('  OSUITE_API_KEY      Workspace or admin API key');
-  write('  OSUITE_AGENT_ID     Optional actor label for CLI actions');
-  write('');
-  write(c('Old DASHCLAW_* environment names are still accepted for compatibility.', ANSI.dim));
 }
 
 function printRuntimeCoverage(args = {}) {
@@ -1886,11 +1836,18 @@ function migrateLegacyMcp(args) {
 }
 
 async function main() {
-  const { command, args } = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const beforeEnd = argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length);
+  const help = argv[0] === 'help' || beforeEnd.some(token => ['--help', '-h'].includes(token));
+  const tokens = argv.slice(Number(argv[0] === 'help'));
+  const words = tokens.slice(0, tokens.findIndex(t => t.startsWith('-')) < 0 ? tokens.length : tokens.findIndex(t => t.startsWith('-')));
+  const entry = resolvePath(words);
+  if (help) return write(helpText(entry, pkg.version));
+  const { command, args } = parseArgs(argv);
+  if (!['checkpoint', 'receipt'].includes(command)) loadProjectEnvironment();
 
   if (command === 'codex') return managedCodexExec(process.argv.slice(3));
   if (!command) return onboardingWelcome();
-  if (['help', '--help', '-h'].includes(command)) return printHelp();
   if (['version', '--version', '-v'].includes(command)) return write(pkg.version);
   if (command === 'receipt') {
     const { runReceiptCommand } = await import('./receiptCli.mjs');
@@ -1944,7 +1901,6 @@ async function main() {
   if (command === 'connect') return connect(args._[0] || 'auto', args);
   if (command === 'init') return init(args._[0] || 'generic', args);
   if (['login', 'test', 'demo'].includes(command)) {
-    if (args.help || args._.includes('-h')) return printHelp();
     const sample = command === 'demo';
     const deps = { startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
       parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
@@ -1963,10 +1919,8 @@ async function main() {
     return;
   }
 
-  write(`Unknown command: ${command}`);
-  write('');
-  printHelp();
-  process.exit(1);
+  resolvePath([command]);
+  throw Object.assign(new Error('Usage: osuite mcp --controlled-transfers'), { exit: 2 });
 }
 
 main().catch((error) => {
@@ -1974,5 +1928,5 @@ main().catch((error) => {
     ? /^[A-Z][A-Z0-9_]{0,63}$/.test(error?.code) ? `Matoi ${error.code}` : 'Matoi CONTROLLED_TRANSFER_COMMAND_FAILED'
     : error?.message || String(error);
   process.stderr.write(`${message}\n`);
-  process.exit(1);
+  process.exit(error.exit || 1);
 });

@@ -39,6 +39,7 @@
   },
   "files": [
     "cli.js",
+    "cli/",
     "checkpointCli.mjs",
     "onboardingCli.js",
     "credentials.js",

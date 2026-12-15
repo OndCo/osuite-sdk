@@ -65,6 +65,20 @@
       "sha256": "ee88995906e4628aaf66519ae487979c5baf05cadd3e37faeeeda6136e3e7d9f"
     },
     {
+      "path": "__tests__/fixtures/cli-deny.cjs",
+      "source": "__tests__/fixtures/cli-deny.cjs",
+      "size": 340,
+      "mode": 420,
+      "sha256": "3b13fe440aff85853cd3eff844249d1e81ecc2d1c0476cae2f4b780b2294287b"
+    },
+    {
+      "path": "__tests__/unit/cli-help.test.js",
+      "source": "__tests__/unit/cli-help.test.js",
+      "size": 2656,
+      "mode": 420,
+      "sha256": "cb2853ec759ae050a997a5c7743e91ded98595f3e9f5594f35fb14acaf8c5e2d"
+    },
+    {
       "path": "__tests__/unit/matoi-cli.test.js",
       "source": "__tests__/unit/matoi-cli.test.js",
       "size": 20724,
@@ -557,9 +571,16 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 94486,
+      "size": 91279,
       "mode": 493,
-      "sha256": "cba3e2622ab687da1b12766ee6bc3ca84de1eac8f15ea4eaec37b4886747690d"
+      "sha256": "27fc19a2e71f96e162681b49778d4d81c4fb9870a4472dbf9cb2b4117f849e20"
+    },
+    {
+      "path": "sdk/cli/registry.mjs",
+      "source": "sdk/cli/registry.mjs",
+      "size": 6071,
+      "mode": 420,
+      "sha256": "7322d99718a4e4fe9be6b1b7ea2ef746b7d384f48da5bd158dcf6cd916996efe"
     },
     {
       "path": "sdk/codexExec.mjs",
@@ -1033,9 +1054,9 @@
     {
       "path": "sdk/package.json",
       "source": "sdk/package.json",
-      "size": 2450,
+      "size": 2462,
       "mode": 420,
-      "sha256": "f3b696ea204d316b53364a5c891350f6433895ab8d1a01b915553f7625d76b4b"
+      "sha256": "400bf2b266f131d69ebda278c72aa008bfda15a96af01eab1d2838b4dd9dbfab"
     },
     {
       "path": "sdk/projectHooks.js",
