@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { usage } from './errors.mjs';
+import { redactTokens, usage } from './errors.mjs';
 import { when, writeFile } from './api.mjs';
 
 function decision(action) {
@@ -61,12 +61,13 @@ export async function receipt(client, args, io, opts) {
   const data = payload.receipt ?? payload;
   const digest = payload.integrity_reference?.digest;
   const bytes = JSON.stringify(data, null, 2) + '\n';
+  if (redactTokens(bytes) !== bytes) throw new Error('Refusing a receipt containing a personal credential.');
   if (args.output) {
     writeFile(args.output, bytes);
     return io.data({ file: args.output, digest, quota },
       `Saved ${args.output}\n${quota}${digest ? `\nStudio digest  ${digest}` : ''}\nVerify with osuite receipts verify --file ${args.output} --digest <trusted-sha256>`);
   }
   if (opts.json) return io.data({ receipt: data, digest, quota });
-  process.stderr.write(quota + (digest ? `\nStudio digest  ${digest}` : '') + '\n');
+  process.stderr.write(redactTokens(quota + (digest ? `\nStudio digest  ${digest}` : '')) + '\n');
   process.stdout.write(bytes);
 }

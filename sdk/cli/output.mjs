@@ -1,4 +1,4 @@
-import { usage } from './errors.mjs';
+import { redactTokens, usage } from './errors.mjs';
 
 export function selectFields(data, selection) {
   if (typeof selection !== 'string') return data;
@@ -12,7 +12,7 @@ export function selectFields(data, selection) {
 export function output(opts) {
   const lines = [];
   let sent = false;
-  const print = value => process.stdout.write(String(value) + '\n');
+  const print = value => process.stdout.write(redactTokens(value) + '\n');
   return {
     data(value, text) {
       sent = true;
@@ -20,7 +20,7 @@ export function output(opts) {
         : text ?? (typeof value === 'string' ? value : JSON.stringify(value, null, 2)));
     },
     progress(line = '') {
-      if (!opts.quiet && !opts.json) process.stderr.write(line + '\n');
+      if (!opts.quiet && !opts.json) process.stderr.write(redactTokens(line) + '\n');
     },
     // Existing offline and presentation handlers already produce a complete report.
     line(line = '') {

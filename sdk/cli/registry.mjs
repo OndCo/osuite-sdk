@@ -99,10 +99,6 @@ export const sections = {
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp try explain demo completion help version',
 };
-const personalOnly = new Set([
-  'approvals deny', 'agents identities list', 'agents identities revoke', 'runtimes posture set',
-  'keys list', 'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
-]);
 export const management = new Set([
   'approvals deny', 'approvals approve', 'agents identities revoke', 'runtimes posture set',
   'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
@@ -110,7 +106,8 @@ export const management = new Set([
 ]);
 
 function identity(path, handler) {
-  if (['auth', 'workspace'].includes(handler) || personalOnly.has(path) || path.startsWith('policies export-preapprovals')) return 'personal';
+  if (['auth', 'workspace'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
+      || (management.has(path) && path !== 'approvals approve')) return 'personal';
   if (['status', 'doctor'].includes(handler)) return 'both';
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
       || ['receipts get', 'external', 'external status', 'external providers'].includes(path)) return 'personal or project';
@@ -191,7 +188,7 @@ add('runtimes', 'Read runtime and posture information.', '<command>');
 add('runtimes list', 'List runtime adapters.');
 add('runtimes show', 'Inspect a runtime.', '<runtime>');
 add('runtimes posture', 'Inspect or tighten Studio governance posture.', '<command>');
-add('runtimes posture get', 'Read posture for this project agent.', '<runtime>');
+add('runtimes posture get', 'Read workspace or project agent posture.', '<runtime>');
 add('runtimes posture set', 'Show the proposed posture and ask Studio to apply it.', '<runtime> <observe|enforce|strict> [--on-guard-unavailable block]');
 add('keys', 'Manage workspace API keys.', '<command>');
 add('keys revoke', 'Revoke one API key.', '<id>');

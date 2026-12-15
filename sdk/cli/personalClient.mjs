@@ -131,7 +131,8 @@ export async function personalClient(opts) {
     const url = new URL(path, baseUrl);
     if (url.origin !== baseUrl || !url.pathname.startsWith('/api/')) throw usage('Use a relative Studio API path.');
     if (!directory) workspaceId(workspace);
-    if (Date.now() >= pair.expires) pair = await rotate(pair);
+    const refreshed = Date.now() >= pair.expires;
+    if (refreshed) pair = await rotate(pair);
     for (let attempt = 0; ; attempt++) {
       const used = pair;
       const headers = { Authorization: 'Bearer ' + used.access };
@@ -143,8 +144,17 @@ export async function personalClient(opts) {
       const res = await fetch(url, { method: options.method, headers, body: options.body, redirect: 'error',
         signal: options.signal ?? AbortSignal.timeout(15000) });
       if (res.ok) return res;
-      const error = await failure(res);
-      if (res.status === 401 && error.code === 'CLI_TOKEN_EXPIRED' && !attempt) {
+      let error = await failure(res);
+      // HEAD has no error body. Only /me with the same access token can
+      // distinguish an expired access token from a revoked session.
+      if (options.method === 'HEAD' && res.status === 401) {
+        const probe = await fetch(baseUrl + '/api/cli/auth/me', {
+          headers: { Authorization: headers.Authorization }, redirect: 'error', signal: AbortSignal.timeout(15000),
+        });
+        if (probe.status === 401) error = await failure(probe);
+        else await probe.body?.cancel();
+      }
+      if (res.status === 401 && error.code === 'CLI_TOKEN_EXPIRED' && !refreshed && !attempt) {
         pair = await rotate(used);
         continue;
       }

@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { topics } from '../../sdk/cli/parser.mjs';
 import { paths } from '../../sdk/cli/registry.mjs';
 
 const original = [
@@ -40,6 +41,12 @@ it('keeps all original and registered help paths offline and read-only', { timeo
         if (name !== 'help' && !name.startsWith('-')) expect(result.stdout).toContain(paths.get(name).path);
         expect(snapshot(root)).toEqual(before);
       }
+    }
+    for (const topic of Object.keys(topics)) {
+      const result = run(root, ['help', topic, '--json']);
+      expect([result.status, result.stderr], topic).toEqual([0, '']);
+      expect(JSON.parse(result.stdout).topic).toBe(topic);
+      expect(snapshot(root)).toEqual(before);
     }
     for (const args of [['doctro'], ['adapter', 'tset'], ['help', 'connect', 'codx']]) {
       const result = run(root, args);

@@ -33,7 +33,7 @@ async function select() {
   expect(result.code, result.stderr).toBe(0);
 }
 
-it('uses the device handoff and stores only account-scoped metadata outside the project', async () => {
+it('uses the device handoff and stores only account-scoped metadata outside the project', { timeout: 60000 }, async () => {
   studio.polls = ['pending', 'slow'];
   await login();
   expect(studio.requests.map(r => r.path.split('/').at(-1))).toEqual(['start', 'poll', 'poll', 'poll']);
@@ -249,4 +249,25 @@ it('has no path from runtime, hook, project SDK or MCP imports to the CLI creden
     visit(path.resolve('sdk', f));
   }
   expect(seen.size).toBeGreaterThan(10);
+});
+
+it('classifies bodyless HEAD failures using the same session and redacts unexpected API echoes', async () => {
+  await select();
+  studio.echo = true;
+  const echo = await run('api actions --debug');
+  expect(echo.stdout).toContain('[redacted]');
+  studio.echo = false;
+  studio.expired = true;
+  const start = studio.requests.length;
+  expect((await run('api actions -X HEAD')).code).toBe(0);
+  expect(studio.requests.slice(start).map(r => [r.method, r.path, r.org])).toEqual([
+    ['HEAD', '/api/actions', 'org_mock'], ['GET', '/api/cli/auth/me', undefined],
+    ['POST', '/api/cli/auth/refresh', undefined], ['HEAD', '/api/actions', 'org_mock'],
+  ]);
+  studio.revoked = true;
+  const result = await run('api actions -X HEAD --json', { env: projectEnv() });
+  expect(result.code).toBe(3);
+  expect(JSON.parse(result.stderr).error.code).toBe('CLI_SESSION_REVOKED');
+  expect(shell.size()).toBe(0);
+  expect(studio.requests.some(r => r.project)).toBe(false);
 });

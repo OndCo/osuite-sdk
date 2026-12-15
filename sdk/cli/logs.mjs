@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { http, when, writeFile } from './api.mjs';
-import { isRevoked, revoked, usage } from './errors.mjs';
+import { isRevoked, redactTokens, revoked, usage } from './errors.mjs';
 
 async function* events(body) {
   const decoder = new TextDecoder();
@@ -95,6 +95,7 @@ export async function exportLogs(client, args, io, opts) {
     });
     text = format === 'csv' ? csv(rows) : JSON.stringify(rows, null, 2);
   }
+  text = redactTokens(text);
   if (args.output) {
     writeFile(args.output, text);
     return io.data({ file: args.output, format }, `Saved ${args.output}`);

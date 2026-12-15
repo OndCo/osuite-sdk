@@ -55,13 +55,13 @@ export async function mockStudio() {
         device = secret('dc');
         const uri = state.url + '/cli/login';
         return send({ device_code: device, user_code: 'OS-K7QP2M', verification_uri: uri,
-          verification_uri_complete: state.link || uri + '#code=OS-K7QP2M', expires_in: 600, interval: 1 }, 201);
+          verification_uri_complete: state.link || uri + '#code=OS-K7QP2M', expires_in: 600, interval: 2 }, 201);
       }
       if (path.endsWith('/poll')) {
         if (!device || !exact('device_code') || device !== body.device_code) return fail('EXPIRED_TOKEN', 410);
         switch (state.polls.shift()) {
-          case 'pending': return send({ status: 'pending', interval: 1 }, 202);
-          case 'slow': return fail('SLOW_DOWN', 429, { interval: 1 });
+          case 'pending': return send({ status: 'pending', interval: 2 }, 202);
+          case 'slow': return fail('SLOW_DOWN', 429, { interval: 2 });
           case 'deny': return fail('ACCESS_DENIED', 403);
           case 'expired': return fail('EXPIRED_TOKEN', 410);
         }
@@ -93,6 +93,7 @@ export async function mockStudio() {
       if (path === '/api/cli/auth/me') return send({ user: state.user, workspaces: state.workspaces, session });
       if (!org) return fail('WORKSPACE_REQUIRED', 400);
       if (!state.workspaces.some(w => w.id === org)) return fail('WORKSPACE_FORBIDDEN', 403);
+      if (state.echo) return send({ unexpected: req.headers.authorization });
       if (state.forbid) return fail('FORBIDDEN', 403);
       if (state.redirect) return res.writeHead(307, { location: state.redirect }).end();
       const human = page => fail('HUMAN_IN_STUDIO_REQUIRED', 403, { studio_url: state.reviewLink || state.url + page });

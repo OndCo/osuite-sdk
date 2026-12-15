@@ -19,6 +19,10 @@ export const requiresHumanReview = code => code === 'HUMAN_APPROVER_REQUIRED' ||
 export const isRevoked = data => [data?.code, data?.error, data?.error?.code].includes('AGENT_IDENTITY_REVOKED');
 export const revoked = () => Object.assign(new Error("This project's agent identity was revoked in Studio (AGENT_IDENTITY_REVOKED)."), { code: 'AGENT_IDENTITY_REVOKED' });
 
+// Also protect terminal output when an upstream error or API unexpectedly
+// echoes a personal credential. Keep the public OS-XXXXXX handoff visible.
+export const redactTokens = value => String(value).replace(/osuite_cli_(?:at|rt|dc)_[\w-]+/g, '[redacted]');
+
 export function reportError(error, json) {
   const status = error.status;
   const fallback = ({ 401: 'UNAUTHORIZED', 403: 'FORBIDDEN', 404: 'NOT_FOUND' })[status]
@@ -33,5 +37,5 @@ export function reportError(error, json) {
     AGENT_IDENTITY_REVOKED: 4, HUMAN_APPROVER_REQUIRED: 5, POLICY_BLOCKED: 6, INTERRUPTED: 130 };
   process.exitCode = error.exit || exit[group] || 1;
   const extra = group === 'USAGE' ? '' : `\n${detail.hint}${detail.next.length && group !== 'AGENT_IDENTITY_REVOKED' ? `\nNext  ${detail.next.join(' · ')}` : ''}`;
-  process.stderr.write((json ? JSON.stringify({ error: detail }) : message + extra) + '\n');
+  process.stderr.write(redactTokens(json ? JSON.stringify({ error: detail }) : message + extra) + '\n');
 }
