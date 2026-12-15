@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { http, when, writeFile } from './api.mjs';
-import { revoked, usage } from './errors.mjs';
+import { isRevoked, revoked, usage } from './errors.mjs';
 
 async function* events(body) {
   const decoder = new TextDecoder();
@@ -45,7 +45,7 @@ export async function tail(client, args, io) {
       for await (const event of events(response.body)) {
         let row;
         try { row = JSON.parse(event.data); } catch { row = { message: event.data }; }
-        if (row?.code === 'AGENT_IDENTITY_REVOKED' || row?.error?.code === 'AGENT_IDENTITY_REVOKED') throw revoked();
+        if (isRevoked(row)) throw revoked();
         if (event.type === 'connected') {
           if (row?.replayError) throw new Error('Studio could not replay missed events.');
           continue;

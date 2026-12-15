@@ -50,11 +50,12 @@ const commands = [
 ];
 it.each(commands)('%s handles Studio responses, authorization failures, revocation and disconnects', async command => {
   const stream = ['logs tail', 'approvals watch'].includes(command);
-  for (const [failure, exit] of [[null, 0], [401, 3], [403, 4], [404, 1], ['revoked', 4], ['offline', 1]]) {
+  for (const [failure, exit] of [[null, 0], [401, 3], [403, 4], [404, 1], ['revoked', 4], ['revoked-ok', 4], ['offline', 1]]) {
     studio.requests.length = 0;
     studio.failure = failure;
     const r = await run([...command.split(' '), '--json'], { stopAfter: stream ? 1 : undefined });
-    const diagnosis = command === 'doctor' && failure && failure !== 'revoked';
+    const revoked = failure === 'revoked' || failure === 'revoked-ok';
+    const diagnosis = command === 'doctor' && failure && !revoked;
     expect(r.code, JSON.stringify({ failure, ...r })).toBe(diagnosis ? 1 : stream && !failure ? 130 : exit);
     expect(r.stdout + r.stderr).not.toMatch(/secret-marker|synthetic-project-key|PRIVATE KEY/);
     if (!failure || diagnosis) {
@@ -71,7 +72,7 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
       const { error } = JSON.parse(r.stderr);
       expect(error).toMatchObject({ message: expect.any(String), hint: expect.any(String), next: expect.any(Array) });
       if (failure === 403 && command.includes('identities')) expect(error.hint).toContain('needs a workspace admin key');
-      if (failure === 'revoked') {
+      if (revoked) {
         expect(error.code).toBe('AGENT_IDENTITY_REVOKED');
         expect(error.hint).toContain('osuite connect (needs confirmation in Studio)');
         expect(studio.requests).toHaveLength(1);
@@ -140,6 +141,8 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   const cmd = ['connect', runtime, '--base-url', studio.url, '--no-browser'];
   const first = await run(cmd, { connected: false });
   expect(first.code).toBe(4);
+  expect(first.stderr).toContain('AGENT_IDENTITY_REVOKED');
+  expect(first.stderr).toContain('osuite connect (needs confirmation in Studio)');
   expect(studio.requests.filter(r => r.path.endsWith('/poll'))).toHaveLength(1);
   expect(fs.existsSync(path.join(root, '.' + runtime, 'hooks'))).toBe(false);
   studio.failure = null;
@@ -165,7 +168,10 @@ it('handles revoked ACK and signed terminal test without a second attempt', asyn
   const login = ['login', '--base-url', studio.url, '--no-browser', '--test'];
   studio.failure = 'revoked';
   studio.failAt = '/ack';
-  expect((await run(login, { connected: false })).code).toBe(4);
+  const refused = await run(login, { connected: false });
+  expect(refused.code).toBe(4);
+  expect(refused.stderr).toContain('AGENT_IDENTITY_REVOKED');
+  expect(refused.stderr).toContain('osuite connect (needs confirmation in Studio)');
   expect(studio.requests.filter(r => r.path.endsWith('/ack'))).toHaveLength(1);
   studio.failure = null;
   const success = await run(login, { connected: false });
@@ -175,20 +181,44 @@ it('handles revoked ACK and signed terminal test without a second attempt', asyn
   studio.failAt = '/first-decision';
   const r = await run(['test', '--json'], { connected: false });
   expect(r.code).toBe(4);
-  expect(JSON.parse(r.stderr).error.code).toBe('AGENT_IDENTITY_REVOKED');
+  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'] });
 });
 
 
-it('propagates revocation from the inert child hook before the event lookup', async () => {
-  const bootstrap = await run(['connect', 'claude', '--base-url', studio.url, '--no-browser'], { connected: false });
-  expect(bootstrap.code, bootstrap.stderr + bootstrap.stdout).toBe(0);
+it.each([
+  ['claude', '/posture'], ['claude', '/guard'], ['codex', '/guard'], ['cursor', '/guard'], ['codex', '/actions'],
+])('propagates %s probe revocation at %s without further requests', async (runtime, endpoint) => {
+  const bootstrap = await run(['connect', runtime, '--base-url', studio.url, '--no-browser'], { connected: false });
+  expect(bootstrap.code, bootstrap.stderr + bootstrap.stdout).toBe(runtime === 'cursor' ? 1 : 0);
   studio.failure = 'revoked';
-  studio.failAt = '/posture';
+  studio.failAt = endpoint;
   studio.requests.length = 0;
   const result = await run(['doctor', '--json'], { connected: false });
   expect(result.code, result.stdout + result.stderr).toBe(4);
-  expect(JSON.parse(result.stderr).error.code).toBe('AGENT_IDENTITY_REVOKED');
-  expect(studio.requests.map(item => item.path)).toEqual(['/api/health', '/api/runtimes/claude_code_hooks/posture']);
+  expect(JSON.parse(result.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'],
+    hint: expect.stringContaining('needs confirmation in Studio') });
+  expect(studio.requests.filter(item => item.path.endsWith(endpoint))).toHaveLength(1);
+  expect(studio.requests.at(-1).path.endsWith(endpoint)).toBe(true);
+  if (endpoint === '/posture') expect(studio.requests.map(item => item.path)).toEqual(['/api/health', '/api/runtimes/claude_code_hooks/posture']);
+  if (runtime === 'cursor') expect(studio.requests.at(-1).body.hook_observation.local_mode).toBe('observe');
+});
+
+it('reports HTTP 200 Guard refusals in plain output', async () => {
+  studio.failure = 'revoked';
+  const response = await run(['api', '/api/guard']);
+  expect(response.code).toBe(4);
+  expect(response.stdout).toBe('');
+  expect(response.stderr).toContain('AGENT_IDENTITY_REVOKED');
+  expect(response.stderr).toContain('osuite connect (needs confirmation in Studio)');
+  expect(studio.requests.map(item => item.path)).toEqual(['/api/guard']);
+});
+
+it('stops on revocation before filtering or reconnecting an event stream', async () => {
+  studio.failure = 'stream-revoked';
+  const stream = await run(['logs', 'tail', '--type=action.created', '--json']);
+  expect(stream.code).toBe(4);
+  expect(JSON.parse(stream.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'] });
+  expect(studio.requests.map(item => item.path)).toEqual(['/api/stream']);
 });
 
 it('reports missing inputs before any network request and keeps offline verifier result codes', async () => {

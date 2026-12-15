@@ -1,5 +1,5 @@
-// Loaded only for the inert Node hook probe. The installed runtime can discard
-// 403 bodies, so relay revocation before the probe issues another request.
+// Loaded only for the inert Node hook probe. Relay Guard decisions and HTTP
+// refusals to the CLI without changing normal host hook exit codes.
 import { observeResponses } from './transport.mjs';
 
 if (process.env.OSUITE_HOOK_CHECK === '1') {

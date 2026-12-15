@@ -24,7 +24,20 @@ export async function mockStudio() {
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     if (state.failure && (!state.failAt || path.endsWith(state.failAt))) {
       if (state.failure === 'offline') return req.socket.destroy();
+      if (state.failure === 'revoked-ok') return send({ error: { code: 'AGENT_IDENTITY_REVOKED' } });
       const revoked = state.failure === 'revoked';
+      if (revoked && path === '/api/guard') {
+        const code = 'AGENT_IDENTITY_REVOKED';
+        const observe = Boolean(body.hook_observation);
+        const decision = observe ? 'warn' : 'block';
+        return send({ code, action_id: 'act_refused', decision, authorized: false, observe_only: observe,
+          receipt: { decision: observe ? 'warn' : 'blocked', policy_reference: code } });
+      }
+      if (revoked && path === '/api/actions' && method === 'POST') return send({ code: 'AGENT_IDENTITY_REVOKED' }, 401);
+      if (state.failure === 'stream-revoked') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        return res.end('event: error\ndata: {"error":"AGENT_IDENTITY_REVOKED"}\n\n');
+      }
       return send({ code: revoked ? 'AGENT_IDENTITY_REVOKED' : 'STUDIO_ERROR', error: 'Mock refusal' }, revoked ? 403 : state.failure);
     }
     if (path === '/api/health') return send({ status: 'healthy' });

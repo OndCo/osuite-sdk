@@ -74,9 +74,9 @@
     {
       "path": "__tests__/fixtures/cli-studio.mjs",
       "source": "__tests__/fixtures/cli-studio.mjs",
-      "size": 8301,
+      "size": 9141,
       "mode": 420,
-      "sha256": "6d9c65c72fe6ec896be41daf328b617edc4b02fb2e4f88ecc09c9d8ee71755ba"
+      "sha256": "2e1084dbe5b70411804be27d9769826426d3dff0701068c8ac6387db31fb310e"
     },
     {
       "path": "__tests__/unit/cli-help.test.js",
@@ -95,9 +95,9 @@
     {
       "path": "__tests__/unit/cli-studio.test.js",
       "source": "__tests__/unit/cli-studio.test.js",
-      "size": 11823,
+      "size": 13683,
       "mode": 420,
-      "sha256": "973d00ea9c503eb46d8f33583421b65082f82d283ab58e908b10150876ade7b3"
+      "sha256": "fd06e5b2203c16d5921f703b09d72d553b511fe211bba4433f6bbb6af9520f77"
     },
     {
       "path": "__tests__/unit/matoi-cli.test.js",
@@ -620,16 +620,16 @@
     {
       "path": "sdk/cli/errors.mjs",
       "source": "sdk/cli/errors.mjs",
-      "size": 2596,
+      "size": 2710,
       "mode": 420,
-      "sha256": "477223ba3fc32f10a79a9ac4102035307f2f6586bc7f85900e98fa949facfd93"
+      "sha256": "be8799fbcc51d009151cd7656ea3a65a4eb2a6deeb2905f2cdcef8c425f0a7d2"
     },
     {
       "path": "sdk/cli/logs.mjs",
       "source": "sdk/cli/logs.mjs",
-      "size": 4814,
+      "size": 4752,
       "mode": 420,
-      "sha256": "e9e4534eb6052d6c0509de104982ad0af832d664138887697f80d640929bc819"
+      "sha256": "d2e4011f9451e3550e712d89fd06941ed53ebd2ee5224c70328e054b4d2d9c90"
     },
     {
       "path": "sdk/cli/output.mjs",
@@ -648,9 +648,9 @@
     {
       "path": "sdk/cli/probe.mjs",
       "source": "sdk/cli/probe.mjs",
-      "size": 376,
+      "size": 366,
       "mode": 420,
-      "sha256": "b0c821c9c41ecc2b3b7215fa9af7340f475f1c6f723a732eb6386afb5ef4847f"
+      "sha256": "27f050a1bd63f03823dcbe209bb9dfcf8a1341f1572cdce66ea0f51fd1ccf407"
     },
     {
       "path": "sdk/cli/registry.mjs",
@@ -676,9 +676,9 @@
     {
       "path": "sdk/cli/transport.mjs",
       "source": "sdk/cli/transport.mjs",
-      "size": 1376,
+      "size": 1760,
       "mode": 420,
-      "sha256": "e90f18575dc6bb20390c0f441ccdc50ced8e61b9eed22208807cd10c41a9c753"
+      "sha256": "d03e85521bdf0ddf5b89eb7bd8edbb85dd56679129e9ffdc53103f511c77a4bf"
     },
     {
       "path": "sdk/codexExec.mjs",

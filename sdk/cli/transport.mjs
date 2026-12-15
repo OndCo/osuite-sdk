@@ -1,4 +1,4 @@
-import { revoked } from './errors.mjs';
+import { isRevoked, revoked } from './errors.mjs';
 
 // Some older SDK transports intentionally discard non-success bodies. Observe
 // them at the bin boundary, before a diagnostic can turn revocation into a
@@ -11,18 +11,23 @@ export function observeResponses({ debug, onRevoked }) {
     check();
     const response = await fetch(url, init);
     if (debug) process.stderr.write(`[osuite] ${init?.method || 'GET'} HTTP ${response.status}\n`);
-    if (!response.ok && response.body) {
+    // Guard can return HTTP 200 for both a block and an observe-only warning.
+    // Inspect only the response envelope. Stream events are checked as they arrive.
+    const type = response.headers.get('content-type') || '';
+    const guard = /\/api\/guard\/?(?:\?|$)/.test(response.url);
+    if (response.body && (!response.ok || guard || /[/+]json\b/i.test(type))) {
       const reader = response.clone().body.getReader();
       let text = '';
       const decoder = new TextDecoder();
       try {
-        while (text.length < 65536) {
+        // Match the largest supported runtime Guard response, including its receipt.
+        const limit = guard ? 1048576 : 65536;
+        while (text.length < limit) {
           const { done, value } = await reader.read();
           if (done) break;
           text += decoder.decode(value, { stream: true });
         }
-        const data = JSON.parse(text);
-        if ([data.code, data.error, data.error?.code].includes('AGENT_IDENTITY_REVOKED')) fatal = revoked();
+        if (isRevoked(JSON.parse(text))) fatal = revoked();
       } catch { /* The original handler owns malformed and interrupted responses. */ }
       finally { reader.cancel().catch(() => {}); }
     }
