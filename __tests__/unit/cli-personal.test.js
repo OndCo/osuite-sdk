@@ -204,9 +204,23 @@ it('sends precisely the five tightening payloads with a full posture and no proj
   expect(studio.requests.length).toBe(count);
 });
 
+it('only prints a review link when signed in, even with a locked store and a project key', async () => {
+  await select();
+  shell.locked = true;
+  const helpers = shell.helpers;
+  const count = studio.requests.length;
+  for (const cmd of ['approvals approve act_1', 'approve act_1 -w org_other']) {
+    const result = await run(cmd + ' --json', { env: projectEnv() });
+    expect(result.code, result.stderr).toBe(5);
+    expect(JSON.parse(result.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
+  }
+  expect(shell.helpers).toBe(helpers);
+  expect(studio.requests).toHaveLength(count);
+});
+
 it('lets Studio decide loosenings, validates links, and re-reads conflicts without another write', async () => {
   await select();
-  for (const [cmd, method] of [['approvals approve act_1', 'POST'], ['policies create', 'POST'], ['policies edit pol_1', 'PATCH'],
+  for (const [cmd, method] of [['policies create', 'POST'], ['policies edit pol_1', 'PATCH'],
     ['policies delete pol_1', 'DELETE'], ['policies export-preapprovals add', 'POST'], ['keys create', 'POST'],
     ['runtimes posture set codex observe', 'POST']]) {
     const r = await run(cmd + ' --json');

@@ -41,7 +41,8 @@ const flags = {
     value('local', 'Load trusted SDK bindings from a local ESM file without contacting Studio.')],
   'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
   'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
-  'approvals approve': reason, 'approvals deny': reason,
+  'approvals approve': reason.map(flag => ({ ...flag, description: 'Accepted for compatibility. Enter the reason in Studio.' })),
+  'approvals deny': reason,
   'approvals list': page, 'approvals show': [],
   'receipts get': [out],
   'logs tail': [agent, value('type', 'Filter by SSE event type.')],
@@ -89,7 +90,7 @@ const examples = {
   'policies preview-amount': 'policies preview-amount --tool ledger.pay --amount 1250 --currency USD --signed',
   'decisions list': 'decisions list --since 1h --json id,verdict,agent,summary',
   'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
-  'approvals approve': 'approvals approve act_123 --reason "release window"', 'approvals deny': 'approvals deny act_123',
+  'approvals approve': 'approvals approve act_123 --json', 'approvals deny': 'approvals deny act_123',
   'approvals show': 'approvals show act_123', 'receipts get': 'receipts get act_123 -o receipt.json',
   'policies show': 'policies show pol_123', 'policies simulate': `policies simulate --policy-type risk_threshold --rules '{"threshold":70}'`,
   'agents show': 'agents show codex', 'runtimes show': 'runtimes show codex', 'runtimes posture get': 'runtimes posture get codex',
@@ -111,14 +112,15 @@ export const sections = {
   More: 'api adapters adapter external init codex mcp try explain demo completion help version',
 };
 export const management = new Set([
-  'approvals deny', 'approvals approve', 'agents identities revoke', 'runtimes posture set',
+  'approvals deny', 'agents identities revoke', 'runtimes posture set',
   'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
   'policies export-preapprovals list', 'policies export-preapprovals add', 'policies export-preapprovals revoke',
 ]);
 
 function identity(path, handler) {
+  if (path === 'approvals approve') return 'none';
   if (['auth', 'workspace'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
-      || (management.has(path) && path !== 'approvals approve')) return 'personal';
+      || management.has(path)) return 'personal';
   if (['status', 'doctor'].includes(handler)) return 'both';
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
       || ['receipts get', 'external', 'external status', 'external providers'].includes(path)) return 'personal or project';
@@ -179,7 +181,7 @@ add('approvals', 'List pending approvals or select a review operation.', '[comma
 add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
 add('approvals show', 'Render a decision review card.', '<actionId>', ['review']);
 add('approvals watch', 'Poll pending approvals and print changes.', '[--interval SECONDS]');
-add('approvals approve', 'Request approval subject to Studio authorization.', '<actionId> [--reason TEXT]', ['approve']);
+add('approvals approve', 'Print a Studio review link and exit 5 without submitting a vote.', '<actionId> [--base-url ORIGIN]', ['approve']);
 add('approvals deny', 'Deny an action subject to Studio authorization.', '<actionId> [--reason TEXT]', ['deny']);
 add('logs', 'Read workspace activity.', '<command>');
 add('logs tail', 'Stream Studio events and resume after disconnects.', '[--agent ID] [--type EVENT]');

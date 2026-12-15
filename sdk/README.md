@@ -724,7 +724,17 @@ current and proposed posture before sending the merged settings. Studio
 decides whether the change increases enforcement. If a concurrent update
 intervenes, review the displayed difference before trying again.
 
-Personal `approvals approve`, `policies create|edit|delete`,
+`osuite approvals approve act_123` prints a Studio review link and exits 5.
+The CLI sends no vote or reason, even with a project key or a personal session.
+JSON output always includes `{"status":"needs_human","review_url":"…"}`,
+even when selecting fields. The link uses
+`--base-url`, the project Studio URL or the default Studio, in that order.
+For a custom Studio without a project connection, pass its origin explicitly.
+If an API request returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`,
+the CLI exits 5 and directs the reviewer to Studio. In JSON mode, stderr
+preserves the original error code.
+
+Personal `policies create|edit|delete`,
 `policies export-preapprovals add`, `keys create` and looser posture changes
 request a link from Studio. On `HUMAN_IN_STUDIO_REQUIRED` the CLI exits 5
 with `{"status":"needs_human","studio_url":"…"}` in JSON mode. A person
@@ -736,14 +746,12 @@ destination path, `tool_name`, `data_classification`, `agent_id`,
 ### Project connection
 
 Run `osuite login` from the project root, or use `-C DIR` to select a project.
-Use `osuite connect codex|claude-code|cursor|sdk|mcp` for one runtime.
+Use `osuite connect <runtime>` for one runtime. See `osuite help connect` for options.
 Project login, connect, test, hooks, the SDK and MCP use only project credentials.
 `osuite status --json` and `osuite doctor` report project and personal identities
-separately. Codex and Claude Code default to enforce. Cursor defaults to observe.
-Observe only: actions are not blocked and approvals are not enforced.
+separately. Check the runtime's default mode during setup. In observe mode,
+actions proceed without blocking or enforcing approvals.
 
-With a project key, `approvals approve` retains the programmatic approval rules.
-On `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, share the returned `review_url` and stop (exit 5).
 A project key cannot cast a human vote. The aliases `approvals`, `approve`,
 `deny`, `review`, `receipt` and `coverage` remain available. Use `osuite try`
 for a fixed demonstration requiring explicit human approval.

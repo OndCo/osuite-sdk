@@ -45,7 +45,7 @@ async function run(args, { connected = true, stopAfter, onLine } = {}) {
 const commands = [
   'decisions explain act_1', 'policies preview-amount --tool pay --amount 1250 --currency USD',
   'status', 'doctor', 'decisions list', 'decisions show act_1', 'decisions trace act_1',
-  'approvals list', 'approvals show act_1', 'approvals approve act_1', 'approvals watch',
+  'approvals list', 'approvals show act_1', 'approvals watch',
   'receipts get act_1', 'logs tail', 'logs export', 'policies list', 'policies show pol_1', 'policies test',
   'policies simulate --policy-type risk_threshold --rules {}', 'agents list', 'agents show mock-agent',
   'runtimes list', 'runtimes show codex', 'runtimes posture get codex', 'api /api/actions',
@@ -66,9 +66,6 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
         workspace, project: { agent_id: 'mock-agent', identity: 'active' }, pending_approvals: 1, studio: { reachable: true } });
       if (command === 'doctor') expect(result.ok).toBe(!failure);
       if (command === 'receipts get act_1') expect(result.quota).toMatch(/workspace receipt quota/);
-      if (command.startsWith('approvals approve')) {
-        expect(result.actor_type).toBe('programmatic_approver');
-      }
     } else {
       const { error } = JSON.parse(r.stderr);
       expect(error).toMatchObject({ message: expect.any(String), hint: expect.any(String), next: expect.any(Array) });
@@ -117,22 +114,36 @@ it.each([['deny', 1], ['expired', 1], ['blocked', 6]])('does not print or redeem
   }
 });
 
-it.each(['HUMAN_APPROVER_REQUIRED', 'PASSKEY_REQUIRED'])('hands %s to a person without retries, including aliases', async code => {
+it.each(['HUMAN_APPROVER_REQUIRED', 'PASSKEY_REQUIRED'])('reports %s on SDK and API reads without retrying', async code => {
   studio.approvalCode = code;
-  const review_url = studio.url + '/approvals?action=act_1&review=fixture';
+  const path = '/api/actions/act_1/approval-status';
+  const hint = 'A person must review this action in Studio.';
+  const json = await run(['decisions', 'explain', 'act_1', '--json']);
+  expect(json.code).toBe(5);
+  expect(json.stdout).toBe('');
+  expect(JSON.parse(json.stderr).error).toMatchObject({ code, hint, next: ['osuite approvals list'] });
+  const text = await run(['api', path]);
+  expect(text.code).toBe(5);
+  expect(text.stdout).toBe('');
+  expect(text.stderr).toContain(hint);
+  expect(studio.requests.map(r => [r.method, r.path])).toEqual([['GET', path], ['GET', path]]);
+});
+
+it('keeps both approval spellings link-only even when Studio would accept a project vote', async () => {
   for (const cmd of ['approve', 'approvals approve']) {
     const r = await run([...cmd.split(' '), 'act_1', '--reason=review', '--json']);
     expect(r.code).toBe(5);
-    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url });
+    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
     expect(r.stderr).toBe('');
-    expect(studio.requests.at(-1)).toMatchObject({ method: 'POST', path: '/api/approvals/act_1',
-      body: { decision: 'allow', reasoning: 'review' } });
   }
-  const text = await run(['approvals', 'approve', 'act_1']);
-  expect(text.code).toBe(5);
-  expect(text.stdout).toContain(code);
-  expect(text.stdout).toContain(review_url);
-  expect(studio.requests).toHaveLength(3);
+  const selected = await run(['approvals', 'approve', 'act_1', '--json=status']);
+  expect(selected.code).toBe(5);
+  expect(JSON.parse(selected.stdout).review_url).toBe(studio.url + '/approvals?action=act_1');
+  const link = await run(['approve', 'act_1&org=other', '--base-url', 'https://studio.example/'], { connected: false });
+  expect(link.code).toBe(5);
+  expect(link.stdout).toContain('https://studio.example/approvals?action=act_1%26org%3Dother');
+  expect((await run(['approve', 'act_1', '--base-url', 'https://user:pass@studio.example'])).code).toBe(2);
+  expect(studio.requests).toHaveLength(0);
 });
 
 it('requires personal sign-in for management commands and explicit workspaces', async () => {
@@ -315,6 +326,7 @@ it('explains reviews with a read-only fallback only when the action exists', asy
   const summary = await run(command);
   expect(summary.stdout).toContain('Approval pending (1/2)');
   expect(studio.requests.map(r => [r.method, r.path])).toEqual([['GET', '/api/actions/act_1/approval-status']]);
+  expect(studio.requests[0]).toMatchObject({ project: true, personal: false, org: undefined });
   studio.failure = 404;
   studio.failAt = '/approval-status';
   const fallback = await run([...command, '--json']);
@@ -332,7 +344,7 @@ it('sends only the amount preview request and preserves the server answer', asyn
   const result = await run(args);
   expect(JSON.parse(result.stdout)).toMatchObject({ amount_source: 'signed', outcome: 'allow' });
   expect(studio.requests).toHaveLength(1);
-  expect(studio.requests[0]).toMatchObject({ method: 'POST', path: '/api/policies/amount-preview',
+  expect(studio.requests[0]).toMatchObject({ method: 'POST', path: '/api/policies/amount-preview', project: true, personal: false, org: undefined,
     body: { tool: { name: 'ledger.pay', system: 'billing', kind: 'effect' },
       request: { amount_minor: 1250, currency: 'USD', amount_path: null, signed_amount: true } } });
   const local = path.join(root, 'registry.mjs');

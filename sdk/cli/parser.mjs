@@ -8,6 +8,7 @@ Use osuite auth login, then osuite workspace list and osuite workspace use ID.
 Reads, including decisions explain and connected policies preview-amount, prefer personal sign-in.
 Admin reads, denial, revocation and posture changes require it.
 ids build, ids check, doctor --imports and policies preview-amount --local work offline without credentials.
+approvals approve prints a review link without signing in or casting a vote. Use --base-url to select Studio.
 Project login, connect, test, hooks, the SDK and MCP use only project credentials.
 A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
   agents: `OSuite for agents
@@ -22,7 +23,7 @@ See osuite help json and osuite help exit-codes.`,
 2  Usage error, invalid operation ID or invalid input to ids build
 3  Not connected or credentials rejected
 4  Forbidden or agent identity revoked
-5  A human must review in Studio
+5  A human must review in Studio, including every approvals approve handoff
 6  Blocked by policy
 130  Interrupted
 Offline receipt verification retains its format-specific codes (0–7). Codex execution retains its host and trust codes.`,
@@ -35,7 +36,7 @@ doctor --imports reports ok and checks on stdout, with a diagnostic on stderr if
 decisions explain reports source, approval and execution separately. A fallback action read has source "local".
 policies preview-amount returns the Studio preview or a local mapping report with --local.
 Personal requests requiring Studio return {"status":"needs_human","studio_url":"…"} and exit 5.
-A project approval requiring a person returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
+approvals approve returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
 Use osuite help --json to discover commands, aliases, options and examples.`,
   environment: `OSuite environment
 OSUITE_BASE_URL        Project Studio origin only

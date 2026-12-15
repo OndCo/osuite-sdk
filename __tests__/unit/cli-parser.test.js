@@ -25,6 +25,7 @@ it('publishes registry metadata, structured errors and help topics', () => {
     'ids build': { auth: 'none' }, 'ids check': { auth: 'none' },
     'decisions explain': { auth: 'personal or project' },
     'policies preview-amount': { auth: 'personal or project', offlineFlag: 'local' },
+    'approvals approve': { auth: 'none' }, 'approvals deny': { auth: 'personal' },
     doctor: { auth: 'both', offlineFlag: 'imports' },
   });
   for (const topic of ['agents', 'identities', 'exit-codes', 'json', 'environment']) expect(run('help', topic).status).toBe(0);

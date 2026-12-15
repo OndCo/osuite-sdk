@@ -207,6 +207,9 @@ export async function mockStudio() {
       const actions = state.actions.filter(a => !url.searchParams.get('status') || url.searchParams.get('status') === a.status);
       return send({ actions: actions.map(a => ({ timestamp_start: new Date().toISOString(), ...a })), total: actions.length });
     }
+    if (state.approvalCode && path === '/api/actions/act_1/approval-status' && method === 'GET') {
+      return fail(state.approvalCode, 403);
+    }
     if (path === '/api/actions/act_1/approval-status' && method === 'GET') return send({
       action_id: action.action_id, operation_id: 'op_1', execution: { state: 'not_started', released: false, outcome_known: true },
       approval: { state: 'pending', required: 2, received: 1, programmatic_votes: 0, missing: { count: 1, reason: 'QUORUM_NOT_MET' },
@@ -222,7 +225,6 @@ export async function mockStudio() {
     if (path === '/api/actions/act_1/trace') return send({ trace: [action] });
     if (path === '/api/actions/act_1/receipt') return send({ receipt: basic, integrity_reference: { digest } });
     if (path === '/api/approvals/act_1' && method === 'POST') {
-      if (state.approvalCode) return send({ code: state.approvalCode, review_url: state.url + '/approvals?action=act_1&review=fixture' }, 403);
       return send({ actor_type: 'programmatic_approver', decision: body.decision });
     }
     if (path === '/api/agents') return send({ agents: [{ agent_id: 'mock-agent' }], meta: { org_id: workspace.id } });

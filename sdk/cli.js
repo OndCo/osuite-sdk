@@ -9,7 +9,7 @@ import { inspectStudio, readPath } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
-import { usage, disconnected, nextSteps, reportError, requiresHumanReview } from './cli/errors.mjs';
+import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
 import { observeResponses } from './cli/transport.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -17,6 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { OSuite, buildReviewSurface } from './osuite.js';
+import { validatedBaseUrl } from './runtime/protocol.mjs';
 import { runTryFlow } from './tryFlow.js';
 import { runDoctorWithMeasurement } from './activationMetrics.js';
 import { auditCodexTrust, codexExecArguments, inspectCodexTrust } from './codexTrust.mjs';
@@ -1423,28 +1424,14 @@ async function review(actionId, client) {
   write(buildReviewSurface(action, { baseUrl: client.baseUrl }));
 }
 
-async function decide(actionId, decision, args) {
-  if (!actionId) {
-    throw usage('Missing actionId.');
-  }
-  const client = requireClient();
-  let result;
-  try {
-    result = await client.approveAction(actionId, decision, args.reason || args.reasoning);
-  } catch (error) {
-    // Neither a signed-in reviewer nor their passkey can be replaced by an API key.
-    const code = error?.response?.code;
-    if (requiresHumanReview(code)) {
-      const review_url = error.response.review_url || `${client.baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
-      process.exitCode = 5;
-      return io.data({ status: 'needs_human', review_url }, `${code}  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
-    }
-    throw error;
-  }
-  if (opts.json) return io.data(result);
-  const label = decision === 'allow' ? 'Approved' : 'Denied';
-  write(c(`${label} ${actionId}`, decision === 'allow' ? ANSI.green : ANSI.red));
-  if (result?.action?.status) write(`New status           ${result.action.status}`);
+// A CLI approval is always a handoff, even if a project key could cast a vote.
+function approvalLink(actionId) {
+  const baseUrl = validatedBaseUrl(envValue('OSUITE_BASE_URL', 'DASHCLAW_BASE_URL') || DEFAULT_BASE_URL);
+  if (!baseUrl) throw usage('Use a valid Studio URL without credentials, query or fragment.');
+  const review_url = `${baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
+  process.exitCode = 5;
+  return io.data({ status: 'needs_human', review_url },
+    `HUMAN_APPROVER_REQUIRED  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
 }
 
 function printExternalVerifierProvider(provider = {}) {
@@ -1864,7 +1851,7 @@ async function dispatch({ entry, args, sub, raw, personal }) {
       if (!op || op === 'list') return approvals(args, selected());
       if (op === 'watch') return watch(selected(), args, io);
       if (op === 'show') return review(id, selected());
-      if (op === 'approve' && !personal) return decide(id, 'allow', args);
+      if (op === 'approve') return approvalLink(id);
       throw usage(entry.usage);
     }
     if (command === 'logs') return op === 'tail' ? tail(selected(), args, io) : exportLogs(selected(), args, io, opts);
@@ -1991,7 +1978,7 @@ async function selectIdentity(parsed) {
       parsed.personal = await personalClient(opts);
       return;
     }
-  } else if (opts.workspace) throw usage('This command does not use personal workspaces.');
+  } else if (opts.workspace && entry.path !== 'approvals approve') throw usage('This command does not use personal workspaces.');
   if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
   if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
     process.env.OSUITE_BASE_URL = opts['base-url'];
@@ -2002,6 +1989,8 @@ async function main() {
   const parsed = parse(process.argv.slice(2));
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
+  // Field selection must not hide the Studio review link.
+  if (!help && entry?.path === 'approvals approve' && opts.json) opts.json = true;
   io = output(opts);
   if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {

@@ -51,14 +51,10 @@ export async function manage(client, { entry, args, opts }, io) {
   io.progress('Personal  ' + text);
   const done = result => io.data({ ...identity, ...result }, '✓ ' + entry.path + ' ' + id + ' · ' + text);
   switch (entry.path) {
-    case 'approvals deny':
-    case 'approvals approve': {
+    case 'approvals deny': {
       const reasoning = args.reason ?? args.reasoning;
       if (reasoning?.length > 1000) throw usage('Limit --reason to 1000 characters.');
-      const decision = entry.path === 'approvals deny' ? 'deny' : 'allow';
-      const result = await request('/api/approvals/' + encoded, 'POST', { decision, reasoning });
-      if (decision === 'deny') return done(result);
-      break;
+      return done(await request('/api/approvals/' + encoded, 'POST', { decision: 'deny', reasoning }));
     }
     case 'agents identities revoke':
       return done(await request('/api/identities/' + encoded, 'DELETE'));

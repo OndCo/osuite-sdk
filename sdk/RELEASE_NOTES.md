@@ -13,7 +13,7 @@
 
 Read data from stdout and diagnostics from stderr. Check the exit code before continuing. On success, `osuite try` writes just the acknowledgement to stdout or includes it in the JSON `output` field. The decision receipts from `test`, `demo` and `login --test` also go to stdout.
 
-If Studio returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, the CLI returns a review link and exits 5. Send the link to a human reviewer and stop. Workspace-key decisions retain the actor type recorded by Studio.
+`osuite approvals approve` and `osuite approve` print a Studio review link and exit 5 without submitting a vote or a reason. Send the link to a human reviewer and stop. Denials require personal sign-in. When an API request returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, the CLI exits 5 and preserves the error code in JSON on stderr.
 
 The CLI exits 4 on `AGENT_IDENTITY_REVOKED` without retrying, including during hook diagnostics. Reconnect with `osuite connect` and confirm in Studio. A live hook in confirmed observe mode still warns and lets the host continue without granting authorization.
 
