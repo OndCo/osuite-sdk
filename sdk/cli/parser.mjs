@@ -2,6 +2,12 @@ import { globals, paths, children, closest, resolvePath } from './registry.mjs';
 import { usage } from './errors.mjs';
 
 export const topics = {
+  identities: `OSuite identities
+Use osuite auth login, then osuite workspace list and osuite workspace use ID.
+-w ID selects a personal workspace for one invocation. Personal sessions are bound to the login origin.
+Reads prefer personal sign-in. Admin reads, denial, revocation and posture changes require it.
+Project login, connect, test, hooks, the SDK and MCP use only project credentials.
+A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
   agents: `OSuite for agents
 Use osuite status --json, then osuite decisions list --json.
 Project credentials identify a runtime. Agents cannot approve their own actions.
@@ -22,10 +28,11 @@ Offline receipt verification retains its format-specific codes (0–7). Codex ex
 --json writes one document to stdout. Streams use NDJSON, one document per line.
 --json id,verdict selects top-level fields per item. Use --json=field to avoid positional ambiguity.
 Errors on stderr have the shape {"error":{"code":"USAGE","message":"…","hint":"…","next":["osuite help"]}}.
-An approval requiring a person returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
+Personal requests requiring Studio return {"status":"needs_human","studio_url":"…"} and exit 5.
+A project approval requiring a person returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
 Use osuite help --json to discover commands, aliases, options and examples.`,
   environment: `OSuite environment
-OSUITE_BASE_URL        Studio origin
+OSUITE_BASE_URL        Project Studio origin only
 OSUITE_API_KEY         Workspace API key
 OSUITE_AGENT_ID        Project actor
 OSUITE_NO_BROWSER      Set to 1 to print the verification link only
@@ -82,8 +89,9 @@ export function parse(argv) {
       if (value === undefined && next && /^[\w.,-]+$/.test(next) && !next.startsWith('-')
           && !paths.has([...words, next].join(' ')) && !(helpPrefix && Object.hasOwn(topics, next))
           && (entry || helpPrefix || next.includes(',') || paths.has(tokens[i + 2]))) {
-        const needsArgument = (entry?.positional || entry?.path === 'receipts verify') && !args._.length;
-        if (!needsArgument || next.includes(',') || tokens[i + 2] && !tokens[i + 2].startsWith('-')) value = tokens[++i];
+        const required = entry?.positional?.split(' ').length || Number(entry?.path === 'receipts verify');
+        const needsArgument = args._.length < required;
+        if (!needsArgument || next.includes(',') || tokens[i + 1 + required - args._.length] && !tokens[i + 1 + required - args._.length].startsWith('-')) value = tokens[++i];
       }
       if (value !== undefined && !/^[\w.-]+(,[\w.-]+)*$/.test(value)) throw usage('Use --json or --json field,field.');
       value ??= true;
@@ -105,6 +113,7 @@ export function parse(argv) {
       else raw.push('--' + name, value);
     }
     const dest = globals.includes(spec) ? opts : args;
+    if (name === 'workspace' && Object.hasOwn(opts, name)) throw usage('Specify only one workspace.');
     if (type === 'repeat') (dest[name] ??= []).push(value);
     else dest[name] = value;
   }

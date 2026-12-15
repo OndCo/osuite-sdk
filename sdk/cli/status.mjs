@@ -24,14 +24,14 @@ async function workspace(client) {
   return { id: meta?.org_id || null, name: null };
 }
 
-export async function status({ config, getClient, source, env, version, io }) {
+export async function status({ config, getClient, source, env, version, io, personal, personalText }) {
   const root = process.cwd();
   const connected = !!(config.apiKey && config.baseUrl);
   const client = connected ? getClient() : null;
   const studio = { url: config.baseUrl || null, reachable: false };
   const runtimes = [];
   const result = {
-    cli: version, user: null, credential_source: source, workspace: null,
+    cli: version, personal, user: null, credential_source: source, workspace: null,
     project: { path: root, agent_id: config.agentId, identity: 'not_connected' },
     runtimes, studio, pending_approvals: null,
   };
@@ -74,6 +74,7 @@ export async function status({ config, getClient, source, env, version, io }) {
   }
   const summary = [
     `OSuite ${version} · ${root}`,
+    personalText,
     `Studio       ${studio.url || 'not configured'} · ${studio.reachable ? 'reachable' : 'not checked'}`,
     `Credentials  ${source || 'missing'}`,
     `Agent        ${config.agentId} · ${result.project.identity}`,
@@ -84,5 +85,5 @@ export async function status({ config, getClient, source, env, version, io }) {
     `Pending approvals  ${result.pending_approvals ?? 'unknown'}`,
   ];
   io.data(result, summary.join('\n'));
-  if (!client) throw disconnected();
+  if (!client && personal?.status === 'signed_out') throw disconnected();
 }

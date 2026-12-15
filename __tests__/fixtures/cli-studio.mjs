@@ -1,6 +1,6 @@
 // Loopback-only Studio for child-process tests and installed-package transcripts.
 import { createServer } from 'node:http';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 
 export const workspace = { id: 'org_mock', name: 'Mock Studio' };
 export const basic = { receipt_type: 'osuite.basic_receipt.v1', workspace_id: workspace.id, action_id: 'act_1', action_type: 'test' };
@@ -11,7 +11,21 @@ const key = 'synthetic-project-key';
 export async function mockStudio() {
   const requests = [], events = [];
   const state = { requests, actions: [action], approvalCode: null, tryDecision: null, failure: null, key };
-  let enrolled, signing, walkthrough;
+  let enrolled, signing, walkthrough, access, refresh, device, session;
+  const secret = type => 'osuite_cli_' + type + '_' + randomBytes(32).toString('base64url');
+  Object.assign(state, {
+    user: { id: 'usr_1', name: 'Example', email: 'person@example.test' },
+    workspaces: [{ ...workspace, role: 'owner' }, { id: 'org_other', name: 'Other', role: 'member' }],
+    scopes: [{ id: 'exp_1', version: 2, tool_name: 'export', revoked_at: null }],
+    posture: { mode: 'observe', on_guard_unavailable: 'allow', require_signature: true,
+      require_assumption_capture: true, approval_timeout_seconds: 75 },
+    polls: [],
+  });
+  function issue() {
+    access = secret('at');
+    refresh = secret('rt');
+    return { access_token: access, refresh_token: refresh, token_type: 'Bearer', expires_in: 3600, session };
+  }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, state.url);
     const path = url.pathname;
@@ -19,9 +33,105 @@ export async function mockStudio() {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
-    requests.push({ path, method, query: url.searchParams, cursor: req.headers['last-event-id'],
-      body: path.startsWith('/api/onboarding/') ? undefined : body });
+    const auth = path.startsWith('/api/cli/auth/');
+    const personal = Boolean(req.headers.authorization);
+    const org = req.headers['osuite-workspace'];
+    const project = Boolean(req.headers['x-api-key']);
+    requests.push({ path, method, query: url.searchParams, cursor: req.headers['last-event-id'], org, personal, project,
+      hasBody: Boolean(chunks.length), revision: req.headers['if-match'],
+      body: path.startsWith('/api/onboarding/') || auth && !path.endsWith('/start') ? undefined : body });
     const send = (data, status = 200) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    const fail = (code, status, extra) => send({ error: 'Mock refusal', code, ...extra }, status);
+    const exact = (...fields) => Object.keys(body).sort().join(',') === fields.sort().join(',');
+    if (state.disabled && (auth || personal)) return fail('CLI_PERSONAL_AUTH_DISABLED', 503);
+    if ((auth || personal) && (project || req.headers.cookie || auth && org || req.headersDistinct.authorization?.length > 1)) {
+      return fail('CLI_CREDENTIAL_CONFLICT', 400);
+    }
+    if (auth && method === 'POST') {
+      if (personal) return fail('CLI_CREDENTIAL_CONFLICT', 400);
+      if (path.endsWith('/start')) {
+        if (!exact('client', 'client_version', 'device_label') || body.client !== 'osuite-cli'
+            || body.client_version !== '2.25.0' || !/^[ -~]{1,64}$/.test(body.device_label)) return fail('INVALID_REQUEST', 400);
+        device = secret('dc');
+        const uri = state.url + '/cli/login';
+        return send({ device_code: device, user_code: 'OS-K7QP2M', verification_uri: uri,
+          verification_uri_complete: state.link || uri + '#code=OS-K7QP2M', expires_in: 600, interval: 1 }, 201);
+      }
+      if (path.endsWith('/poll')) {
+        if (!device || !exact('device_code') || device !== body.device_code) return fail('EXPIRED_TOKEN', 410);
+        switch (state.polls.shift()) {
+          case 'pending': return send({ status: 'pending', interval: 1 }, 202);
+          case 'slow': return fail('SLOW_DOWN', 429, { interval: 1 });
+          case 'deny': return fail('ACCESS_DENIED', 403);
+          case 'expired': return fail('EXPIRED_TOKEN', 410);
+        }
+        device = null;
+        state.revoked = false;
+        session = { id: 'cls_' + randomUUID(), device_label: 'Test', expires_at: new Date(Date.now() + 2592000000).toISOString() };
+        return send({ ...issue(), user: state.user, workspaces: state.workspaces });
+      }
+      if (!exact('refresh_token')) return fail('INVALID_REQUEST', 400);
+      if (path.endsWith('/logout')) {
+        if (refresh === body.refresh_token) state.revoked = true;
+        return res.writeHead(204).end();
+      }
+      if (path.endsWith('/refresh')) {
+        if (refresh !== body.refresh_token || state.reuse || state.revoked) {
+          state.revoked = true;
+          return fail('CLI_SESSION_REVOKED', 401);
+        }
+        state.expired = false;
+        const result = issue();
+        if (state.lost) return req.socket.destroy();
+        return send(result);
+      }
+      return fail('INVALID_REQUEST', 400);
+    }
+    if (personal) {
+      if (state.revoked || !access || req.headers.authorization !== 'Bearer ' + access) return fail('CLI_SESSION_REVOKED', 401);
+      if (state.expired || state.alwaysExpired) return fail('CLI_TOKEN_EXPIRED', 401);
+      if (path === '/api/cli/auth/me') return send({ user: state.user, workspaces: state.workspaces, session });
+      if (!org) return fail('WORKSPACE_REQUIRED', 400);
+      if (!state.workspaces.some(w => w.id === org)) return fail('WORKSPACE_FORBIDDEN', 403);
+      if (state.forbid) return fail('FORBIDDEN', 403);
+      if (state.redirect) return res.writeHead(307, { location: state.redirect }).end();
+      const human = page => fail('HUMAN_IN_STUDIO_REQUIRED', 403, { studio_url: state.reviewLink || state.url + page });
+      if (path === '/api/policies/export-preapprovals') {
+        if (method === 'GET') return send({ scopes: state.scopes, org_id: org });
+        if (method === 'DELETE') {
+          const scope = state.scopes.find(s => s.id === body.id && s.version === body.version && !s.revoked_at);
+          if (!exact('id', 'version') || !scope) return fail('SCOPE_CHANGED', 409);
+          scope.revoked_at = new Date().toISOString();
+          return send({ scope });
+        }
+        return human('/policies#export-preapprovals');
+      }
+      if (method === 'POST' && path.startsWith('/api/approvals/')) {
+        if (body.decision !== 'deny') return human('/approvals?action=' + path.split('/').at(-1));
+        if (!exact('decision') && !(exact('decision', 'reasoning') && body.reasoning.length <= 1000)) return fail('INVALID_REQUEST', 400);
+        return send({ decision: 'deny', actor_type: 'cli_denier', channel: 'cli', user_id: state.user.id });
+      }
+      if (path.endsWith('/posture')) {
+        if (method === 'GET') return send({ effective_posture: state.posture, revision: hash(JSON.stringify(state.posture)) });
+        if (method !== 'POST') return fail('NOT_AVAILABLE_FOR_CLI', 403);
+        if (state.race) { state.posture.approval_timeout_seconds++; return fail('POSTURE_CHANGED', 409); }
+        const modes = ['observe', 'enforce', 'strict'];
+        const p = body.posture;
+        if (!exact('posture') || !p || Object.keys(p).length !== 5
+            || modes.indexOf(p.mode) <= modes.indexOf(state.posture.mode)
+            || !(p.on_guard_unavailable === state.posture.on_guard_unavailable || p.on_guard_unavailable === 'block')
+            || ['approval_timeout_seconds','require_signature','require_assumption_capture'].some(k => p[k] !== state.posture[k])) {
+          return human('/runtimes');
+        }
+        state.posture = p;
+        return send({ success: true, posture: p });
+      }
+      if (method === 'DELETE' && !chunks.length && (/^\/api\/identities\/[^/]+$/.test(path)
+          || path === '/api/keys' && [...url.searchParams].length === 1 && url.searchParams.get('id'))) return send({ revoked: true });
+      if (!['GET', 'HEAD'].includes(method)) return human(path.startsWith('/api/policies') ? '/policies' : '/settings/keys');
+      if (/^\/api\/(guard|runtime-sessions|cli|onboarding)/.test(path)) return fail('NOT_AVAILABLE_FOR_CLI', 403);
+    }
+    if (!personal && state.projectRevoked && project) return fail('AGENT_IDENTITY_REVOKED', 403);
     if (state.failure && (!state.failAt || path.endsWith(state.failAt))) {
       if (state.failure === 'offline') return req.socket.destroy();
       if (state.failure === 'revoked-ok') return send({ error: { code: 'AGENT_IDENTITY_REVOKED' } });
@@ -60,7 +170,7 @@ export async function mockStudio() {
     }
     if (path.endsWith('/ack')) return send({ status: 'finalized', key_id: 'key_mock', active: true });
     if (path.endsWith('/bootstrap')) return send({ files: {} });
-    if (req.headers['x-api-key'] !== key) return send({ error: 'Bad test credentials' }, 401);
+    if (!personal && req.headers['x-api-key'] !== key) return send({ error: 'Bad test credentials' }, 401);
     if (path === '/api/onboarding/first-decision') {
       if (method === 'GET') return send({ connected: true, workspace, connection_id: 'dev_fixture' });
       if (body.operation === 'configured') return send({ configured: true });

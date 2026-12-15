@@ -44,10 +44,10 @@ async function run(args, { connected = true, stopAfter, onLine } = {}) {
 
 const commands = [
   'status', 'doctor', 'decisions list', 'decisions show act_1', 'decisions trace act_1',
-  'approvals list', 'approvals show act_1', 'approvals approve act_1', 'approvals deny act_1', 'approvals watch',
+  'approvals list', 'approvals show act_1', 'approvals approve act_1', 'approvals watch',
   'receipts get act_1', 'logs tail', 'logs export', 'policies list', 'policies show pol_1', 'policies test',
   'policies simulate --policy-type risk_threshold --rules {}', 'agents list', 'agents show mock-agent',
-  'agents identities list', 'runtimes list', 'runtimes show codex', 'runtimes posture get codex', 'keys list', 'api /api/actions',
+  'runtimes list', 'runtimes show codex', 'runtimes posture get codex', 'api /api/actions',
 ];
 it.each(commands)('%s handles Studio responses, authorization failures, revocation and disconnects', async command => {
   const stream = ['logs tail', 'approvals watch'].includes(command);
@@ -63,16 +63,14 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
       const result = JSON.parse(r.stdout);
       if (command === 'status') expect(result).toMatchObject({ cli: JSON.parse(fs.readFileSync('sdk/package.json')).version, credential_source: 'environment',
         workspace, project: { agent_id: 'mock-agent', identity: 'active' }, pending_approvals: 1, studio: { reachable: true } });
-      if (command === 'keys list') expect(result).toEqual([{ id: 'k1', role: 'member' }]);
       if (command === 'doctor') expect(result.ok).toBe(!failure);
       if (command === 'receipts get act_1') expect(result.quota).toMatch(/workspace receipt quota/);
-      if (command.startsWith('approvals approve') || command.startsWith('approvals deny')) {
+      if (command.startsWith('approvals approve')) {
         expect(result.actor_type).toBe('programmatic_approver');
       }
     } else {
       const { error } = JSON.parse(r.stderr);
       expect(error).toMatchObject({ message: expect.any(String), hint: expect.any(String), next: expect.any(Array) });
-      if (failure === 403 && command.includes('identities')) expect(error.hint).toContain('needs a workspace admin key');
       if (revoked) {
         expect(error.code).toBe('AGENT_IDENTITY_REVOKED');
         expect(error.hint).toContain('osuite connect (needs confirmation in Studio)');
@@ -121,19 +119,30 @@ it.each([['deny', 1], ['expired', 1], ['blocked', 6]])('does not print or redeem
 it.each(['HUMAN_APPROVER_REQUIRED', 'PASSKEY_REQUIRED'])('hands %s to a person without retries, including aliases', async code => {
   studio.approvalCode = code;
   const review_url = studio.url + '/approvals?action=act_1&review=fixture';
-  for (const cmd of ['approve', 'deny', 'approvals approve', 'approvals deny']) {
+  for (const cmd of ['approve', 'approvals approve']) {
     const r = await run([...cmd.split(' '), 'act_1', '--reason=review', '--json']);
     expect(r.code).toBe(5);
     expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url });
     expect(r.stderr).toBe('');
     expect(studio.requests.at(-1)).toMatchObject({ method: 'POST', path: '/api/approvals/act_1',
-      body: { decision: cmd.endsWith('approve') ? 'allow' : 'deny', reasoning: 'review' } });
+      body: { decision: 'allow', reasoning: 'review' } });
   }
   const text = await run(['approvals', 'approve', 'act_1']);
   expect(text.code).toBe(5);
   expect(text.stdout).toContain(code);
   expect(text.stdout).toContain(review_url);
-  expect(studio.requests).toHaveLength(5);
+  expect(studio.requests).toHaveLength(3);
+});
+
+it('requires personal sign-in for management commands and explicit workspaces', async () => {
+  for (const cmd of ['deny act_1', 'approvals deny act_1', 'agents identities list', 'keys list',
+    'policies export-preapprovals list', 'keys revoke key_1', 'agents identities revoke a', 'runtimes posture set codex strict',
+    'policies export-preapprovals revoke exp_1', '-w org_mock decisions list']) {
+    const r = await run([...cmd.split(' '), '--json']);
+    expect(r.code, cmd).toBe(3);
+    expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'NOT_SIGNED_IN', next: ['osuite auth login'] });
+  }
+  expect(studio.requests).toHaveLength(0);
 });
 
 it('keeps the review and approvals aliases', async () => {

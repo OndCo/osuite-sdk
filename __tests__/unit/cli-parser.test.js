@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { parse } from '../../sdk/cli/parser.mjs';
-import { registry } from '../../sdk/cli/registry.mjs';
+import { registry, sections, helpText } from '../../sdk/cli/registry.mjs';
 import { completion } from '../../sdk/cli/completion.mjs';
 import { selectFields } from '../../sdk/cli/output.mjs';
 
@@ -18,9 +18,9 @@ it('resolves global flags, short names, negation, terminators and repeated value
 });
 
 it('publishes registry metadata, structured errors and help topics', () => {
-  const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
   expect(JSON.parse(run('help', '--json').stdout)).toEqual(registry);
-  for (const topic of ['agents', 'exit-codes', 'json', 'environment']) expect(run('help', topic).status).toBe(0);
+  for (const topic of ['agents', 'identities', 'exit-codes', 'json', 'environment']) expect(run('help', topic).status).toBe(0);
   const invalid = run('--json', 'login', '--no-browsre');
   expect([invalid.status, invalid.stdout]).toEqual([2, '']);
   expect(JSON.parse(invalid.stderr).error.message).toContain('Did you mean "--no-browser"?');
@@ -34,9 +34,25 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {
     const script = completion(shell);
     expect(script).toContain('checkpoint verify-cohort');
     expect(script).toContain('--base-url');
+    expect(script).toContain('--workspace');
+    expect(script).toContain('policies export-preapprovals revoke');
+    expect(script).toContain('runtimes posture set');
     if (shell === 'powershell') return;
     const result = spawnSync(shell, ['-n'], { input: script, encoding: 'utf8' });
     if (result.error?.code === 'ENOENT' && shell !== 'bash') return;
     expect(result.status, result.stderr).toBe(0);
   });
 }
+
+it('groups every top-level command once and handles personal selectors and multiple positionals', () => {
+  const text = helpText(null, 'test');
+  const titles = Object.keys(sections);
+  expect(titles).toEqual(['Get started', 'Govern', 'Proofs', 'Account', 'More']);
+  expect(text.split('\n').filter(line => titles.includes(line))).toEqual(titles);
+  expect(Object.values(sections).join(' ').split(' ').sort()).toEqual(registry.filter(c => !c.path.includes(' ')).map(c => c.path).sort());
+  expect(registry.every(c => sections[c.section]?.split(' ').includes(c.handler))).toBe(true);
+  expect(parse(['-w', 'a', 'policies', 'export-preapprovals', 'revoke', 'exp_1', '--version', '3']))
+    .toMatchObject({ opts: { workspace: 'a' }, args: { _: ['exp_1'], version: '3' } });
+  expect(parse(['runtimes', 'posture', 'set', '--json', 'codex', 'strict']).args._).toEqual(['codex', 'strict']);
+  expect(() => parse(['-w', 'a', 'status', '--workspace=b'])).toThrow('one workspace');
+});

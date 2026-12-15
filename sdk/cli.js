@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
-import { helpText, registry } from './cli/registry.mjs';
+import { helpText, registry, management } from './cli/registry.mjs';
 import { parse, topics } from './cli/parser.mjs';
 import { setupText } from './cli/text.mjs';
 import { status } from './cli/status.mjs';
 import { decisions, watch, receipt } from './cli/actions.mjs';
-import { inspectStudio } from './cli/api.mjs';
+import { inspectStudio, readPath } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
@@ -1301,6 +1301,20 @@ async function doctor() {
     }
   }
 
+  diagnosisReport.project = { agent_id: config.agentId, identity: config.apiKey && config.baseUrl ? 'configured' : 'not_connected' };
+  if (diagnosisReport.personal?.status === 'signed_in' && config.apiKey && config.baseUrl && ok) {
+    // A public health check alone cannot detect a revoked project key.
+    try {
+      await requireClient().getPendingApprovals(1, 0);
+      diagnosisReport.project.identity = 'active';
+      writeCheckLine('ok', 'Project identity', config.agentId);
+    } catch (error) {
+      checkIdentity();
+      diagnosisReport.project.identity = 'error';
+      writeCheckLine('fail', 'Project identity', 'Studio rejected the project check.', 'osuite status');
+      ok = false;
+    }
+  }
   const hookChecks = await verifyProjectHooks();
   if (!hookChecks.length) writeCheckLine('miss', 'Agent hooks', 'none in this project (fine for SDK and MCP runtimes)');
   const hooksOk = hookChecks.every((check) => check.ok);
@@ -1376,8 +1390,7 @@ function renderActionRow(action) {
   return `${id.padEnd(18)} ${String(score).padStart(3)}  ${type.padEnd(24)} ${agent.padEnd(18)} ${goal}`;
 }
 
-async function approvals(args) {
-  const client = requireClient();
+async function approvals(args, client) {
   const limit = Number.parseInt(args.limit || '20', 10);
   const offset = Number.parseInt(args.offset || '0', 10);
   const payload = await client.getPendingApprovals(limit, offset);
@@ -1400,11 +1413,10 @@ async function approvals(args) {
   actions.forEach((action) => write(`  ${client.baseUrl}/approvals?action=${encodeURIComponent(action.action_id)}`));
 }
 
-async function review(actionId) {
+async function review(actionId, client) {
   if (!actionId) {
     throw usage('Missing actionId. Usage: osuite review <actionId>');
   }
-  const client = requireClient();
   const payload = await client.getAction(actionId);
   const action = payload.action || payload;
   if (opts.json) return io.data(action);
@@ -1490,9 +1502,8 @@ function buildExternalVerifierProviderPayload(args = {}) {
   return provider;
 }
 
-async function external(args = {}) {
+async function external(args, client) {
   const subcommand = args._[0] || 'status';
-  const client = requireClient();
 
   if (subcommand === 'status' || subcommand === 'providers') {
     const payload = await client.getExternalVerifierConfig();
@@ -1809,25 +1820,52 @@ function migrateLegacyMcp(args) {
   write('Run osuite connect mcp to resume a saved handoff or rotate with the same identity. SDK continues to use .osuite/.env.');
 }
 
-async function dispatch({ entry, args, sub, raw }) {
+// Only look at project scope after choosing personal authentication. Never
+// import project dotenv into the environment of the credential helper.
+function ambiguousProject(client) {
+  const bundles = [SHELL_ENV];
+  for (const file of [...CLI_CREDENTIAL_PATHS, '.env']) {
+    try { bundles.push(parseEnvBody(readCredentialFile(process.cwd(), file, { maxBytes: 65536 }) || '')); }
+    catch { return true; }
+  }
+  return bundles.some(env => (env.OSUITE_API_KEY || env.DASHCLAW_API_KEY)
+    && ((env.OSUITE_ORG_ID || env.DASHCLAW_ORG_ID) !== client.workspace
+      || (env.OSUITE_BASE_URL || env.DASHCLAW_BASE_URL || '').replace(/\/$/, '') !== client.baseUrl));
+}
+
+async function dispatch({ entry, args, sub, raw, personal }) {
   const command = entry.handler;
   const [id] = args._;
   const [op] = sub;
+  if (command === 'auth' || command === 'workspace') {
+    const { accountCommand } = await import('./cli/personalAuth.mjs');
+    return accountCommand({ entry, args, opts }, io, { defaultOrigin: DEFAULT_BASE_URL, shouldOpenBrowser, openInBrowser });
+  }
+  const selected = () => personal || requireClient();
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)
       || entry.path === 'receipts get') {
-    const required = Boolean(entry.positional);
-    if (args._.length !== Number(required) || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
+    const required = entry.positional?.split(' ').length || 0;
+    if (args._.length !== required || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
     if (Number(args.limit) === 0 || Number(args.limit) > 200) throw usage('Use --limit between 1 and 200.');
-    if (command === 'decisions') return decisions(requireClient(), op, args, io);
-    if (command === 'approvals') {
-      if (!op || op === 'list') return approvals(args);
-      if (op === 'watch') return watch(requireClient(), args, io);
-      if (op === 'show') return review(id);
-      return decide(id, op === 'approve' ? 'allow' : 'deny', args);
+    if (personal && management.has(entry.path)) {
+      if (!personal.workspace) throw usage('Select a workspace ID with -w ID or osuite workspace use ID.');
+      if (!opts.workspace && entry.path !== 'policies export-preapprovals list' && ambiguousProject(personal)) {
+        throw usage('Project and personal workspace scopes differ or are uncertain. Specify -w ID for this operation.');
+      }
+      const { manage } = await import('./cli/management.mjs');
+      return manage(personal, { entry, args, opts }, io);
     }
-    if (command === 'logs') return op === 'tail' ? tail(requireClient(), args, io) : exportLogs(requireClient(), args, io, opts);
-    if (command === 'receipts') return receipt(requireClient(), args, io, opts);
-    return inspectStudio({ entry, args }, requireClient, io);
+    if (command === 'decisions') return decisions(selected(), op, args, io);
+    if (command === 'approvals') {
+      if (!op || op === 'list') return approvals(args, selected());
+      if (op === 'watch') return watch(selected(), args, io);
+      if (op === 'show') return review(id, selected());
+      if (op === 'approve' && !personal) return decide(id, 'allow', args);
+      throw usage(entry.usage);
+    }
+    if (command === 'logs') return op === 'tail' ? tail(selected(), args, io) : exportLogs(selected(), args, io, opts);
+    if (command === 'receipts') return receipt(selected(), args, io, opts);
+    return inspectStudio({ entry, args }, selected, io);
   }
   if (args._.length && ['version', 'completion', 'test', 'login', 'connect', 'init', 'demo', 'status', 'adapters'].includes(command)) {
     throw usage(`Usage: ${entry.usage}`);
@@ -1892,12 +1930,12 @@ async function dispatch({ entry, args, sub, raw }) {
     const config = readConfig();
     const key = process.env.OSUITE_API_KEY ? 'OSUITE_API_KEY' : 'DASHCLAW_API_KEY';
     const source = config.apiKey ? credentialSources.get(key) || 'environment' : null;
-    return status({ config, getClient: requireClient, source, env: SHELL_ENV, version: pkg.version, io });
+    return status({ config, getClient: requireClient, source, env: SHELL_ENV, version: pkg.version, io, personal: diagnosisReport.personal, personalText });
   }
   if (command === 'explain') return printExplanation(args._.join(' '));
   if (command === 'adapters') return printRuntimeCoverage(args);
   if (command === 'adapter') return enterpriseAdapter(args);
-  if (command === 'external') return external(args);
+  if (command === 'external') return external(args, personal || requireClient());
   if (command === 'connect') {
     opts.connecting = !args['dry-run'] && !args['migrate-legacy'];
     await connect(args._[0] || 'auto', args);
@@ -1931,13 +1969,38 @@ async function dispatch({ entry, args, sub, raw }) {
   throw usage('Usage: osuite mcp --controlled-transfers');
 }
 
+let personalText, personalError;
+async function selectIdentity(parsed) {
+  const { entry, command, args } = parsed;
+  if (command === 'api') readPath(args._[0], args);
+  if (['auth', 'workspace'].includes(command)) return;
+  if (entry.auth === 'both' && !CONTROLLED_TRANSFER_CLI && !NATIVE_RUNTIME_DOCTOR) {
+    const { diagnosePersonal, personalLine } = await import('./cli/personalAuth.mjs');
+    const diagnosis = await diagnosePersonal(opts);
+    diagnosisReport.personal = diagnosis.info;
+    personalError = diagnosis.error;
+    personalText = personalLine(diagnosisReport.personal);
+    if (command === 'doctor') write(personalText);
+  } else if (entry.auth === 'personal' || entry.auth === 'personal or project') {
+    const { personalClient, signedIn } = await import('./cli/personalClient.mjs');
+    if (entry.auth === 'personal' || opts.workspace || signedIn()) {
+      parsed.personal = await personalClient(opts);
+      return;
+    }
+  } else if (opts.workspace) throw usage('This command does not use personal workspaces.');
+  if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
+  if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
+    process.env.OSUITE_BASE_URL = opts['base-url'];
+  }
+}
+
 async function main() {
   const parsed = parse(process.argv.slice(2));
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
   io = output(opts);
   if (help || ['completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
-    'agents identities', 'keys', 'policies', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
+    'auth', 'workspace', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       const extra = topic === 'agents' ? '\n\n' + helpText(registry.find(item => item.path === 'agents'), pkg.version) : '';
       return io.data({ topic, text: topics[topic] }, topics[topic] + extra);
@@ -1957,10 +2020,6 @@ async function main() {
   CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(command)
     && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
   NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
-  if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
-  if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
-    process.env.OSUITE_BASE_URL = opts['base-url'];
-  }
   checkIdentity = observeResponses({ debug: opts.debug && !opts.json, onRevoked: command === 'mcp' ? () => process.stdin.destroy() : undefined });
   const interrupt = () => {
     const message = ['login', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run osuite ${command} again to resume.` : 'Interrupted.';
@@ -1969,16 +2028,31 @@ async function main() {
   };
   process.once('SIGINT', interrupt);
   try {
+    await selectIdentity(parsed);
     await dispatch(parsed);
     checkIdentity();
     if (command === 'doctor' && opts.json) {
-      io.data({ ok: !process.exitCode, ...diagnosisReport });
+      io.data({ ok: !process.exitCode && !personalError, ...diagnosisReport });
       if (process.exitCode) {
         const failed = diagnosisReport.checks.find(check => check.status === 'fail') || diagnosisReport.checks.find(check => check.fix);
         throw Object.assign(new Error(failed?.detail || 'Diagnosis failed.'), { code: 'DIAGNOSIS_FAILED', next: [failed?.fix || 'osuite doctor'] });
       }
     }
+    if (personalError && !process.exitCode) throw personalError;
     if (!['codex', 'mcp'].includes(command)) io.flush(entry);
+  } catch (err) {
+    if (err.handoff && parsed.personal) {
+      process.exitCode = 5;
+      return output({ ...opts, json: Boolean(opts.json) }).data({ status: 'needs_human', studio_url: err.handoff },
+        'HUMAN_IN_STUDIO_REQUIRED  A person must do this in Studio.\nOpen  ' + err.handoff);
+    }
+    if (diagnosisReport.personal && !['NOT_CONNECTED', 'DIAGNOSIS_FAILED'].includes(err.code)
+        && err !== personalError) {
+      const project = { agent_id: readConfig().agentId, identity: err.code === 'AGENT_IDENTITY_REVOKED' ? 'revoked' : 'error' };
+      if (opts.json) io.data({ ok: false, ...diagnosisReport, project });
+      else if (command === 'status') io.line(personalText);
+    }
+    throw err;
   } finally { process.removeListener('SIGINT', interrupt); }
 }
 

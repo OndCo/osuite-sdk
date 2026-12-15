@@ -6,5 +6,5 @@ global.fetch = deny;
 for (const module of ['node:http', 'node:https']) {
   require(module).get = require(module).request = deny;
 }
-require('node:child_process').spawn = deny;
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) require('node:child_process')[name] = deny;
 require('node:module').syncBuiltinESMExports();

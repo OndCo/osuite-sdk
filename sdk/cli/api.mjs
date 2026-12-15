@@ -24,6 +24,7 @@ export function posture(client, name) {
 }
 
 export async function http(client, path, options = {}) {
+  if (client.http) return client.http(path, options);
   const res = await fetch(client.baseUrl + path, {
     method: options.method, headers: { 'x-api-key': client.apiKey, ...options.headers },
     signal: options.signal ?? AbortSignal.timeout(15000), redirect: 'error',
@@ -35,9 +36,9 @@ export async function http(client, path, options = {}) {
   return res;
 }
 
-function readPath(input, args) {
+export function readPath(input, args) {
   const method = (args.method || 'GET').toUpperCase();
-  if (!['GET', 'HEAD'].includes(method)) throw usage('Only GET and HEAD are available, write methods arrive with personal sign-in');
+  if (!['GET', 'HEAD'].includes(method)) throw usage('Only GET and HEAD are available.');
   if (!input || /^(?:[a-z]+:|\/\/)|[\\#\s]/i.test(input)) throw usage('Use a relative Studio API path.');
   const path = input.replace(/^\/?(?:api\/)?/, '');
   const url = new URL('/api/' + path, 'https://studio.invalid');
@@ -94,7 +95,7 @@ export async function inspectStudio({ entry, args }, getClient, io) {
     case 'agents identities list':
       try { return io.data((await client._request('/api/identities')).identities); }
       catch (error) {
-        if (error.status === 403) error.hint = nextSteps.ADMIN_REQUIRED[0];
+        if (!client.http && error.status === 403) error.hint = nextSteps.ADMIN_REQUIRED[0];
         throw error;
       }
     case 'runtimes list':

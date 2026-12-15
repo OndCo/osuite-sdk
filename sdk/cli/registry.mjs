@@ -6,6 +6,7 @@ const number = (name, description, fallback) => option(name, 'integer', descript
 export const globals = [
   bool('help', 'Show command help.', 'h'),
   option('json', 'fields', 'Print JSON, optionally selecting comma-separated fields.'),
+  value('workspace', 'Use this personal workspace ID for one command.', null, 'w'),
   value('project', 'Run from this project directory.', '.', 'C'),
   value('base-url', 'Studio URL. For external configure this sets the provider URL.'),
   bool('no-input', 'Disable prompts, animation and color.'),
@@ -30,6 +31,8 @@ const since = value('since', 'ISO date or duration such as 1h or 7d.');
 const agent = value('agent', 'Filter by agent ID.');
 const evaluator = value('evaluator', 'Studio evaluator ID.');
 const flags = {
+  'policies export-preapprovals revoke': [number('version', 'Expected version. Omit to read the active version.')],
+  'runtimes posture set': [value('on-guard-unavailable', 'Set to block or omit to keep the current setting.')],
   'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
   'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
   'approvals approve': reason, 'approvals deny': reason,
@@ -68,6 +71,11 @@ const flags = {
     value('model', 'Codex model.'), value('sandbox', 'read-only or workspace-write.')],
 };
 const examples = {
+  'auth login': 'auth login --no-browser', 'workspace use': 'workspace use org_123',
+  'agents identities revoke': 'agents identities revoke agent_123',
+  'policies edit': 'policies edit pol_123', 'policies delete': 'policies delete pol_123',
+  'policies export-preapprovals revoke': 'policies export-preapprovals revoke exp_123 --version 1',
+  'keys revoke': 'keys revoke key_123', 'runtimes posture set': 'runtimes posture set codex strict',
   'decisions list': 'decisions list --since 1h --json id,verdict,agent,summary',
   'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
   'approvals approve': 'approvals approve act_123 --reason "release window"', 'approvals deny': 'approvals deny act_123',
@@ -84,19 +92,47 @@ const examples = {
 
 
 // Keep discovery independent of configuration, authentication and command imports.
+export const sections = {
+  'Get started': 'login connect status doctor test',
+  Govern: 'approvals decisions policies agents runtimes keys logs',
+  Proofs: 'receipts checkpoint',
+  Account: 'auth workspace',
+  More: 'api adapters adapter external init codex mcp try explain demo completion help version',
+};
+const personalOnly = new Set([
+  'approvals deny', 'agents identities list', 'agents identities revoke', 'runtimes posture set',
+  'keys list', 'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
+]);
+export const management = new Set([
+  'approvals deny', 'approvals approve', 'agents identities revoke', 'runtimes posture set',
+  'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
+  'policies export-preapprovals list', 'policies export-preapprovals add', 'policies export-preapprovals revoke',
+]);
+
+function identity(path, handler) {
+  if (['auth', 'workspace'].includes(handler) || personalOnly.has(path) || path.startsWith('policies export-preapprovals')) return 'personal';
+  if (['status', 'doctor'].includes(handler)) return 'both';
+  if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
+      || ['receipts get', 'external', 'external status', 'external providers'].includes(path)) return 'personal or project';
+  if (['test', 'try', 'external', 'mcp', 'login', 'connect', 'codex'].includes(handler)) return 'project credentials';
+  return 'none';
+}
+
 export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
   const handler = path.split(' ')[0];
-  const connected = ['test', 'try', 'status', 'decisions', 'approvals', 'external', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
-    || path === 'receipts get' || path === 'codex exec' || path === 'mcp';
+  const section = Object.keys(sections).find(key => sections[key].split(' ').includes(handler));
   const positional = {
+    'workspace use': 'workspaceId', 'agents identities revoke': 'agentId', 'keys revoke': 'id',
+    'policies export-preapprovals revoke': 'id', 'policies edit': 'id', 'policies delete': 'id',
+    'runtimes posture set': 'runtime mode',
     'decisions show': 'id', 'decisions trace': 'id', 'approvals show': 'actionId', 'approvals approve': 'actionId',
     'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'agents show': 'id',
     'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
   }[path];
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   registry.push({ path, aliases, summary, ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...globals, ...(flags[path] || flags[handler] || [])], auth: connected ? 'project credentials' : 'none',
+    flags: [...globals, ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
 
@@ -110,7 +146,15 @@ add('demo', 'Record a labeled sample in a loopback Demo Studio.', '[--base-url U
 add('doctor', 'Check credentials, Studio and project hooks. Native and controlled transfer modes run separately.', '[--runtime sdk|mcp] [--controlled-transfers]');
 add('mcp', 'Serve controlled transfer tools over stdio on Node 24.', '--controlled-transfers');
 add('try', 'Rehearse a fixed terminal acknowledgement.', '[--timeout-ms N]');
-add('status', 'Inspect the project connection to Studio.');
+add('status', 'Show project and personal identities separately.');
+add('auth', 'Manage your personal Studio session.', '<command>');
+add('auth login', 'Sign in personally with a Studio device code.', '[--no-browser] [--base-url ORIGIN]');
+add('auth logout', 'Revoke and remove your personal session.');
+add('auth status', 'Check personal sign-in and membership.', '[--json]');
+add('workspace', 'Select your personal workspace.', '<command>');
+add('workspace list', 'List current memberships and roles.');
+add('workspace use', 'Save the default for this account and Studio.', '<workspaceId>');
+add('workspace show', 'Show the selected workspace and role.');
 add('explain', 'Preview how CAVA interprets a command.', '"git push origin main"');
 add('decisions', 'Browse recorded decisions.', '<command>');
 add('decisions list', 'List recent decisions.', '[--status STATUS] [--agent ID] [--since TIME] [--limit N] [--offset N]');
@@ -130,17 +174,28 @@ add('policies list', 'List workspace policies.');
 add('policies show', 'Inspect one policy.', '<id>');
 add('policies test', 'Run Studio tests against active policies. Studio records the test run.', '[--evaluator ID]');
 add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
+add('policies create', 'Request the Studio link to create a policy.');
+add('policies edit', 'Request the Studio link to edit a policy.', '<id>');
+add('policies delete', 'Request the Studio link to delete a policy.', '<id>');
+add('policies export-preapprovals', 'Manage exact export scopes.', '<command>');
+add('policies export-preapprovals list', 'List export scopes and versions as owner or admin.');
+add('policies export-preapprovals revoke', 'Revoke one active export scope.', '<id> [--version N]');
+add('policies export-preapprovals add', 'Open Studio to add a scope. Supply an explicit HTTPS destination path, tool_name, data_classification, agent_id, credential_id and 64-hex key_fingerprint. Optional destination_tenant_id and future UTC expires_at. No wildcards.');
 add('agents', 'Inspect workspace agents.', '<command>');
 add('agents list', 'List workspace agents.');
 add('agents show', 'Inspect an agent.', '<id>');
-add('agents identities', 'Inspect registered agent identities.', 'list');
-add('agents identities list', 'List identities with a workspace admin key.');
+add('agents identities', 'Manage registered agent identities.', '<command>');
+add('agents identities list', 'List identities as a personal workspace admin.');
+add('agents identities revoke', 'Revoke one agent identity.', '<agentId>');
 add('runtimes', 'Read runtime and posture information.', '<command>');
 add('runtimes list', 'List runtime adapters.');
 add('runtimes show', 'Inspect a runtime.', '<runtime>');
-add('runtimes posture', 'Read Studio governance posture.', 'get <runtime>');
+add('runtimes posture', 'Inspect or tighten Studio governance posture.', '<command>');
 add('runtimes posture get', 'Read posture for this project agent.', '<runtime>');
-add('keys', 'Inspect workspace key metadata.', 'list');
+add('runtimes posture set', 'Show the proposed posture and ask Studio to apply it.', '<runtime> <observe|enforce|strict> [--on-guard-unavailable block]');
+add('keys', 'Manage workspace API keys.', '<command>');
+add('keys revoke', 'Revoke one API key.', '<id>');
+add('keys create', 'Request the Studio link to create a key.');
 add('keys list', 'List key metadata without secrets.');
 add('api', 'Read a Studio API path. Only GET and HEAD are available.', '<path> [--method GET|HEAD] [--query k=v]');
 add('adapters', 'Inspect runtime coverage.', '[status|coverage]', ['coverage']);
@@ -214,7 +269,13 @@ export function resolvePath(words) {
 export function helpText(entry, version) {
   const lines = entry ? [entry.summary, '', `Usage  ${entry.usage}`] : [`OSuite CLI v${version}`, 'Connect this project with osuite login.'];
   const commands = children(entry?.path).filter(p => paths.get(p).path === p);
-  if (commands.length) lines.push('', 'Commands', ...commands.map(p => `  osuite ${p.padEnd(20)} ${paths.get(p).summary}`));
+  const row = p => `  osuite ${p.padEnd(20)} ${paths.get(p).summary}`;
+  if (!entry) {
+    for (const [title, names] of Object.entries(sections)) lines.push('', title, ...names.split(' ').map(row));
+  } else {
+    if (commands.length) lines.push('', 'Commands', ...commands.map(row));
+    if (entry.auth !== 'none') lines.push('', 'Identity  ' + entry.auth);
+  }
   if (entry?.aliases.length) lines.push('', `Aliases  ${entry.aliases.join(', ')}`);
   lines.push('', 'Options', ...(entry?.flags || globals).map(flag => {
     const label = (flag.short ? `-${flag.short}, ` : '') + '--' + flag.name
@@ -222,7 +283,7 @@ export function helpText(entry, version) {
     return `  ${label.padEnd(32)} ${flag.description}`;
   }));
   if (entry) lines.push('', 'Examples', ...entry.examples.map(line => `  ${line}`));
-  else lines.push('', 'Topics  osuite help agents | exit-codes | json | environment');
+  else lines.push('', 'Topics  osuite help identities | agents | exit-codes | json | environment');
   if (!entry) lines.push('', 'Run "osuite help <command>" for usage.');
   return lines.join('\n');
 }

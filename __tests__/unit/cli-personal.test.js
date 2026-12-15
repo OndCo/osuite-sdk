@@ -1,0 +1,252 @@
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { mockStudio } from '../fixtures/cli-studio.mjs';
+import { terminal } from '../fixtures/cli-personal.mjs';
+
+let home, project, studio, shell;
+beforeEach(async () => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'osuite-personal-'));
+  project = path.join(home, 'project');
+  fs.mkdirSync(project);
+  studio = await mockStudio();
+  shell = terminal(home, project);
+});
+afterEach(async () => {
+  await studio.close();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+const run = (cmd, options) => shell.run(cmd.split(' '), options);
+const projectEnv = () => ({ OSUITE_API_KEY: studio.key, OSUITE_BASE_URL: studio.url, OSUITE_AGENT_ID: 'mock-agent' });
+async function login(url = studio.url) {
+  const result = await run('auth login --no-browser --debug --base-url ' + url);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stderr).toContain(url + '/cli/login#code=OS-K7QP2M');
+  expect(result.stderr).toContain('Waiting for approval');
+  expect(result.stderr).not.toContain('?code=');
+  expect(shell.size()).toBe(1);
+}
+async function select() {
+  await login();
+  const result = await run('workspace use org_mock');
+  expect(result.code, result.stderr).toBe(0);
+}
+
+it('uses the device handoff and stores only account-scoped metadata outside the project', async () => {
+  studio.polls = ['pending', 'slow'];
+  await login();
+  expect(studio.requests.map(r => r.path.split('/').at(-1))).toEqual(['start', 'poll', 'poll', 'poll']);
+  expect((await run('decisions list')).code).toBe(2);
+  expect(JSON.parse((await run('workspace list --json')).stdout)).toEqual(studio.workspaces);
+  expect((await run('workspace use org_missing')).code).toBe(4);
+  expect((await run('workspace use org_mock')).code).toBe(0);
+  expect((await run('workspace show --workspace=org_other')).stdout).toContain('Other');
+  expect(JSON.parse((await run('auth status --json')).stdout)).toMatchObject({ user: studio.user, workspace: { id: 'org_mock' } });
+  expect(studio.requests.filter(r => r.path.endsWith('/me')).every(r => r.personal && !r.project && !r.org)).toBe(true);
+  expect(fs.readdirSync(project)).toEqual([]);
+  const metadata = fs.readdirSync(home, { recursive: true }).find(p => p.endsWith('personal.json'));
+  expect(fs.readFileSync(path.join(home, metadata), 'utf8')).not.toMatch(/osuite_cli_|person@|access|refresh_token/);
+  expect((await run('auth logout')).code).toBe(0);
+  expect(shell.size()).toBe(0);
+  studio.user.id = 'usr_another';
+  await login();
+  expect((await run('workspace show')).code).toBe(2);
+  studio.user.id = 'usr_1';
+  await login();
+  expect((await run('workspace show')).stdout).toContain('org_mock');
+  const other = await mockStudio();
+  try {
+    await login(other.url);
+    expect((await run('workspace show')).code).toBe(2);
+  } finally { await other.close(); }
+});
+
+it('fails closed on unavailable storage, disabled auth, rejected device codes and unsafe handoffs', async () => {
+  const cmd = 'auth login --no-browser --base-url ' + studio.url;
+  shell.locked = true;
+  const result = await run(cmd + ' --json');
+  expect(result.code).toBe(3);
+  expect(JSON.parse(result.stderr).error.hint).toContain('secret-tool');
+  shell.locked = false;
+  for (const url of ['http://example.invalid', studio.url + '/extra', 'https://user:pass@example.invalid']) {
+    expect((await run('auth login --base-url ' + url)).code).toBe(2);
+  }
+  expect(studio.requests).toHaveLength(0);
+  studio.disabled = true;
+  expect((await run(cmd)).stderr).toContain('CLI_PERSONAL_AUTH_DISABLED');
+  studio.disabled = false;
+  studio.link = 'https://untrusted.example.test/cli/login#code=OS-K7QP2M';
+  const unsafe = await run(cmd);
+  expect(unsafe.code).toBe(1);
+  expect(unsafe.stderr).not.toContain('untrusted');
+  studio.link = null;
+  studio.polls = ['deny', 'expired'];
+  expect((await run(cmd)).stderr).toContain('ACCESS_DENIED');
+  expect((await run(cmd)).stderr).toContain('EXPIRED_TOKEN');
+  expect(shell.size()).toBe(0);
+});
+
+it('pins personal reads before loading project env, supports streams, and never downgrades after errors', async () => {
+  await select();
+  const other = await mockStudio();
+  try {
+    fs.writeFileSync(path.join(project, '.env'), 'OSUITE_BASE_URL=' + other.url + '\nOSUITE_API_KEY=' + other.key + '\n', { mode: 0o600 });
+    const start = studio.requests.length;
+    for (const cmd of ['decisions list', 'decisions show act_1', 'decisions trace act_1', 'approvals show act_1', 'approvals list',
+      'policies list', 'agents list', 'agents identities list', 'runtimes posture get codex', 'receipts get act_1',
+      'logs export', 'api actions -X HEAD', 'api actions -f limit=1']) {
+      const r = await run('-w org_other ' + cmd + ' --json');
+      expect(r.code, cmd + ' ' + r.stderr).toBe(0);
+    }
+    expect(studio.requests.slice(start).every(r => r.personal && !r.project && r.org === 'org_other')).toBe(true);
+    expect(JSON.parse((await run('keys list --json')).stdout)).toEqual([{ id: 'k1', role: 'member' }]);
+    expect((await run('logs tail --json', { stopAfter: 1 })).code).toBe(130);
+    expect((await run('api actions -X POST')).code).toBe(2);
+    expect((await run('api actions --base-url ' + other.url)).code).toBe(2);
+    expect((await run('approvals deny act_1')).code).toBe(2);
+    expect((await run('approvals deny act_1 -w org_mock')).code).toBe(0);
+    expect((await run('decisions list -w org_missing')).code).toBe(4);
+    studio.forbid = true;
+    expect((await run('decisions list')).code).toBe(4);
+    studio.forbid = false;
+    studio.redirect = other.url + '/api/actions';
+    expect((await run('decisions list')).code).toBe(1);
+    shell.locked = true;
+    expect((await run('decisions list')).code).toBe(3);
+    expect(other.requests).toHaveLength(0);
+  } finally { await other.close(); }
+});
+
+it('sends precisely the five tightening payloads with a full posture and no project credential', async () => {
+  await select();
+  const start = studio.requests.length;
+  expect((await run('deny act_1 --reason duplicate')).code).toBe(0);
+  expect((await run('agents identities revoke agent_1')).code).toBe(0);
+  expect((await run('keys revoke key_1')).code).toBe(0);
+  expect((await run('policies export-preapprovals revoke exp_1')).code).toBe(0);
+  const result = await run('runtimes posture set codex strict --on-guard-unavailable block');
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stderr).toMatch(/observe → strict.*allow → block/);
+  const requests = studio.requests.slice(start);
+  expect(requests.every(r => r.personal && r.org === 'org_mock' && !r.project)).toBe(true);
+  expect(requests).toMatchObject([
+    { path: '/api/approvals/act_1', method: 'POST', body: { decision: 'deny', reasoning: 'duplicate' } },
+    { path: '/api/identities/agent_1', method: 'DELETE', hasBody: false },
+    { path: '/api/keys', method: 'DELETE', hasBody: false },
+    { path: '/api/policies/export-preapprovals', method: 'GET' },
+    { method: 'DELETE', body: { id: 'exp_1', version: 2 } },
+    { path: '/api/runtimes/codex_hooks/posture', method: 'GET' },
+    { path: '/api/runtimes/codex_hooks/posture', method: 'POST', revision: expect.any(String) },
+  ]);
+  expect([...requests[2].query]).toEqual([['id', 'key_1']]);
+  expect(requests[6].body).toEqual({ posture: { mode: 'strict', on_guard_unavailable: 'block', require_signature: true,
+    require_assumption_capture: true, approval_timeout_seconds: 75 } });
+  expect((await run('policies export-preapprovals revoke exp_1 --version 3')).code).toBe(1);
+  expect(studio.requests.at(-1).body).toEqual({ id: 'exp_1', version: 3 });
+  const count = studio.requests.length;
+  for (const cmd of ['approvals deny act_1 --reason ' + 'x'.repeat(1001), 'policies export-preapprovals revoke exp_1 --version 0',
+    'runtimes posture set codex strict --on-guard-unavailable allow', 'runtimes posture set codex other', 'keys revoke one two']) {
+    expect((await run(cmd)).code).toBe(2);
+  }
+  expect(studio.requests.length).toBe(count);
+});
+
+it('lets Studio decide loosenings, validates links, and re-reads conflicts without another write', async () => {
+  await select();
+  for (const [cmd, method] of [['approvals approve act_1', 'POST'], ['policies create', 'POST'], ['policies edit pol_1', 'PATCH'],
+    ['policies delete pol_1', 'DELETE'], ['policies export-preapprovals add', 'POST'], ['keys create', 'POST'],
+    ['runtimes posture set codex observe', 'POST']]) {
+    const r = await run(cmd + ' --json');
+    expect(r.code, cmd + r.stderr).toBe(5);
+    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', studio_url: expect.stringContaining(studio.url + '/') });
+    expect(studio.requests.at(-1).method).toBe(method);
+  }
+  studio.reviewLink = 'https://untrusted.example.test/';
+  const invalid = await run('keys create');
+  expect(invalid.code).toBe(1);
+  expect(invalid.stdout + invalid.stderr).not.toContain('untrusted');
+  studio.race = true;
+  const changed = await run('runtimes posture set codex strict');
+  expect(changed.code).toBe(1);
+  expect(changed.stderr).toContain('75 → 76');
+  expect(studio.requests.slice(-3).map(r => r.method)).toEqual(['GET', 'POST', 'GET']);
+});
+
+it('serializes expiry across processes, retries once, and never resends a lost refresh', async () => {
+  await select();
+  studio.expired = true;
+  const races = await Promise.all(Array.from({ length: 5 }, () => run('decisions list --debug')));
+  expect(races.map(r => r.code)).toEqual([0, 0, 0, 0, 0]);
+  const count = () => studio.requests.filter(r => r.path.endsWith('/refresh')).length;
+  expect(count()).toBe(1);
+  studio.alwaysExpired = true;
+  expect((await run('auth status')).code).toBe(3);
+  expect(count()).toBe(2);
+  studio.lost = true;
+  const lost = await run('decisions list --json', { env: projectEnv() });
+  expect(lost.code).toBe(3);
+  expect(JSON.parse(lost.stderr).error.code).toBe('REFRESH_UNCERTAIN');
+  expect(shell.size()).toBe(0);
+  expect((await run('auth status')).code).toBe(3);
+  expect(count()).toBe(3);
+  expect(studio.requests.some(r => r.project)).toBe(false);
+});
+
+it('clears a revoked family or reused refresh and preserves project revocation in both diagnostics', async () => {
+  await select();
+  studio.projectRevoked = true;
+  for (const command of ['status', 'doctor']) {
+    const r = await run(command + ' --json', { env: projectEnv() });
+    expect(r.code, r.stderr).toBe(4);
+    expect(JSON.parse(r.stdout)).toMatchObject({ personal: { status: 'signed_in' }, project: { identity: 'revoked' } });
+    expect(JSON.parse(r.stderr).error.code).toBe('AGENT_IDENTITY_REVOKED');
+  }
+  studio.projectRevoked = false;
+  studio.revoked = true;
+  const r = await run('decisions list --json', { env: projectEnv() });
+  expect(r.code).toBe(3);
+  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'CLI_SESSION_REVOKED', next: ['osuite auth login'] });
+  expect(studio.requests.at(-1).personal).toBe(true);
+  expect(shell.size()).toBe(0);
+  await login();
+  studio.expired = studio.reuse = true;
+  expect((await run('workspace list')).stderr).toContain('osuite auth login');
+  expect(shell.size()).toBe(0);
+});
+
+it('keeps project enrollment, hooks, test and MCP isolated even if personal storage is locked', { timeout: 60000 }, async () => {
+  await select();
+  shell.locked = true;
+  const count = shell.helpers;
+  const start = studio.requests.length;
+  for (const cmd of ['login --no-browser --base-url ' + studio.url + ' --no-test', 'test',
+    'connect codex --no-browser --base-url ' + studio.url]) {
+    const r = await run(cmd);
+    expect(r.code, r.stderr).toBe(0);
+  }
+  expect((await run('test -w org_mock')).code).toBe(2);
+  expect((await run('mcp')).code).toBe(2);
+  await run('mcp --controlled-transfers');
+  expect(shell.helpers).toBe(count);
+  expect(studio.requests.slice(start).every(r => !r.personal)).toBe(true);
+});
+
+it('has no path from runtime, hook, project SDK or MCP imports to the CLI credential modules', () => {
+  const seen = new Set();
+  function visit(file) {
+    if (seen.has(file)) return;
+    seen.add(file);
+    const code = fs.readFileSync(file, 'utf8');
+    expect(code, file).not.toMatch(/personalClient|personalAuth|keychain\.mjs|personal\.json|osuite_cli_(?:at|rt|dc)_|secret-tool|ai\.osuite\.cli/);
+    for (const [, spec] of code.matchAll(/(?:from\s*|(?:import|require)\s*\(?\s*)['"](\.[^'"]+)['"]/g)) {
+      const child = path.resolve(path.dirname(file), spec);
+      if (/\.[mc]?js$/.test(child) && fs.existsSync(child)) visit(child);
+    }
+  }
+  for (const f of ['osuite.js', 'index.cjs', 'projectHooks.js', 'controlled-transfers-stdio.mjs', 'credentials.js',
+    ...fs.readdirSync('sdk/runtime', { recursive: true }).filter(f => /\.[mc]?js$/.test(f)).map(f => 'runtime/' + f)]) {
+    visit(path.resolve('sdk', f));
+  }
+  expect(seen.size).toBeGreaterThan(10);
+});

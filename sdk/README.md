@@ -621,15 +621,58 @@ OSuite uses standard HTTP status codes and custom error classes:
 
 ## CLI
 
-Run `osuite login` from the project root. Studio approves a project identity.
-Use `osuite connect codex|claude-code|cursor|sdk|mcp` for a single runtime.
-Codex and Claude Code default to enforce. Cursor defaults to observe.
-Observe only: actions are not blocked and approvals are not enforced.
+Run `osuite --help` to browse commands, `osuite help <command>` for examples,
+or `osuite help --json` for the registry with sections, aliases, identity
+requirements and flags. `osuite completion bash|zsh|fish|powershell` generates
+shell completions. See `osuite help identities`, `help agents`, `help json`,
+`help environment` and `help exit-codes` for automation.
 
-```bash
-osuite status --json
-osuite doctor
-osuite decisions list --since 1h --json id,verdict,agent,summary
+| Section | Commands |
+| --- | --- |
+| Get started | login, connect, status, doctor, test |
+| Govern | approvals, decisions, policies, agents, runtimes, keys, logs |
+| Proofs | receipts, checkpoint |
+| Account | auth, workspace |
+| More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |
+
+### Personal sign-in
+
+Use a Studio with personal CLI access enabled. Check the short code and the
+account in Studio before granting access. On a remote terminal, use
+`--no-browser` and open the printed link on a trusted device.
+
+```sh
+osuite auth login --no-browser
+osuite auth status --json
+osuite workspace list
+osuite workspace use org_123
+osuite workspace show
+osuite -w org_456 decisions list --since 1h --json id,verdict,agent,summary
+```
+
+For another Studio, supply `--base-url https://studio.example.com` when
+signing in. The session stays bound to that exact origin. Project settings and
+`OSUITE_BASE_URL` cannot redirect it. `workspace use` saves a default per
+account and origin in your user configuration directory. `-w` or
+`--workspace` selects a workspace for one command. Choose explicitly when
+project credentials point to another workspace or their scope is unclear.
+
+The CLI stores the access and rotating refresh tokens together in macOS
+Keychain, Linux Secret Service (install `secret-tool`), or Windows Credential
+Manager through Windows PowerShell. Unlock the store first. If unavailable,
+personal sign-in exits 3. A lost refresh response or revoked session requires
+`osuite auth login`. Use `osuite auth logout` to revoke this session. Review
+other sessions in Studio at `/cli/sessions`.
+
+### Governance
+
+Reads prefer personal sign-in and otherwise use project credentials.
+Management reads (`agents identities list`, `keys list` and
+`policies export-preapprovals list`) require personal sign-in. Access depends
+on current membership and role. Failures never cause an identity change.
+`osuite api` supports only GET and HEAD. `-f` and `--query` add query parameters.
+
+```sh
 osuite approvals watch --json
 osuite logs tail --agent my-agent
 osuite logs export --since 7d --format csv -o activity.csv
@@ -637,34 +680,50 @@ osuite receipts get act_123 -o receipt.json
 osuite receipts verify --file receipt.json --digest "$TRUSTED_DIGEST"
 ```
 
-| Commands | Operations |
-| --- | --- |
-| `decisions` | list, show, trace |
-| `approvals` | list, show, watch, approve, deny |
-| `receipts` | get online, verify, sample and emit offline |
-| `policies` | list, show, test, simulate |
-| `agents` | list, show, identities list (workspace admin key) |
-| `runtimes` | list, show, posture get |
-| `logs`, `keys`, `api` | tail or export logs, list key metadata, read Studio paths with GET or HEAD |
-| `completion` | bash, zsh, fish, powershell |
+Streams use NDJSON with `--json`. Date filters apply to the returned results.
+Activity export covers up to 1,000 actions and 1,000 workspace logs.
+A receipt download counts against the workspace quota. Compare a basic v1
+receipt with an independently trusted SHA-256 digest. File outputs create new files.
 
-Run `osuite help <command>` for examples and `osuite help --json` for the registry.
-Use `-C DIR` to select a project. See `osuite help agents`, `help json`,
-`help environment` and `help exit-codes` for automation. Streams use NDJSON with
-`--json`. Date filters apply to Studio's returned results. Activity export
-covers up to 1,000 actions and 1,000 workspace logs.
+Studio can authorize these five personal changes directly.
 
-Downloading a receipt counts against the workspace receipt quota. Compare
-a basic v1 receipt with an independently trusted SHA-256 digest. A download
-alone does not establish trust. File outputs create new files.
+```sh
+osuite approvals deny act_123 --reason "duplicate request"
+osuite agents identities revoke agent_123
+osuite policies export-preapprovals list
+osuite policies export-preapprovals revoke exp_123 --version 1
+osuite keys revoke key_123
+osuite runtimes posture set codex strict --on-guard-unavailable block
+```
 
-A project key cannot cast a human vote. When Studio returns
-`HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, share the review URL with the reviewer and stop
-(exit 5). Where Studio explicitly allows key decisions, those remain
-programmatic. The aliases `approvals`, `approve`, `deny`, `review`, `receipt`
-and `coverage` remain available. Use `osuite try` for a fixed demonstration
-requiring explicit human approval. It never runs an arbitrary command.
+Omit `--version` to read the active scope version first. The CLI shows the
+current and proposed posture before sending the merged settings. Studio
+decides whether the change increases enforcement. If a concurrent update
+intervenes, review the displayed difference before trying again.
 
+Personal `approvals approve`, `policies create|edit|delete`,
+`policies export-preapprovals add`, `keys create` and looser posture changes
+request a link from Studio. On `HUMAN_IN_STUDIO_REQUIRED` the CLI exits 5
+with `{"status":"needs_human","studio_url":"…"}` in JSON mode. A person
+completes the operation in Studio. Export scopes require an explicit HTTPS
+destination path, `tool_name`, `data_classification`, `agent_id`,
+`credential_id` and a 64-hex `key_fingerprint`. Optional fields include
+`destination_tenant_id` and a future UTC `expires_at`. No wildcards.
+
+### Project connection
+
+Run `osuite login` from the project root, or use `-C DIR` to select a project.
+Use `osuite connect codex|claude-code|cursor|sdk|mcp` for one runtime.
+Project login, connect, test, hooks, the SDK and MCP use only project credentials.
+`osuite status --json` and `osuite doctor` report project and personal identities
+separately. Codex and Claude Code default to enforce. Cursor defaults to observe.
+Observe only: actions are not blocked and approvals are not enforced.
+
+With a project key, `approvals approve` retains the programmatic approval rules.
+On `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, share the returned `review_url` and stop (exit 5).
+A project key cannot cast a human vote. The aliases `approvals`, `approve`,
+`deny`, `review`, `receipt` and `coverage` remain available. Use `osuite try`
+for a fixed demonstration requiring explicit human approval.
 
 Project installation refuses settings or hook paths whose symlinks resolve outside the project's real root, including linked parent directories. Credential storage also refuses any symlink, hardlink or Git-tracked destination; successful POSIX writes use mode `0600` and exact ignore entries. A browser approval alone does not retire the previous runtime credential: the versioned connection protocol waits for durable local storage and acknowledgement. If interrupted, resume the same `osuite connect` command rather than deleting its recovery journal. Manual API keys and other runtime connections are not replaced. Existing settings are merged; `disableAllHooks: true` and explicit Codex hook-disable flags stay disabled even with `--force`. Disabled setup is reported as not ready, not as a successful connection.
 

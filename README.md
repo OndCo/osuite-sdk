@@ -12,6 +12,13 @@ Save a stable business operation ID. Pass the confirmed Studio `action_id` as
 the resource's `decision_id`. Stop if Studio cannot create or return the action
 record. Never invent a decision ID.
 
+## CLI in this checkout
+
+See the [CLI command guide](sdk/README.md#cli) for personal sign-in,
+workspace selection and governance. Run `node sdk/cli.js help --json` for
+the command registry. Personal sign-in requires a Studio with the feature
+enabled. Project login and runtime enrollment remain separate.
+
 ## Start
 
 Version 2.14.0 is [published on npm](https://www.npmjs.com/package/osuite/v/2.14.0)
