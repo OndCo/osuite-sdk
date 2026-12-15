@@ -19,7 +19,10 @@ export function applyPosture(config, posture, resolution = {}) {
   const modeEvidence = { local_mode: resolution.local_mode ?? null, remote_mode: resolution.remote_mode ?? null,
     effective_mode: posture.mode, mode_source: resolution.mode_source || 'local',
     ...(posture.mode === 'observe' ? { warning: OBSERVE_WARNING } : {}) };
-  return { ...config, modeEvidence, mode: posture.mode, guardFailureMode: posture.mode === 'strict' ? 'block' : posture.on_guard_unavailable,
+  const guardObservation = posture.mode === 'observe' && resolution.source === 'remote' && !resolution.ruleRollout?.enabled
+    ? { runtime_id: config.runtimeId, provider: config.provider ?? null,
+      local_mode: posture.mode, valid_until: resolution.validUntil, revision: resolution.revision } : null;
+  return { ...config, modeEvidence, guardObservation, mode: posture.mode, guardFailureMode: posture.mode === 'strict' ? 'block' : posture.on_guard_unavailable,
     signatureMode: posture.require_signature ? 'required' : 'workspace_key_optional',
     requireAssumptionCapture: posture.require_assumption_capture, approvalTimeoutSeconds: posture.approval_timeout_seconds };
 }
@@ -174,10 +177,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
         const current = store.update(operationKey, prior => prior || { action_id: actionId, input_digest: context.tool_input_digest });
         return current.action_id === actionId && current.input_digest === context.tool_input_digest;
       } : undefined;
-    if (rememberOperation && config.mode === 'observe' && remote.source === 'remote' && !remote.ruleRollout?.enabled) {
-      context.hook_observation = { runtime_id: config.runtimeId, provider: config.provider ?? null,
-        local_mode: config.mode, valid_until: remote.validUntil, revision: remote.revision };
-    }
+    if (rememberOperation && config.guardObservation) context.hook_observation = config.guardObservation;
     const result = await admitAction(context, { api, config, ...dependencies.admission, rememberOperation,
       beforeRelease: response => validateGitPublication(context, response) });
     const dispatchBody = result.hookOperationId ? { hook_action_id: result.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
@@ -234,7 +234,8 @@ export async function runHook(data, localConfig, dependencies = {}) {
     }
     await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
       phase: result.phase || null, retry_same_operation: result.retrySameOperation === true, retry_after_seconds: result.retryAfterSeconds ?? null });
-    return result.observeOnly === true ? checkedNote('Policy would block this call.')
+    return result.observeOnly === true ? checkedNote(result.reason === 'AGENT_IDENTITY_REVOKED'
+      ? 'This agent’s identity was revoked. OSuite did not authorize the call.' : 'Policy would block this call.')
       : deny(`OSuite policy did not authorize this exact action (${result.reason}). Do not retry automatically.`);
   } catch {
     return pre ? deny('Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.')

@@ -157,6 +157,14 @@ export function createMcpServer(localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, eventContext, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest, source: 'mcp_bridge' });
       if (!fenceUnchanged(active)) return accessChanged();
       const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: response => validateGitPublication(context, response) });
+      if (admitted.identityRefused) {
+        await emitRuntimeEvent(api, config, eventContext, 'tool_blocked', admitted.actionId, {
+          decision: admitted.observeOnly ? 'observe_would_block' : 'block', reason: admitted.reason, source: 'mcp_bridge' });
+        return checkedResult(active, { authorized: false, decision: admitted.observeOnly ? 'warn' : 'block',
+          code: admitted.reason, action_id: admitted.actionId, runtime_session_id: sessionId,
+          message: admitted.reason === 'AGENT_IDENTITY_REVOKED' ? 'This agent’s identity was revoked.' : 'Agent identity refused.',
+        }, !admitted.observeOnly);
+      }
       if (admitted.actionId && (admitted.authorized || admitted.decision === 'require_approval')) {
         const key = `mcp:${admitted.actionId}`;
         const previous = store.read(key);

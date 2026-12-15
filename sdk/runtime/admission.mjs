@@ -141,7 +141,9 @@ function installCheck(payload, context) {
 
 export async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(),
   beforeRelease = async () => true, rememberOperation } = {}) {
-  const guard = await api.request('POST', '/api/guard', rememberOperation ? { ...context, hook_dispatch: 'v1' } : context);
+  // MCP and unsigned observations carry scope only on Guard, never on registration.
+  const proposal = config.guardObservation ? { ...context, hook_observation: config.guardObservation } : context;
+  const guard = await api.request('POST', '/api/guard', rememberOperation ? { ...proposal, hook_dispatch: 'v1' } : proposal);
   if (!guard.ok) {
     // Rejection, bad evidence and unknown errors are not availability failures.
     if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status,
@@ -156,6 +158,16 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed('rule_rollout_binding_invalid');
+  // A failed identity has no dispatch capability. Only a fresh server-confirmed
+  // observation may warn the host, and it never grants execution authority.
+  if (['AGENT_IDENTITY_REVOKED', 'AGENT_IDENTITY_UNKNOWN', 'AGENT_IDENTITY_KEY_INVALID',
+    'AGENT_IDENTITY_UNAVAILABLE', 'INVALID_AGENT_SIGNATURE', 'SIGNATURE_REQUIRED'].includes(guard.body.code)) {
+    const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
+    const observeOnly = Boolean(config.mode === 'observe' && !rollout.binding && proposal.hook_observation
+      && requestedDecision === 'warn' && guard.body.observe_only === true && guard.body.authorized === false
+      && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === 'warn');
+    return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
+  }
   const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
   if (operationId && !rememberOperation(operationId)) return closed('hook_operation_binding_changed', { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: 'v1' } : {};

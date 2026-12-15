@@ -255,3 +255,27 @@ describe('Runnable Node hook orchestration', () => {
     expect(JSON.parse(child.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
   });
 });
+
+describe.each(['claude', 'codex'])('Agent identity refusal in %s', host => {
+  it.each(['observe', 'enforce', 'strict'])('does not register or claim a refused identity in %s', async mode => {
+    const observed = mode === 'observe';
+    const code = 'AGENT_IDENTITY_REVOKED';
+    const { result, requests, state } = await run({ host, cfg: { mode, privateKeyBase64: 'fixture', guardFailureMode: 'allow' },
+      remote: posture(mode), onRequest: ({ endpoint }) => endpoint === '/api/guard' ? { ok: true, status: 200,
+        body: { code, action_id: 'act-test', authorized: false, decision: observed ? 'warn' : 'block',
+          observe_only: observed, receipt: { decision: observed ? 'warn' : 'blocked', policy_reference: code } } } : null });
+    expect(result.exitCode).toBe(observed ? 0 : 2);
+    if (observed) expect(result.stdout.systemMessage).toContain('revoked');
+    else expect(result.stderr).toContain(code);
+    expect(requests.some(r => r.endpoint.startsWith('/api/actions'))).toBe(false);
+    expect(requests.some(r => r.body?.event_type === 'tool_allowed')).toBe(false);
+    expect(state.has('action:tool-test')).toBe(false);
+  });
+
+  it('cannot downgrade enforce with an observe warning', async () => {
+    const { result } = await run({ host, remote: posture('observe'), cfg: { mode: 'enforce' },
+      onRequest: ({ endpoint }) => endpoint === '/api/guard' ? { ok: true, status: 200, body: {
+        decision: 'warn', observe_only: true, authorized: false, code: 'INVALID_AGENT_SIGNATURE' } } : null });
+    expect(result.exitCode).toBe(2);
+  });
+});

@@ -1627,7 +1627,8 @@ async function admitAction(context, {
   beforeRelease = async () => true,
   rememberOperation
 } = {}) {
-  const guard = await api.request("POST", "/api/guard", rememberOperation ? { ...context, hook_dispatch: "v1" } : context);
+  const proposal = config.guardObservation ? { ...context, hook_observation: config.guardObservation } : context;
+  const guard = await api.request("POST", "/api/guard", rememberOperation ? { ...proposal, hook_dispatch: "v1" } : proposal);
   if (!guard.ok) {
     if (!isTransientFailure(guard)) return closed("guard_rejected", {
       rejectedStatus: guard.status,
@@ -1649,6 +1650,18 @@ async function admitAction(context, {
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed("rule_rollout_binding_invalid");
+  if ([
+    "AGENT_IDENTITY_REVOKED",
+    "AGENT_IDENTITY_UNKNOWN",
+    "AGENT_IDENTITY_KEY_INVALID",
+    "AGENT_IDENTITY_UNAVAILABLE",
+    "INVALID_AGENT_SIGNATURE",
+    "SIGNATURE_REQUIRED"
+  ].includes(guard.body.code)) {
+    const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
+    const observeOnly = Boolean(config.mode === "observe" && !rollout.binding && proposal.hook_observation && requestedDecision === "warn" && guard.body.observe_only === true && guard.body.authorized === false && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === "warn");
+    return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
+  }
   const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
   if (operationId && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: "v1" } : {};
@@ -1865,9 +1878,17 @@ function applyPosture(config, posture, resolution = {}) {
     mode_source: resolution.mode_source || "local",
     ...posture.mode === "observe" ? { warning: OBSERVE_WARNING } : {}
   };
+  const guardObservation = posture.mode === "observe" && resolution.source === "remote" && !resolution.ruleRollout?.enabled ? {
+    runtime_id: config.runtimeId,
+    provider: config.provider ?? null,
+    local_mode: posture.mode,
+    valid_until: resolution.validUntil,
+    revision: resolution.revision
+  } : null;
   return {
     ...config,
     modeEvidence,
+    guardObservation,
     mode: posture.mode,
     guardFailureMode: posture.mode === "strict" ? "block" : posture.on_guard_unavailable,
     signatureMode: posture.require_signature ? "required" : "workspace_key_optional",
@@ -2055,15 +2076,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       const current = store.update(operationKey, (prior) => prior || { action_id: actionId, input_digest: context.tool_input_digest });
       return current.action_id === actionId && current.input_digest === context.tool_input_digest;
     } : void 0;
-    if (rememberOperation && config.mode === "observe" && remote.source === "remote" && !remote.ruleRollout?.enabled) {
-      context.hook_observation = {
-        runtime_id: config.runtimeId,
-        provider: config.provider ?? null,
-        local_mode: config.mode,
-        valid_until: remote.validUntil,
-        revision: remote.revision
-      };
-    }
+    if (rememberOperation && config.guardObservation) context.hook_observation = config.guardObservation;
     const result3 = await admitAction(context, {
       api,
       config,
@@ -2148,7 +2161,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       retry_same_operation: result3.retrySameOperation === true,
       retry_after_seconds: result3.retryAfterSeconds ?? null
     });
-    return result3.observeOnly === true ? checkedNote("Policy would block this call.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
+    return result3.observeOnly === true ? checkedNote(result3.reason === "AGENT_IDENTITY_REVOKED" ? "This agent\u2019s identity was revoked. OSuite did not authorize the call." : "Policy would block this call.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
   } catch {
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");
   }
@@ -2358,6 +2371,21 @@ function createMcpServer(localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, eventContext, "tool_preflight", null, { tool_input_digest: context.tool_input_digest, source: "mcp_bridge" });
       if (!fenceUnchanged(active)) return accessChanged2();
       const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: (response) => validateGitPublication(context, response) });
+      if (admitted.identityRefused) {
+        await emitRuntimeEvent(api, config, eventContext, "tool_blocked", admitted.actionId, {
+          decision: admitted.observeOnly ? "observe_would_block" : "block",
+          reason: admitted.reason,
+          source: "mcp_bridge"
+        });
+        return checkedResult(active, {
+          authorized: false,
+          decision: admitted.observeOnly ? "warn" : "block",
+          code: admitted.reason,
+          action_id: admitted.actionId,
+          runtime_session_id: sessionId,
+          message: admitted.reason === "AGENT_IDENTITY_REVOKED" ? "This agent\u2019s identity was revoked." : "Agent identity refused."
+        }, !admitted.observeOnly);
+      }
       if (admitted.actionId && (admitted.authorized || admitted.decision === "require_approval")) {
         const key = `mcp:${admitted.actionId}`;
         const previous = store.read(key);

@@ -210,3 +210,15 @@ describe('Node-only bundled MCP bridge', () => {
     expect((await bridge.callTool('invented', {})).isError).toBe(true);
   });
 });
+
+it.each(['observe', 'enforce', 'strict'])('does not authorize revoked identities on the %s bridge', async mode => {
+  const code = 'AGENT_IDENTITY_REVOKED';
+  const decision = mode === 'observe' ? 'warn' : 'block';
+  const { bridge, requests } = await server({ mode, guardFailureMode: 'allow',
+    onRequest: ({ endpoint }) => endpoint === '/api/guard' ? { ok: true, status: 200,
+      body: { code, action_id: 'act-test', authorized: false, decision, observe_only: mode === 'observe',
+        receipt: { decision, policy_reference: code } } } : null });
+  const response = await bridge.callTool('osuite_preflight_action', args);
+  expect(response.structuredContent).toMatchObject({ decision, code, authorized: false, effect_executed: false });
+  expect(requests.some(entry => entry.endpoint.startsWith('/api/actions'))).toBe(false);
+});
