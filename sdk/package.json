@@ -74,6 +74,7 @@
     "codexExec.mjs",
     "reviewSurface.js",
     "action-contract.cjs",
+    "approvalStatus.mjs",
     "osuite.js",
     "osuite.d.ts",
     "index.cjs",

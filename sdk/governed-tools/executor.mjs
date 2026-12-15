@@ -3,10 +3,11 @@ import { addAbortListener } from 'node:events';
 import { types } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
+import { terminalReview } from '../approvalStatus.mjs';
 import { cavaFingerprint } from '../runtime/admission.mjs';
 import { OperationJournal } from './journal.mjs';
 import { createStudioAuthority } from './authority.mjs';
-import { GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
+import { amountBinding, GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
 import { ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
 import { validNativePath } from './amount.mjs';
@@ -14,13 +15,6 @@ import { principalDelegationDigest, validPrincipalTarget } from './principal-del
 
 const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get;
 const terminalCodes = Object.freeze({ denied: 'POLICY_DENIED', expired: 'APPROVAL_EXPIRED', cancelled: 'CANCELLED' });
-
-function terminalReview(action, approval) {
-  if (action === 'expired' || approval === 'expired') return 'expired';
-  if (action === 'cancelled' || approval === 'cancelled') return 'cancelled';
-  if (action === 'blocked' || action === 'denied' || approval === 'denied') return 'denied';
-  return null;
-}
 
 function runOptions(options, allowActionReadback = false) {
   if (!options || typeof options !== 'object' || types.isProxy(options)) reject('INVALID_OPTIONS');
@@ -79,16 +73,7 @@ function registrySnapshot(bindings) {
     if (!Object.hasOwn(fields.revision || {}, 'value') || !Object.hasOwn(fields.describe || {}, 'value')
         || !safeId(fields.revision.value) || fields.revision.value.length > 128
         || typeof fields.describe.value !== 'function' || types.isProxy(fields.describe.value)) reject('INVALID_MAPPING');
-    let amount;
-    if (fields.amount) {
-      if (!Object.hasOwn(fields.amount, 'value')) reject('NATIVE_AMOUNT_UNSUPPORTED');
-      try { amount = jsonSnapshot(fields.amount.value, 1024); } catch { reject('NATIVE_AMOUNT_UNSUPPORTED'); }
-    }
-    let businessKey;
-    if (fields.businessKey) {
-      if (!Object.hasOwn(fields.businessKey, 'value')) reject('NATIVE_AMOUNT_KEY_INVALID');
-      try { businessKey = jsonSnapshot(fields.businessKey.value, 1024); } catch { reject('NATIVE_AMOUNT_KEY_INVALID'); }
-    }
+    const { amount, businessKey } = amountBinding(fields);
     const receipt = fields.ownerReceipt;
     const delegation = fields.delegation?.value;
     if (fields.delegation && (!Object.hasOwn(fields.delegation, 'value') || typeof delegation !== 'function' || types.isProxy(delegation))) reject('INVALID_MAPPING');

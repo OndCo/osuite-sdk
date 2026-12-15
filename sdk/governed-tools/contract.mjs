@@ -1,7 +1,7 @@
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, reservedSummaryField } from '../action-contract.cjs';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
-import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, nativeAmountIssue, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
+import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, displaysAmount, nativeAmountIssue, previewArguments, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
 import { isPrincipalDelegationCode } from './principal-delegation.mjs';
 
 export const CALL_SCHEMA = 'osuite.native_tool_call.v1';
@@ -62,7 +62,8 @@ export class GovernedToolError extends Error {
     const recovery = recoveryGuidance(code, status?.state, details);
     const reason = code === 'POLICY_DENIED' && typeof details?.reason === 'string'
       ? details.reason.trim().replace(/\s+/g, ' ').slice(0, 1000) : '';
-    super(`OSuite ${code}: ${reason ? `${reason} ` : ''}${recovery.message}`);
+    super(details?.validationMessage ?? `OSuite ${code}: ${reason ? `${reason} ` : ''}${recovery.message}`);
+    if (details?.path) this.path = details.path;
     this.name = 'GovernedToolError';
     this.code = code;
     this.status = status === null ? null : Object.freeze({ ...status, recovery });
@@ -74,44 +75,106 @@ export class GovernedToolError extends Error {
 }
 export function reject(code, status, details) { throw new GovernedToolError(code, status, details); }
 
+function invalid(path, validationMessage = 'Expected a lossless JSON value.', code = 'INVALID_INPUT') {
+  reject(code, null, { path, validationMessage });
+}
+
+function field(path, key) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? `${path}.${key}` : `${path}[${JSON.stringify(key)}]`;
+}
+
+// Also works on CLI runtimes predating String.prototype.isWellFormed.
+const wellFormed = value => !/[\uD800-\uDFFF]/u.test(value);
+
 // Validate descriptors before reading values: JSON.stringify alone can invoke
 // accessors/toJSON or quietly change undefined, non-finite numbers and arrays.
-export function jsonSnapshot(input, maxBytes = 65536) {
+export function jsonSnapshot(input, maxBytes = 65536, root = '$') {
   const ancestors = new Set();
   let nodes = 0;
-  function copy(value, depth) {
-    if (++nodes > 8192 || depth > 16) reject('INVALID_INPUT');
+  function copy(value, depth, path) {
+    if (++nodes > 8192 || depth > 16) invalid(path, 'JSON exceeds the depth or node limit.');
     if (value === null || typeof value === 'boolean') return value;
     if (typeof value === 'string') {
-      if (value.length > maxBytes || !value.isWellFormed()) reject('INVALID_INPUT');
+      if (value.length > maxBytes || !wellFormed(value)) invalid(path, 'Expected a well-formed string within the size limit.');
       return value;
     }
     if (typeof value === 'number') {
-      if (!Number.isFinite(value) || Object.is(value, -0)) reject('INVALID_INPUT');
+      if (!Number.isFinite(value) || Object.is(value, -0)) invalid(path, 'Expected a finite number other than negative zero.');
       return value;
     }
-    if (typeof value !== 'object' || types.isProxy(value) || ancestors.has(value)) reject('INVALID_INPUT');
+    if (value === undefined) invalid(path, 'Omit undefined fields or supply an explicit JSON value.');
+    if (typeof value !== 'object' || types.isProxy(value) || ancestors.has(value)) invalid(path);
     const array = Array.isArray(value), prototype = Object.getPrototypeOf(value);
-    if (prototype !== (array ? Array.prototype : Object.prototype) && !(prototype === null && !array)) reject('INVALID_INPUT');
+    if (prototype !== (array ? Array.prototype : Object.prototype) && !(prototype === null && !array)) invalid(path);
     const descriptors = Object.getOwnPropertyDescriptors(value);
     const keys = Reflect.ownKeys(descriptors);
-    if (keys.some(key => typeof key !== 'string' || unsafeKeys.has(key)
-      || !Object.hasOwn(descriptors[key], 'value') || (!descriptors[key].enumerable && !(array && key === 'length')))) reject('INVALID_INPUT');
     if (array && (value.length > 8192 || keys.length !== value.length + 1
-      || keys.some(key => key !== 'length' && !/^(0|[1-9][0-9]*)$/.test(key)))) reject('INVALID_INPUT');
+      || keys.some(key => typeof key !== 'string' || (key !== 'length' && !/^(0|[1-9][0-9]*)$/.test(key))))) invalid(path);
     ancestors.add(value);
     const result = array ? [] : {};
     for (const key of keys) {
       if (array && key === 'length') continue;
-      if (!key.isWellFormed()) reject('INVALID_INPUT');
-      result[key] = copy(descriptors[key].value, depth + 1);
+      if (typeof key !== 'string' || !wellFormed(key)) invalid(path);
+      const child = array ? `${path}[${key}]` : field(path, key);
+      if (unsafeKeys.has(key) || !Object.hasOwn(descriptors[key], 'value') || !descriptors[key].enumerable) invalid(child);
+      result[key] = copy(descriptors[key].value, depth + 1, child);
     }
     ancestors.delete(value);
     return Object.freeze(result);
   }
-  const snapshot = copy(input, 0);
-  if (Buffer.byteLength(canonicalJson(snapshot)) > maxBytes) reject('INVALID_INPUT');
+  const snapshot = copy(input, 0, root);
+  if (Buffer.byteLength(canonicalJson(snapshot)) > maxBytes) invalid(root, `JSON exceeds ${maxBytes} bytes.`);
   return snapshot;
+}
+
+export function buildOperationId(input) {
+  const { intent, version, sequence } = jsonSnapshot(input) ?? {};
+  if (typeof intent !== 'string' || !intent.trim()) invalid('intent', 'Supply a persistent business intent identifier.');
+  if (!(typeof version === 'string' && version.trim()) && !(Number.isSafeInteger(version) && version >= 0)) {
+    invalid('version', 'Supply a nonempty version string or a non-negative integer.');
+  }
+  if (!Number.isSafeInteger(sequence) || sequence < 0) invalid('sequence', 'Supply a non-negative integer sequence.');
+  return 'op_' + sha256(canonicalJson(['osuite.operation.v1', intent, String(version), sequence]));
+}
+
+function checkedOperationId(operationId) {
+  if (!id(operationId)) invalid('operationId',
+    'Use 1–128 ASCII letters, digits, underscores, dots or hyphens. Start with a letter, digit or underscore and avoid consecutive dots.',
+    'INVALID_OPERATION_ID');
+}
+
+function checkedParams(params) {
+  const native = jsonSnapshot(params, 32768, 'params');
+  if (!native || Array.isArray(native) || !Object.hasOwn(native, 'name') || !id(native.name)) invalid('params.name', 'Expected a valid tool name.');
+  if (!Object.hasOwn(native, 'arguments')) invalid('params.arguments', 'Supply the native arguments.');
+  for (const key of Object.keys(native)) {
+    if (key !== 'name' && key !== 'arguments') invalid(field('params', key), 'Unexpected tool parameter.');
+  }
+  return native;
+}
+
+function validation(check) {
+  try {
+    check();
+    return { ok: true };
+  } catch (error) {
+    if (!(error instanceof GovernedToolError) || !error.path) throw error;
+    return { ok: false, code: error.code, path: error.path, message: error.message };
+  }
+}
+
+export function validateOperationId(operationId) {
+  return validation(() => checkedOperationId(operationId));
+}
+
+export function validateInvocation(input) {
+  return validation(() => {
+    if (!input || typeof input !== 'object' || types.isProxy(input)) invalid('params');
+    if (!Object.hasOwn(input, 'operationId') && !Object.hasOwn(input, 'params')) return checkedParams(input);
+    const fields = Object.getOwnPropertyDescriptors(input);
+    checkedOperationId(fields.operationId?.value);
+    checkedParams(fields.params?.value);
+  });
 }
 
 export function scopeFor(config, namespace) {
@@ -150,6 +213,20 @@ function readOwnPath(input, path) {
   return path.reduce((object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined, input);
 }
 
+export function amountBinding(fields) {
+  let amount;
+  if (fields.amount) {
+    if (!Object.hasOwn(fields.amount, 'value')) reject('NATIVE_AMOUNT_UNSUPPORTED');
+    try { amount = jsonSnapshot(fields.amount.value, 1024); } catch { reject('NATIVE_AMOUNT_UNSUPPORTED'); }
+  }
+  let businessKey;
+  if (fields.businessKey) {
+    if (!Object.hasOwn(fields.businessKey, 'value')) reject('NATIVE_AMOUNT_KEY_INVALID');
+    try { businessKey = jsonSnapshot(fields.businessKey.value, 1024); } catch { reject('NATIVE_AMOUNT_KEY_INVALID'); }
+  }
+  return { amount, businessKey };
+}
+
 function nativeAmount(binding, native, description, inputDigest) {
   if (binding.amount === undefined) return {};
   if (!validUsdMapping(binding.amount)) return { issue: 'NATIVE_AMOUNT_UNSUPPORTED' };
@@ -176,20 +253,66 @@ function nativeAmount(binding, native, description, inputDigest) {
   return { amount: { ...amount, business_key: { path: keyPath, value_digest: sha256(canonicalJson(key)) } } };
 }
 
+function mappedAmount(binding, native, description) {
+  const inputDigest = sha256(canonicalJson({ tool_name: native.name, tool_input: native.arguments }));
+  return { inputDigest, ...nativeAmount(binding, native, description, inputDigest) };
+}
+
+// Accept the same name-keyed bindings as createGovernedTools. A native call
+// supplies real arguments. The CLI supplies a hypothetical policy request.
+export function previewAmountMapping(registry, input) {
+  const sample = jsonSnapshot(input, 65536, 'request');
+  const name = sample?.tool?.name ?? sample?.name;
+  if (!id(name)) invalid('tool.name', 'Expected a valid tool name.');
+  if (!registry || typeof registry !== 'object' || types.isProxy(registry)) reject('INVALID_MAPPING');
+  if (!Object.hasOwn(registry, name)) reject('UNSUPPORTED_TOOL');
+  const request = sample.request ?? {};
+  const notes = [];
+  const tools = Object.entries(Object.getOwnPropertyDescriptors(registry)).map(([key, { value }]) => {
+    if (!id(key) || !value || typeof value !== 'object' || types.isProxy(value)) reject('INVALID_MAPPING');
+    const fields = Object.getOwnPropertyDescriptors(value);
+    const binding = { ...amountBinding(fields), revision: fields.revision?.value, describe: fields.describe?.value };
+    const mapped = validUsdMapping(binding.amount);
+    const args = Object.hasOwn(sample, 'arguments') ? sample.arguments : previewArguments(binding.amount, request);
+    const native = checkedParams({ name: key, arguments: args });
+    let description = {};
+    let issue = null;
+    if (typeof binding.describe !== 'function' || types.isProxy(binding.describe) || !id(binding.revision)) {
+      issue = 'INVALID_MAPPING';
+    } else {
+      try { description = describe(binding, native.arguments); }
+      catch { issue = 'INVALID_MAPPING'; }
+    }
+    const systems = description.systems_touched ?? (fields.system?.value ? [fields.system.value] : []);
+    const result = mappedAmount(binding, native, description);
+    issue ??= result.issue ?? null;
+    const available = !!result.amount && !issue;
+    const display = displaysAmount(description.input_summary) || (key === name && request.amount_minor != null);
+    const source = available && request.signed_amount !== false ? 'signed' : (display || available ? 'display' : 'missing');
+    if (issue) notes.push(`${key}  ${issue}`);
+    if (source === 'display') notes.push(`${key} has a display-only amount.`);
+    return { name: key, systems, amount_path: mapped ? binding.amount.path : null,
+      signed_evidence_available: available, amount_source: source, issue };
+  });
+  const selected = tools.find(tool => tool.name === name);
+  const scope = sample.tool?.system ? [sample.tool.system] : selected.systems;
+  const unmapped_tools = tools.filter(tool => !tool.amount_path && (tool === selected
+    || tool.systems.some(system => scope.includes(system)))).map(tool => tool.name);
+  if (unmapped_tools.length) notes.push('Check the scope of amount rules for tools without a valid amount mapping.');
+  return { source: 'local', tool: name, amount_source: selected.amount_source, tools, unmapped_tools, notes };
+}
+
 export function makeInvocation({ config, namespace, bindings, operationId, params }) {
   const scope = scopeFor(config, namespace);
-  if (!id(operationId)) reject('INVALID_OPERATION_ID');
-  const native = jsonSnapshot(params, 32768);
-  if (!native || Array.isArray(native) || !id(native.name) || !Object.hasOwn(native, 'arguments')
-      || Object.keys(native).some(key => !['name', 'arguments'].includes(key))) reject('INVALID_INPUT');
+  checkedOperationId(operationId);
+  const native = checkedParams(params);
   if (!bindings || !Object.hasOwn(bindings, native.name)) reject('UNSUPPORTED_TOOL');
   const binding = bindings[native.name];
   if (!binding || !id(binding.revision) || typeof binding.describe !== 'function') reject('INVALID_MAPPING');
   const description = describe(binding, native.arguments);
   // The historical Hook helper normalizes null to {}. Native calls must retain
   // every JSON value exactly, including that distinction.
-  const inputDigest = sha256(canonicalJson({ tool_name: native.name, tool_input: native.arguments }));
-  const { amount, issue } = nativeAmount(binding, native, description, inputDigest);
+  const { inputDigest, amount, issue } = mappedAmount(binding, native, description);
   const bindingDigest = sha256(canonicalJson({ name: native.name, revision: binding.revision, description,
     ...(binding.amount === undefined ? {} : { amountMapping: binding.amount }),
     ...(binding.businessKey === undefined ? {} : { businessKey: binding.businessKey }),

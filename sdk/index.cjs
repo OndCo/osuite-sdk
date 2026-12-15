@@ -32,6 +32,11 @@ class OSuiteProxy {
     });
   }
 
+  async getApprovalStatus(actionId) {
+    await this._ready;
+    return this._instance.getApprovalStatus(actionId);
+  }
+
   static async create(options) {
     const mod = await loadModule();
     return new mod.OSuite(options);

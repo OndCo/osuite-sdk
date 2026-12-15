@@ -109,3 +109,20 @@ test('native MCP bridge initializes and lists tools with Node only', () => {
     assert.equal(responses[1].result.tools.length, 7);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('approval status uses the same authenticated read-only route for ESM and CommonJS', async () => {
+  const calls = [];
+  const server = createServer((request, response) => {
+    calls.push([request.method, request.url, request.headers['x-api-key']]);
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{"action_id":"act/one"}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const options = { baseUrl: `http://127.0.0.1:${server.address().port}`, apiKey: 'test-only', agentId: 'compat' };
+    const common = createRequire(import.meta.url)('../sdk/index.cjs');
+    for (const client of [new OSuite(options), new common.OSuite(options), await common.OSuite.create(options)]) {
+      assert.deepEqual(await client.getApprovalStatus('act/one'), { action_id: 'act/one' });
+    }
+    assert.deepEqual(calls, Array(3).fill(['GET', '/api/actions/act%2Fone/approval-status', 'test-only']));
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});

@@ -26,6 +26,29 @@ export interface StudioActionResponse extends StudioAction {
   approval?: { state?: string; [field: string]: unknown };
 }
 
+export interface ApprovalStatus {
+  action_id: string;
+  operation_id: string | null;
+  execution: {
+    state: 'not_started' | 'running' | 'completed' | 'failed' | 'unknown';
+    released: boolean;
+    outcome_known: boolean;
+  };
+  approval: {
+    state: 'not_required' | 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+    required: number;
+    received: number;
+    programmatic_votes: number;
+    missing: { count: number; reason: 'QUORUM_NOT_MET' | 'SECOND_APPROVER_REQUIRED' | 'DELEGATION_INVALID' | null };
+    expires_at: string | null;
+    review_url: string;
+  };
+  business: { decision: 'allow' | 'deny' | 'require_approval' | null; reason_code: string | null };
+  basis: { kind: 'policy' | 'rule' | 'approval' | 'receipt' | 'guard'; ref: string }[];
+  uncertainty: ('OUTCOME_UNKNOWN' | 'OPERATION_ID_MISMATCH' | 'APPROVAL_OPEN')[];
+  summary: string;
+}
+
 export interface OSuiteOptions {
   baseUrl: string;
   apiKey: string;
@@ -90,6 +113,7 @@ interface CoreClient extends AsyncMethods {
   createAction(action?: CreateActionInput): Promise<StudioActionResponse>;
   confirmActionId(created: StudioActionResponse): Promise<string>;
   getAction(actionId: string): Promise<StudioActionResponse>;
+  getApprovalStatus(actionId: string): Promise<ApprovalStatus>;
   updateOutcome(actionId: string, outcome?: Fields): Promise<StudioActionResponse>;
   guard(context?: Fields): Promise<any>;
   getActions(filters?: Fields): Promise<any>;

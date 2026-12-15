@@ -1,5 +1,6 @@
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, InputSummaryError, StudioActionIdError, reservedSummaryField } from './action-contract.cjs';
+import { approvalExplanation, checkActionId } from './approvalStatus.mjs';
 import { buildReviewSurface } from './reviewSurface.js';
 import { canonicalJson, safeId } from './runtime/protocol.mjs';
 
@@ -228,6 +229,11 @@ class OSuite {
     return this._request(`/api/actions/${encodeURIComponent(actionId)}`, 'GET');
   }
 
+  async getApprovalStatus(actionId) {
+    checkActionId(actionId);
+    return this._request(`/api/actions/${encodeURIComponent(actionId)}/approval-status`, 'GET');
+  }
+
   async getPendingApprovals(limit = 20, offset = 0) {
     return this.getActions({ status: 'pending_approval', limit, offset });
   }
@@ -254,14 +260,16 @@ class OSuite {
       }
 
       if (action.status === 'pending_approval') wasPending = true;
-      if (action.status === 'expired') {
-        throw new ApprovalDeniedError(
-          action.error_message || 'The approval request expired before anyone reviewed it. Ask again.',
-          'expired',
-        );
+      const explanation = approvalExplanation({ actionId, action: payload });
+      if (!explanation.execution.outcome_known) {
+        throw Object.assign(new Error(explanation.summary), { code: 'OUTCOME_UNKNOWN' });
       }
-      if (['failed', 'cancelled', 'blocked'].includes(action.status)) {
-        throw new ApprovalDeniedError(action.error_message || 'Operator denied the action.', action.status);
+      if (explanation.business.decision === 'deny' || ['expired', 'cancelled'].includes(explanation.approval.state)) {
+        throw new ApprovalDeniedError(explanation.summary, action.status);
+      }
+      if (['failed', 'blocked', 'denied', 'expired', 'cancelled'].includes(action.status)
+          || (action.status === 'running' && explanation.approval.state === 'pending')) {
+        throw Object.assign(new Error(explanation.summary), { code: 'ACTION_FAILED' });
       }
       // Denials also carry reviewer metadata; it is not permission on its own.
       if (action.status === 'running' && (action.approved_by || action.approved_at)) return action;

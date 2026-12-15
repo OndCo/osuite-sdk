@@ -42,3 +42,19 @@ export function nativeAmountIssue(code) {
   const [reason, configuration_hint] = issues[code];
   return { code, reason, configuration_hint };
 }
+
+// A summary can help a reviewer, but none of its fields can supply native evidence.
+export function displaysAmount(summary) {
+  return isObject(summary) && ['amount', 'amount_minor', 'amount_cents', 'amount_usd']
+    .some(key => Object.hasOwn(summary, key) && summary[key] != null);
+}
+
+// For a policy preview with no native arguments, put the supplied example
+// only at the actual mapping path. Never invent a business key or an amount.
+export function previewArguments(mapping, request) {
+  if (request.amount_minor == null) return {};
+  const path = validUsdMapping(mapping) ? mapping.path : ['amount_minor'];
+  const args = path.reduceRight((value, key) => ({ [key]: value }), request.amount_minor);
+  if (request.currency != null) args.currency = request.currency;
+  return args;
+}
