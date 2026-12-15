@@ -118,6 +118,58 @@ it('pins personal reads before loading project env, supports streams, and never 
   } finally { await other.close(); }
 });
 
+it('scopes explanations and amount previews to the personal workspace, including the older Studio fallback', async () => {
+  await select();
+  const options = { env: projectEnv() };
+  const explain = 'decisions explain act_1 --json';
+  const preview = 'policies preview-amount --tool pay --amount 1250 --currency USD --signed --json';
+  const start = studio.requests.length;
+  for (const workspace of ['org_mock', 'org_other']) {
+    const flag = workspace === 'org_mock' ? '' : ' --workspace ' + workspace;
+    const status = await run(explain + flag, options);
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ source: 'server', approval: { received: 1, required: 2 } });
+    const amount = await run(preview + flag, options);
+    expect(amount.code, amount.stderr).toBe(0);
+    expect(JSON.parse(amount.stdout)).toMatchObject({ amount_source: 'signed', outcome: 'allow' });
+    expect(studio.requests.slice(-2)).toMatchObject([
+      { method: 'GET', path: '/api/actions/act_1/approval-status', org: workspace },
+      { method: 'POST', path: '/api/policies/amount-preview', org: workspace },
+    ]);
+  }
+  studio.failure = 404;
+  studio.failAt = '/approval-status';
+  const fallback = await run(explain, options);
+  expect(JSON.parse(fallback.stdout)).toMatchObject({ source: 'local', action_id: 'act_1' });
+  expect(studio.requests.slice(-2)).toMatchObject([
+    { path: '/api/actions/act_1/approval-status', org: 'org_mock' },
+    { path: '/api/actions/act_1', org: 'org_mock' },
+  ]);
+  studio.forbid = true;
+  for (const cmd of [explain, preview]) expect((await run(cmd, options)).code).toBe(4);
+  expect(studio.requests.slice(start)).toHaveLength(8);
+  expect(studio.requests.slice(start).every(r => r.personal && !r.project)).toBe(true);
+});
+
+it('keeps preflight checks offline even with a locked personal session', async () => {
+  await select();
+  shell.locked = true;
+  const count = shell.helpers;
+  const start = studio.requests.length;
+  fs.mkdirSync(path.join(project, 'node_modules'));
+  fs.symlinkSync(path.resolve('sdk'), path.join(project, 'node_modules/osuite'), 'dir');
+  fs.writeFileSync(path.join(project, 'registry.mjs'), `export default {
+    pay: { revision: 'v1', describe: () => ({ action_type: 'api', declared_goal: 'Pay' }) }
+  };`);
+  for (const cmd of ['ids build --intent invoice:42 --version 1 --sequence 1', 'ids check invoice_42',
+    'doctor --imports', 'policies preview-amount --tool pay --amount 1250 --currency USD --local registry.mjs']) {
+    const result = await run(cmd + ' --json', { env: projectEnv() });
+    expect(result.code, cmd + result.stderr).toBe(0);
+  }
+  expect(shell.helpers).toBe(count);
+  expect(studio.requests).toHaveLength(start);
+});
+
 it('sends precisely the five tightening payloads with a full posture and no project credential', async () => {
   await select();
   const start = studio.requests.length;

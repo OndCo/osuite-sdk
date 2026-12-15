@@ -220,6 +220,7 @@ export async function personalClient(opts) {
     http: (path, options) => request(path, options), _request: json,
     getActions: filters => json('/api/actions', 'GET', null, filters),
     getAction: id => json('/api/actions/' + encodeURIComponent(id)),
+    getApprovalStatus: id => json('/api/actions/' + encodeURIComponent(id) + '/approval-status'),
     getActionTrace: id => json('/api/actions/' + encodeURIComponent(id) + '/trace'),
     getPendingApprovals: (limit, offset) => json('/api/actions', 'GET', null, { status: 'pending_approval', limit, offset }),
     getExternalVerifierConfig: () => json('/api/external-verifiers/config'),

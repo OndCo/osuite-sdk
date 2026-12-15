@@ -57,6 +57,27 @@ effect. Arbitrary resources and append-only ambiguity are not made exactly-once.
 npm install osuite
 ```
 
+### Check operation IDs, reviews and amount rules
+
+```bash
+osuite ids build --intent invoice:42 --version 1 --sequence 1
+osuite ids check invoice_42 --json
+osuite decisions explain act_123 --json
+osuite policies preview-amount --tool billing.pay --system billing --amount 1250 --currency USD --signed
+osuite policies preview-amount --local ./registry.mjs --tool billing.pay --amount 1250 --currency USD
+```
+
+ID checks and local mapping previews work offline. Connected explanations
+and amount previews use your selected personal workspace when signed in
+and otherwise use the project key. Neither command executes the tool.
+See the [operation and review walkthrough](GOVERNED_TOOLS.md#assign-an-operation-id-before-the-first-call)
+and the [example registry](GOVERNED_TOOLS.md#check-the-scope-of-an-amount-rule).
+
+Before startup, run `osuite doctor --imports --from .` from the application.
+With a shared read-only SDK, run `node /shared/sdk/cli.js doctor --imports --from /srv/billing`.
+The [import check](GOVERNED_TOOLS.md#check-esm-imports-before-startup) resolves
+each public ESM entry without `NODE_PATH` and exits 1 on any failure.
+
 ### Connect And Verify
 
 With Studio's acknowledged terminal enrollment enabled, start from your project directory.
@@ -208,6 +229,7 @@ The v2 SDK exposes the core governance loop plus first-class PCAA, replay, proof
 - `confirmActionId(created)` -- Read back the matching Studio record and return its `action_id`.
 - `updateOutcome(id, outcome)` -- Result recording ("X finished with Y")
 - `recordAssumption(assumption)` -- Integrity tracking ("I believe Z while doing X")
+- `getApprovalStatus(id)` -- Read execution, release, approval, business decision and uncertainty separately.
 - `waitForApproval(id)` -- Polling helper for human-in-the-loop approvals
 - `approveAction(id, decision, reasoning?)` -- Transport an approval request; default SaaS policy requires an eligible signed-in person and rejects agent-key self-approval.
 - `getPendingApprovals()` -- List actions awaiting human review
@@ -613,6 +635,7 @@ OSuite uses standard HTTP status codes and custom error classes:
 
 - `GuardBlockedError` -- Thrown when `osuite.guard()` returns a `block` decision.
 - `ApprovalDeniedError` -- Thrown when an operator denies an action during `waitForApproval()`.
+- `ACTION_FAILED` -- Polling observed a failure without a confirmed denial. Inspect the approval status and resource outcome.
 - `InputSummaryError` (`INVALID_INPUT_SUMMARY`) -- `createAction()` rejected the summary locally. Use a string or plain JSON object within 4,000 characters and omit the reserved top-level fields.
 - `StudioActionIdError` (`STUDIO_ACTION_ID_UNCONFIRMED`) -- `confirmActionId()` received an invalid creation response or a failed or mismatched read-back. Stop the resource write. With `phase: 'readback'`, you can retry the same read using the original creation response.
 - `OUTCOME_UNKNOWN` -- Studio admission or the resource result could not be confirmed. Preserve the operation ID and journal. Read `tools.status(operationId)` and check the resource's record or receipt. For controlled transfers, use `transfers.status(operationId)` with the original ID. Never resend the write. See [governed-tool errors](GOVERNED_TOOLS.md#recovery-contract) and [controlled transfer recovery](CONTROLLED_TRANSFERS.md#unknown-outcomes-and-recovery).
@@ -630,7 +653,7 @@ shell completions. See `osuite help identities`, `help agents`, `help json`,
 | Section | Commands |
 | --- | --- |
 | Get started | login, connect, status, doctor, test |
-| Govern | approvals, decisions, policies, agents, runtimes, keys, logs |
+| Govern | approvals, decisions, policies, agents, runtimes, keys, logs, ids |
 | Proofs | receipts, checkpoint |
 | Account | auth, workspace |
 | More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |

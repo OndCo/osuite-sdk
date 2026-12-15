@@ -43,6 +43,7 @@ async function run(args, { connected = true, stopAfter, onLine } = {}) {
 }
 
 const commands = [
+  'decisions explain act_1', 'policies preview-amount --tool pay --amount 1250 --currency USD',
   'status', 'doctor', 'decisions list', 'decisions show act_1', 'decisions trace act_1',
   'approvals list', 'approvals show act_1', 'approvals approve act_1', 'approvals watch',
   'receipts get act_1', 'logs tail', 'logs export', 'policies list', 'policies show pol_1', 'policies test',
@@ -307,4 +308,42 @@ it('reports missing inputs before any network request and keeps offline verifier
   const invalidReceipt = await run(['receipt', 'verify'], { connected: false });
   expect(JSON.parse(invalidReceipt.stdout).code).toBe('usage_error');
   expect(studio.requests).toHaveLength(0);
+});
+
+it('explains reviews with a read-only fallback only when the action exists', async () => {
+  const command = ['decisions', 'explain', 'act_1'];
+  const summary = await run(command);
+  expect(summary.stdout).toContain('Approval pending (1/2)');
+  expect(studio.requests.map(r => [r.method, r.path])).toEqual([['GET', '/api/actions/act_1/approval-status']]);
+  studio.failure = 404;
+  studio.failAt = '/approval-status';
+  const fallback = await run([...command, '--json']);
+  expect(fallback.code).toBe(0);
+  expect(JSON.parse(fallback.stdout)).toMatchObject({ source: 'local', action_id: 'act_1',
+    approval: { state: 'pending' }, uncertainty: ['APPROVAL_OPEN'] });
+  expect(studio.requests.slice(1).map(r => [r.method, r.path])).toEqual([
+    ['GET', '/api/actions/act_1/approval-status'], ['GET', '/api/actions/act_1'],
+  ]);
+});
+
+it('sends only the amount preview request and preserves the server answer', async () => {
+  const args = ['policies', 'preview-amount', '--tool', 'ledger.pay', '--amount', '1250', '--currency', 'USD',
+    '--system', 'billing', '--kind', 'effect', '--signed', '--json'];
+  const result = await run(args);
+  expect(JSON.parse(result.stdout)).toMatchObject({ amount_source: 'signed', outcome: 'allow' });
+  expect(studio.requests).toHaveLength(1);
+  expect(studio.requests[0]).toMatchObject({ method: 'POST', path: '/api/policies/amount-preview',
+    body: { tool: { name: 'ledger.pay', system: 'billing', kind: 'effect' },
+      request: { amount_minor: 1250, currency: 'USD', amount_path: null, signed_amount: true } } });
+  const local = path.join(root, 'registry.mjs');
+  fs.writeFileSync(local, `export default {
+    'ledger.pay': { revision: 'v1', amount: { currency: 'USD', unit: 'minor', path: ['cents'] },
+      describe: () => ({ action_type: 'api', declared_goal: 'Pay', systems_touched: ['billing'] }) },
+    record: { revision: 'v1', describe: () => ({ action_type: 'api', declared_goal: 'Record', systems_touched: ['billing'] }) }
+  };`);
+  const offline = await run([...args, '--local', local]);
+  expect(JSON.parse(offline.stdout)).toMatchObject({ source: 'local', unmapped_tools: ['record'], amount_source: 'signed' });
+  expect(studio.requests).toHaveLength(1);
+  expect((await run(args, { connected: false })).code).toBe(3);
+  expect((await run([...args, '--kind', 'invalid'])).code).toBe(2);
 });

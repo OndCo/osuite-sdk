@@ -129,7 +129,8 @@ export async function mockStudio() {
       }
       if (method === 'DELETE' && !chunks.length && (/^\/api\/identities\/[^/]+$/.test(path)
           || path === '/api/keys' && [...url.searchParams].length === 1 && url.searchParams.get('id'))) return send({ revoked: true });
-      if (!['GET', 'HEAD'].includes(method)) return human(path.startsWith('/api/policies') ? '/policies' : '/settings/keys');
+      const amountPreview = method === 'POST' && path === '/api/policies/amount-preview';
+      if (!['GET', 'HEAD'].includes(method) && !amountPreview) return human(path.startsWith('/api/policies') ? '/policies' : '/settings/keys');
       if (/^\/api\/(guard|runtime-sessions|cli|onboarding)/.test(path)) return fail('NOT_AVAILABLE_FOR_CLI', 403);
     }
     if (!personal && state.projectRevoked && project) return fail('AGENT_IDENTITY_REVOKED', 403);
@@ -206,6 +207,17 @@ export async function mockStudio() {
       const actions = state.actions.filter(a => !url.searchParams.get('status') || url.searchParams.get('status') === a.status);
       return send({ actions: actions.map(a => ({ timestamp_start: new Date().toISOString(), ...a })), total: actions.length });
     }
+    if (path === '/api/actions/act_1/approval-status' && method === 'GET') return send({
+      action_id: action.action_id, operation_id: 'op_1', execution: { state: 'not_started', released: false, outcome_known: true },
+      approval: { state: 'pending', required: 2, received: 1, programmatic_votes: 0, missing: { count: 1, reason: 'QUORUM_NOT_MET' },
+        expires_at: null, review_url: state.url + '/approvals?action=act_1' },
+      business: { decision: 'require_approval', reason_code: 'QUORUM_NOT_MET' },
+      basis: [{ kind: 'approval', ref: 'ticket_1' }], uncertainty: ['APPROVAL_OPEN'], summary: 'Approval is still open.',
+    });
+    if (path === '/api/policies/amount-preview' && method === 'POST') return send({
+      matched_rules: [], amount_source: body.request.signed_amount ? 'signed' : 'display', outcome: 'allow',
+      reason_code: 'NO_MATCH', unmapped_tools: [], notes: [],
+    });
     if (path === '/api/actions/act_1') return send({ action });
     if (path === '/api/actions/act_1/trace') return send({ trace: [action] });
     if (path === '/api/actions/act_1/receipt') return send({ receipt: basic, integrity_reference: { digest } });

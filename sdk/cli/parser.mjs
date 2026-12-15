@@ -5,7 +5,9 @@ export const topics = {
   identities: `OSuite identities
 Use osuite auth login, then osuite workspace list and osuite workspace use ID.
 -w ID selects a personal workspace for one invocation. Personal sessions are bound to the login origin.
-Reads prefer personal sign-in. Admin reads, denial, revocation and posture changes require it.
+Reads, including decisions explain and connected policies preview-amount, prefer personal sign-in.
+Admin reads, denial, revocation and posture changes require it.
+ids build, ids check, doctor --imports and policies preview-amount --local work offline without credentials.
 Project login, connect, test, hooks, the SDK and MCP use only project credentials.
 A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
   agents: `OSuite for agents
@@ -16,8 +18,8 @@ Data goes to stdout. Messages and errors go to stderr. Use --no-input for unatte
 See osuite help json and osuite help exit-codes.`,
   'exit-codes': `OSuite exit codes
 0  Success
-1  Error or failed diagnosis
-2  Usage error
+1  Error or failed diagnosis, including a failed doctor --imports check
+2  Usage error, invalid operation ID or invalid input to ids build
 3  Not connected or credentials rejected
 4  Forbidden or agent identity revoked
 5  A human must review in Studio
@@ -28,6 +30,10 @@ Offline receipt verification retains its format-specific codes (0–7). Codex ex
 --json writes one document to stdout. Streams use NDJSON, one document per line.
 --json id,verdict selects top-level fields per item. Use --json=field to avoid positional ambiguity.
 Errors on stderr have the shape {"error":{"code":"USAGE","message":"…","hint":"…","next":["osuite help"]}}.
+ID validation errors can include error.path. Successful ID commands return {"ok":true,"operationId":"…"}.
+doctor --imports reports ok and checks on stdout, with a diagnostic on stderr if a check fails.
+decisions explain reports source, approval and execution separately. A fallback action read has source "local".
+policies preview-amount returns the Studio preview or a local mapping report with --local.
 Personal requests requiring Studio return {"status":"needs_human","studio_url":"…"} and exit 5.
 A project approval requiring a person returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
 Use osuite help --json to discover commands, aliases, options and examples.`,

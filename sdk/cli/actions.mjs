@@ -1,4 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import { explainOperation } from '../approvalStatus.mjs';
 import { redactTokens, usage } from './errors.mjs';
 import { when, writeFile } from './api.mjs';
 
@@ -13,6 +14,13 @@ function decision(action) {
 
 export async function decisions(client, op, args, io) {
   const [id] = args._;
+  if (op === 'explain') {
+    const result = await explainOperation({ client, actionId: id });
+    const { approval, execution } = result;
+    const votes = approval.required ? ` (${approval.received}/${approval.required})` : '';
+    const review = execution.outcome_known ? `Approval ${approval.state}${votes} · ` : '';
+    return io.data(result, `${result.summary}\n${review}Execution ${execution.state} · Released ${execution.released} · Source ${result.source}`);
+  }
   if (op === 'trace') return io.data(await client.getActionTrace(id));
   if (op === 'show') {
     const payload = await client.getAction(id);

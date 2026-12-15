@@ -7,6 +7,7 @@ import { topics } from '../../sdk/cli/parser.mjs';
 import { paths } from '../../sdk/cli/registry.mjs';
 
 const original = [
+  'ids', 'ids check', 'ids build', 'decisions explain', 'policies preview-amount',
   ...'help version login test demo doctor mcp try status explain approvals review approve deny adapters coverage adapter receipt checkpoint external connect codex init'.split(' '),
   'adapters status', 'adapters coverage', 'coverage status', 'coverage coverage', 'adapter init', 'adapter test', 'adapter deploy',
   'receipt emit', 'receipt sample', 'receipt verify', 'checkpoint witness', 'checkpoint verify', 'checkpoint verify-cohort',
@@ -46,6 +47,12 @@ it('keeps all original and registered help paths offline and read-only', { timeo
       const result = run(root, ['help', topic, '--json']);
       expect([result.status, result.stderr], topic).toEqual([0, '']);
       expect(JSON.parse(result.stdout).topic).toBe(topic);
+      expect(snapshot(root)).toEqual(before);
+    }
+    for (const args of [['doctor', '--imports', '--from', 'absent', '--help'],
+      ['policies', 'preview-amount', '--local', 'absent.mjs', '-h']]) {
+      const result = run(root, args);
+      expect([result.status, result.stderr]).toEqual([0, '']);
       expect(snapshot(root)).toEqual(before);
     }
     for (const args of [['doctro'], ['adapter', 'tset'], ['help', 'connect', 'codx']]) {

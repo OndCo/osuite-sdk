@@ -77,6 +77,51 @@ try {
 }
 ```
 
+### Assign an operation ID before the first call
+
+Tool names and operation IDs are 1–128 ASCII characters. Start with a letter,
+digit or underscore. Later characters may also include dots and hyphens.
+Consecutive dots (`..`) and colons are invalid. An identifier such as
+`invoice:42` is valid in [business evidence](BUSINESS_EVIDENCE.md#producer-wire-format-v1)
+and can serve as the *intent* below. Passing it directly as the operation ID
+fails with `INVALID_OPERATION_ID`.
+
+```js
+import { buildOperationId, validateInvocation } from 'osuite/governed-tools';
+
+const key = { intent: 'invoice:42', version: '1', sequence: 1 };
+const operationId = buildOperationId(key);
+const params = { name: 'ledger.append', arguments: { target: 'account-7', amount: 12 } };
+const check = validateInvocation({ operationId, params });
+if (!check.ok) {
+  const { code, path, message } = check;
+  throw Object.assign(new Error(message), { code, path });
+}
+await jobs.insertOnce({ ...key, operationId, params });
+```
+
+Use a persistent business reference for `intent`, a version string and a
+non-negative safe integer sequence. The SDK hashes the tuple with SHA-256.
+Persist the tuple, ID and exact arguments together before dispatch. Reuse
+them after a restart or review. A second invoice for the same amount has
+its own intent. Increment the sequence only for a distinct operation.
+
+`validateOperationId(id)` and `validateInvocation({ operationId, params })`
+work offline and return `{ ok: true }` or `{ ok: false, code, path, message }`.
+They check the ID and native input before binding lookup, `describe`, or any
+network request. To check only the native call, use `validateInvocation(params)`.
+Keep all three error fields when forwarding a failure.
+An explicit `reason: undefined` fails with `INVALID_INPUT` at
+`params.arguments.reason`. Omit an optional field or use `null` where the
+tool accepts it. Inputs must be lossless JSON within 32 KiB, depth 16 and
+8,192 nodes. Accessors, proxies and prototype-sensitive keys (`__proto__`,
+`prototype`, `constructor`) are rejected.
+
+```sh
+id=$(osuite ids build --intent invoice:42 --version 1 --sequence 1)
+osuite ids check "$id" --json
+```
+
 For a resource that requires `decision_id`, set `requireActionReadback: true`
 on `run()`. After fresh admission the wrapper reads the Studio record and
 checks the ID, signature binding, and active state before calling the resource.
@@ -91,6 +136,82 @@ the sample is not a universal banking policy. A signature proves who supplied
 the mapping, not that the mapping is semantically complete. Studio still owns
 the allow/hold/deny decision. Do not put secrets in `input_summary`: that bounded
 description is sent to Studio even though full native arguments stay local.
+
+### Follow one pending action through review
+
+This example uses the saved job above, a configured `tools` instance and an
+`osuite` client for the same workspace. `jobs`, `ledger` and `reviews` are
+application services. The review service reads a verified ticket from an
+external approval ledger. Keep the operation ID, Studio action ID and external
+ticket ID in separate fields.
+
+```js
+import { explainOperation } from 'osuite/governed-tools';
+
+async function runJob(job) {
+  try {
+    return await tools.run(job.operationId, job.params,
+      ({ arguments: args }, { action_id }) => ledger.append({ ...args, decision_id: action_id }),
+      { waitMs: 0, requireActionReadback: true });
+  } catch (error) {
+    if (error.code !== 'AWAITING_APPROVAL') throw error;
+    const { actionId, reviewUrl } = error.status;
+    await jobs.saveReview(job.operationId, { actionId, reviewUrl });
+    return { state: 'pending', reviewUrl };
+  }
+}
+
+async function afterReview(job) {
+  const { operationId, actionId } = job;
+  const status = await tools.status(operationId);
+  if (!status || status.actionId !== actionId || status.state !== 'held'
+      || !status.remote.available || status.remote.bindingMismatch) {
+    return { state: 'reconcile' };
+  }
+  const ticket = await reviews.readVerified({ operationId, actionId });
+  const result = await explainOperation({ client, actionId, operationId, status });
+  if (!ticket || !ticket.id || ticket.operationId !== operationId || ticket.actionId !== actionId) {
+    return { state: 'reconcile', result };
+  }
+  await jobs.saveTicket(operationId, ticket.id);
+  if (result.execution.released || result.uncertainty.some(code => code !== 'APPROVAL_OPEN')) {
+    return { state: 'reconcile', result };
+  }
+  if (result.approval.state === 'pending') return { state: 'pending', result };
+  if (result.business.decision === 'deny' && ticket.decision === 'deny') {
+    return { state: 'denied', result };
+  }
+  if (result.approval.state !== 'approved' || result.business.decision !== 'allow'
+      || ticket.decision !== 'allow') return { state: 'stop', result };
+  return runJob(job); // same operation, unchanged input, fresh admission
+}
+```
+
+First call `runJob(job)`. On a hold, show the existing review URL and stop.
+After review, load the original job with its saved action ID and call
+`afterReview(job)`. Read-only checks never vote, redeem approval or run the
+callback. A missing ticket, changed ID or completed record-keeping tool cannot
+prove the payment's outcome. Stop on expiry, cancellation or disagreement.
+Respect any new refusal from the fresh admission check.
+
+`client.getApprovalStatus(actionId)` reads the Studio explanation.
+`explainOperation({ client, actionId, operationId })` checks the operation
+binding and combines available evidence. On an older server a route 404
+triggers a read of the same action. Only a successful matching read produces
+`source: "local"`. A missing action still fails. With an existing action
+response, `await explainOperation({ operationId, action: response })` works
+offline. Inspect `basis`, `uncertainty`, and the approval counts before
+interpreting the summary.
+
+| Observed evidence | Interpretation |
+| --- | --- |
+| `failed`, matching denied review, known outcome and no release | The business decision can be `deny`. Stop. |
+| `failed` with an execution error alone | Execution failed. There is no evidence of reviewer denial. |
+| `failed` with `outcome_unknown`, or a mismatched ID | Preserve the journal and reconcile the resource. Never resend. |
+| Review open or quorum incomplete | Wait for the same review. |
+| Approved and `released: false` | Approval alone gives no evidence of dispatch. |
+
+### Bind a USD amount
 
 For a USD tool that takes integer cents, configure the binding with
 `amount: { currency: 'USD', unit: 'minor', path: ['amount_cents'] }`. `path`
@@ -108,6 +229,57 @@ Missing, conflicting, unsupported, and unsigned amount evidence has a dedicated
 **Policies → Rules → Amount rule errors**. The wrapper refuses a call with an
 invalid binding before it can start the native tool. A JavaScript binding that
 cannot be safely copied as JSON produces its configuration error locally.
+
+### Check the scope of an amount rule
+
+Save these bindings as `registry.mjs`. Both tools touch the billing system.
+Only the effect moves money. The record tool displays a requested amount for
+review and has no native amount of its own.
+
+```js
+export default {
+  'billing.pay': {
+    revision: 'v1',
+    amount: { currency: 'USD', unit: 'minor', path: ['amount_cents'] },
+    describe: () => ({ action_type: 'api', declared_goal: 'Pay invoice', systems_touched: ['billing'] }),
+  },
+  'billing.record': {
+    revision: 'v1',
+    describe: args => ({ action_type: 'api', declared_goal: 'Record review', systems_touched: ['billing'],
+      input_summary: { amount_cents: args.amount_cents ?? args.amount_minor ?? null } }),
+  },
+};
+```
+
+```js
+import registry from './registry.mjs';
+import { previewAmountMapping } from 'osuite/governed-tools';
+
+const preview = previewAmountMapping(registry, {
+  name: 'billing.pay', arguments: { amount_cents: 1250, currency: 'USD' },
+});
+console.table(preview.tools);
+console.log(preview.unmapped_tools); // ['billing.record']
+```
+
+The local view runs the trusted `describe` mappings on sample arguments.
+Keep them pure. `signed_evidence_available` indicates that a binding can
+produce native evidence for this sample. The preview creates no signature
+and evaluates no server policy. Check `issue` for conflicting representations
+or missing business keys. Use real arguments for tools with additional
+required fields. The CLI can supply a hypothetical amount at the mapped path.
+
+```sh
+osuite policies preview-amount --local ./registry.mjs --tool billing.pay --system billing --amount 1250 --currency USD --signed
+osuite policies preview-amount --tool billing.pay --system billing --kind effect --amount 1250 --currency USD --signed --json
+osuite policies preview-amount --tool billing.record --system billing --kind record --amount 1250 --currency USD --json
+```
+
+Without `--local`, Studio previews the matching rules for the connected
+workspace. `--signed` models signed evidence. An applicable native amount
+rule can reject a display-only amount even with `on_missing: "allow"`.
+Scope the monetary rule to the real financial effect and give the record
+tool its own accurate policy scope. Never invent an amount to pass a check.
 
 ### Limit The Cumulative Amount Per Request
 
@@ -478,6 +650,33 @@ ID, journal, and input. Studio can return the recorded initial Guard decision.
 The SDK still needs fresh action registration before dispatch. The journal
 prevents a second dispatch for the operation.
 
+## Check ESM imports before startup
+
+For a project-local installation, run from the directory that imports the
+SDK. Use the actual service directory in a multi-package workspace.
+
+```sh
+./node_modules/.bin/osuite doctor --imports --from . --json
+```
+
+For a shared read-only SDK directory, check the package itself and the
+application separately. The first command uses the package's own exports.
+The second checks what a bare import in the application can resolve.
+
+```sh
+node /shared/sdk/cli.js doctor --imports --from /shared/sdk
+node /shared/sdk/cli.js doctor --imports --from /srv/billing
+```
+
+Each check resolves every public ESM entry in a child process with no
+`NODE_PATH` and checks that its target file exists. It neither evaluates the
+modules nor checks runtime compatibility. Any failure exits 1. For
+`ERR_MODULE_NOT_FOUND`, check the printed specifier and install the package
+locally or link the approved directory as `node_modules/osuite` in the
+application. If your deployment uses explicit file URLs, load the intended
+entry directly, for example `await import('file:///shared/sdk/governed-tools.mjs')`.
+A shared directory alone does not make bare imports resolve.
+
 ## Connected MCP Client
 
 ```js
@@ -497,13 +696,8 @@ the same operation after review. `governed.status(id)` reads existing status and
 never executes or redeems an approval.
 
 This bounded profile supports ordinary `callTool` with explicit `name` and
-object `arguments`, and only `signal` / `timeout` options. Names and operation
-IDs are 1-128 ASCII identifier characters (`A-Z`, `a-z`, digits, `_`, `.`, `-`),
-must start with an alphanumeric character or `_`, and cannot contain `..`.
-Inputs must be lossless JSON, at most 32 KiB, depth 16 and 8,192 nodes. Unsupported
-accessors, proxy objects and prototype-sensitive keys (`__proto__`, `prototype`,
-`constructor`) are rejected even when a native client might accept them.
-Unsupported
+object `arguments`, and only `signal` / `timeout` options. The [operation ID and input rules](#assign-an-operation-id-before-the-first-call)
+apply here too. Unsupported
 metadata, tasks, streams, progress callbacks and arbitrary MCP requests are
 rejected, not silently stripped. OAuth, discovery and connection setup remain
 with your existing MCP client. This is not a universal MCP gateway certification.

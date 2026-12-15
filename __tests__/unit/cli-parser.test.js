@@ -20,6 +20,13 @@ it('resolves global flags, short names, negation, terminators and repeated value
 it('publishes registry metadata, structured errors and help topics', () => {
   const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
   expect(JSON.parse(run('help', '--json').stdout)).toEqual(registry);
+  const metadata = Object.fromEntries(registry.map(entry => [entry.path, entry]));
+  expect(metadata).toMatchObject({
+    'ids build': { auth: 'none' }, 'ids check': { auth: 'none' },
+    'decisions explain': { auth: 'personal or project' },
+    'policies preview-amount': { auth: 'personal or project', offlineFlag: 'local' },
+    doctor: { auth: 'both', offlineFlag: 'imports' },
+  });
   for (const topic of ['agents', 'identities', 'exit-codes', 'json', 'environment']) expect(run('help', topic).status).toBe(0);
   const invalid = run('--json', 'login', '--no-browsre');
   expect([invalid.status, invalid.stdout]).toEqual([2, '']);
@@ -37,6 +44,9 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {
     expect(script).toContain('--workspace');
     expect(script).toContain('policies export-preapprovals revoke');
     expect(script).toContain('runtimes posture set');
+    for (const name of ['ids build', 'ids check', 'decisions explain', 'policies preview-amount', '--imports', '--from', '--local']) {
+      expect(script).toContain(name);
+    }
     if (shell === 'powershell') return;
     const result = spawnSync(shell, ['-n'], { input: script, encoding: 'utf8' });
     if (result.error?.code === 'ENOENT' && shell !== 'bash') return;

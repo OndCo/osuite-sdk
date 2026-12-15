@@ -33,9 +33,11 @@ export function reportError(error, json) {
   const [hint, ...next] = nextSteps[group];
   const message = group === 'AGENT_IDENTITY_REVOKED' ? revoked().message : error.message;
   const detail = { code, message, hint: error.hint || hint, next: error.next || next };
+  if (error.exit === 2 && error.path) detail.path = error.path;
   const exit = { USAGE: 2, NOT_CONNECTED: 3, UNAUTHORIZED: 3, FORBIDDEN: 4, ADMIN_REQUIRED: 4,
     AGENT_IDENTITY_REVOKED: 4, HUMAN_APPROVER_REQUIRED: 5, POLICY_BLOCKED: 6, INTERRUPTED: 130 };
   process.exitCode = error.exit || exit[group] || 1;
   const extra = group === 'USAGE' ? '' : `\n${detail.hint}${detail.next.length && group !== 'AGENT_IDENTITY_REVOKED' ? `\nNext  ${detail.next.join(' · ')}` : ''}`;
-  process.stderr.write(redactTokens(json ? JSON.stringify({ error: detail }) : message + extra) + '\n');
+  const prefix = detail.path ? `${code}  ${detail.path}  ` : '';
+  process.stderr.write(redactTokens(json ? JSON.stringify({ error: detail }) : prefix + message + extra) + '\n');
 }

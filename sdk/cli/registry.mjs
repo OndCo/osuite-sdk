@@ -33,6 +33,12 @@ const evaluator = value('evaluator', 'Studio evaluator ID.');
 const flags = {
   'policies export-preapprovals revoke': [number('version', 'Expected version. Omit to read the active version.')],
   'runtimes posture set': [value('on-guard-unavailable', 'Set to block or omit to keep the current setting.')],
+  'ids build': [value('intent', 'Persistent business intent identifier.'), value('version', 'Intent version.'),
+    number('sequence', 'Stable sequence number within this version.')],
+  'policies preview-amount': [value('tool', 'Native tool name.'), number('amount', 'Amount in minor units.'),
+    value('currency', 'Three-letter uppercase currency code.'), bool('signed', 'Model signed amount evidence.'),
+    value('system', 'System touched by the tool.'), value('kind', 'Tool kind, effect or record.', 'effect'),
+    value('local', 'Load trusted SDK bindings from a local ESM file without contacting Studio.')],
   'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
   'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
   'approvals approve': reason, 'approvals deny': reason,
@@ -46,7 +52,8 @@ const flags = {
   login: [value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
     bool('yes', 'Accept eligible local changes.'), timeout, bool('test', 'Record a test decision.'), bool('no-test', 'Skip the test.')],
   demo: [timeout],
-  doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.')],
+  doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.'),
+    bool('imports', 'Resolve all public SDK imports offline without credentials.'), value('from', 'Resolve imports from this directory.', '.')],
   mcp: [controlled],
   try: [number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
   approvals: page,
@@ -76,6 +83,10 @@ const examples = {
   'policies edit': 'policies edit pol_123', 'policies delete': 'policies delete pol_123',
   'policies export-preapprovals revoke': 'policies export-preapprovals revoke exp_123 --version 1',
   'keys revoke': 'keys revoke key_123', 'runtimes posture set': 'runtimes posture set codex strict',
+  doctor: 'doctor --imports --from ./service',
+  'ids build': 'ids build --intent invoice:42 --version v1 --sequence 1', 'ids check': 'ids check invoice_42',
+  'decisions explain': 'decisions explain act_123 --json',
+  'policies preview-amount': 'policies preview-amount --tool ledger.pay --amount 1250 --currency USD --signed',
   'decisions list': 'decisions list --since 1h --json id,verdict,agent,summary',
   'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
   'approvals approve': 'approvals approve act_123 --reason "release window"', 'approvals deny': 'approvals deny act_123',
@@ -94,7 +105,7 @@ const examples = {
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
   'Get started': 'login connect status doctor test',
-  Govern: 'approvals decisions policies agents runtimes keys logs',
+  Govern: 'approvals decisions policies agents runtimes keys logs ids',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp try explain demo completion help version',
@@ -119,10 +130,12 @@ export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
   const handler = path.split(' ')[0];
   const section = Object.keys(sections).find(key => sections[key].split(' ').includes(handler));
+  const offlineFlag = { doctor: 'imports', 'policies preview-amount': 'local' }[path];
   const positional = {
     'workspace use': 'workspaceId', 'agents identities revoke': 'agentId', 'keys revoke': 'id',
     'policies export-preapprovals revoke': 'id', 'policies edit': 'id', 'policies delete': 'id',
     'runtimes posture set': 'runtime mode',
+    'ids check': 'id', 'decisions explain': 'actionId',
     'decisions show': 'id', 'decisions trace': 'id', 'approvals show': 'actionId', 'approvals approve': 'actionId',
     'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'agents show': 'id',
     'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
@@ -130,6 +143,7 @@ function add(path, summary, usage = '', aliases = []) {
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   registry.push({ path, aliases, summary, ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
     flags: [...globals, ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
 
@@ -140,7 +154,10 @@ add('version', 'Print the installed CLI version.', '', ['--version', '-v']);
 add('login', 'Approve this terminal in Studio and configure detected runtimes.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
 add('test', 'Record a test decision in the connected workspace.');
 add('demo', 'Record a labeled sample in a loopback Demo Studio.', '[--base-url URL]');
-add('doctor', 'Check credentials, Studio and project hooks. Native and controlled transfer modes run separately.', '[--runtime sdk|mcp] [--controlled-transfers]');
+add('doctor', 'Check credentials, Studio and project hooks, or diagnose imports offline.', '[--runtime sdk|mcp] [--controlled-transfers] | --imports [--from DIR]');
+add('ids', 'Build or check governed operation IDs offline.', '<command>');
+add('ids build', 'Derive a stable operation ID from a business intent.', '--intent TEXT --version V --sequence N');
+add('ids check', 'Validate a governed operation ID.', '<id>');
 add('mcp', 'Serve controlled transfer tools over stdio on Node 24.', '--controlled-transfers');
 add('try', 'Rehearse a fixed terminal acknowledgement.', '[--timeout-ms N]');
 add('status', 'Show project and personal identities separately.');
@@ -156,6 +173,7 @@ add('explain', 'Preview how CAVA interprets a command.', '"git push origin main"
 add('decisions', 'Browse recorded decisions.', '<command>');
 add('decisions list', 'List recent decisions.', '[--status STATUS] [--agent ID] [--since TIME] [--limit N] [--offset N]');
 add('decisions show', 'Inspect a decision.', '<id>');
+add('decisions explain', 'Explain approval and execution without changing the action.', '<actionId>');
 add('decisions trace', 'Read the action trace.', '<id>');
 add('approvals', 'List pending approvals or select a review operation.', '[command]');
 add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
@@ -170,6 +188,8 @@ add('policies', 'Read, test and simulate policies.', '<command>');
 add('policies list', 'List workspace policies.');
 add('policies show', 'Inspect one policy.', '<id>');
 add('policies test', 'Run Studio tests against active policies. Studio records the test run.', '[--evaluator ID]');
+add('policies preview-amount', 'Preview amount rules in Studio or inspect local SDK bindings.',
+  '--tool NAME --amount MINOR --currency ISO [--signed] [--system S] [--kind effect|record] [--local FILE]');
 add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
 add('policies create', 'Request the Studio link to create a policy.');
 add('policies edit', 'Request the Studio link to edit a policy.', '<id>');
@@ -271,7 +291,9 @@ export function helpText(entry, version) {
     for (const [title, names] of Object.entries(sections)) lines.push('', title, ...names.split(' ').map(row));
   } else {
     if (commands.length) lines.push('', 'Commands', ...commands.map(row));
-    if (entry.auth !== 'none') lines.push('', 'Identity  ' + entry.auth);
+    if (entry.auth !== 'none') {
+      lines.push('', 'Identity  ' + entry.auth + (entry.offlineFlag ? ' (none with --' + entry.offlineFlag + ')' : ''));
+    }
   }
   if (entry?.aliases.length) lines.push('', `Aliases  ${entry.aliases.join(', ')}`);
   lines.push('', 'Options', ...(entry?.flags || globals).map(flag => {

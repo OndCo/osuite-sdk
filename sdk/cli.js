@@ -1855,6 +1855,10 @@ async function dispatch({ entry, args, sub, raw, personal }) {
       const { manage } = await import('./cli/management.mjs');
       return manage(personal, { entry, args, opts }, io);
     }
+    if (entry.path === 'policies preview-amount') {
+      const { previewAmount } = await import('./cli/preflight.mjs');
+      return previewAmount(entry, args, selected, io);
+    }
     if (command === 'decisions') return decisions(selected(), op, args, io);
     if (command === 'approvals') {
       if (!op || op === 'list') return approvals(args, selected());
@@ -1999,7 +2003,7 @@ async function main() {
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
   io = output(opts);
-  if (help || ['completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
+  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       const extra = topic === 'agents' ? '\n\n' + helpText(registry.find(item => item.path === 'agents'), pkg.version) : '';
@@ -2017,6 +2021,15 @@ async function main() {
     return io.flush();
   }
   if (opts.debug) io.progress(`[osuite] ${entry.path}`);
+  if (command === 'doctor' && (args.imports || args.from)) {
+    const { checkImports } = await import('./cli/imports.mjs');
+    return checkImports(pkg, args, io, opts.json);
+  }
+  if (command === 'ids') {
+    const { ids } = await import('./cli/preflight.mjs');
+    return ids(entry, args, io);
+  }
+  if (entry.path === 'policies preview-amount' && args.local) return dispatch(parsed);
   CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(command)
     && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
   NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
