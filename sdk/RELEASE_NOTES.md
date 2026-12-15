@@ -1,3 +1,22 @@
+# SDK 2.24.0 release candidate
+
+## Project CLI
+
+- Use `--help`, `-h` or `osuite help <path>` at any command path. Help runs offline without writing files or starting enrollment. Unknown commands and flags exit 2 and suggest corrections on stderr when a close match exists.
+- Start with `osuite login` or select a runtime with `osuite connect`. Studio approval comes before hook installation. Check the selected mode during setup. Observe only: actions are not blocked and approvals are not enforced.
+- Run `osuite status` to see the project, agent, workspace, hook posture, host trust and pending approval count. A disconnected project exits 3. Use `osuite doctor` for checks and suggested fixes.
+- Browse decisions and traces, watch approvals, resume event streams, export recent activity and inspect policies, agents, runtimes and key metadata. Time filters apply to the page or export window returned by Studio. Policy tests can save a test run in Studio. `osuite api` accepts GET and HEAD.
+- Download a tamper-evident receipt with `osuite receipts get <id> -o receipt.json`. Each download counts against the workspace receipt quota. For a basic receipt, compare the file with an independently trusted SHA-256 digest using `osuite receipts verify --file receipt.json --digest "$TRUSTED_DIGEST"`.
+- Discover commands with `osuite help --json` and generate completions with `osuite completion <shell>`. Scripts can select a directory with `-C DIR`, disable prompts with `--no-input` and select fields with `--json id,verdict,agent,summary`. Streaming commands in JSON mode emit one JSON object per line. See `osuite help agents`, `osuite help json`, `osuite help exit-codes` and `osuite help environment`.
+
+## Migration and governance
+
+Read data from stdout and diagnostics from stderr. Check the exit code before continuing. If Studio returns `HUMAN_APPROVER_REQUIRED`, the CLI returns a review link and exits 5. Send the link to a human reviewer and stop. Workspace-key decisions retain the actor type recorded by Studio.
+
+The CLI exits 4 on `AGENT_IDENTITY_REVOKED` without retrying, including during hook diagnostics. Reconnect with `osuite connect` and confirm in Studio. A live hook in confirmed observe mode still warns and lets the host continue without granting authorization.
+
+The `approvals`, `review`, `approve`, `deny`, `receipt` and `coverage` spellings still work. Offline receipt verification retains its format-specific result codes. Managed execution retains its host trust checks. This release adds no npm dependencies.
+
 # SDK 2.23.2 release candidate
 
 - Guard refuses revoked agent identities with `AGENT_IDENTITY_REVOKED`. In `enforce` and `strict`, hooks block the call.
