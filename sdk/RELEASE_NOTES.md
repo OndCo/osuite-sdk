@@ -5,6 +5,7 @@
 - For a failed action, `waitForApproval()` throws `ApprovalDeniedError` only on a confirmed denial. Otherwise it throws an `Error` with `code` set to `ACTION_FAILED` for a known failure or `OUTCOME_UNKNOWN` when execution is uncertain. For an unknown outcome, keep the operation ID and check the original resource before taking further action. Expired and cancelled reviews still raise `ApprovalDeniedError`.
 - `osuite approvals approve` and its alias `osuite approve` always hand off to Studio and exit 5. The CLI prints a review link without submitting a vote or a reason. JSON output includes `status: "needs_human"` and `review_url` even when selecting fields. Use `--base-url` to override the project or default Studio URL.
 - Personal sign-in requires a Studio with personal CLI access enabled. If access is disabled, `osuite auth login` returns `CLI_PERSONAL_AUTH_DISABLED`.
+- If Studio lacks personal CLI sign-in, `osuite auth login` returns `CLI_PERSONAL_AUTH_UNAVAILABLE` without touching the credential store. Project access still works with `osuite login`.
 
 ## Personal sign-in and workspace access
 

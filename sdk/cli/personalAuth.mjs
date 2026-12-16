@@ -20,29 +20,37 @@ export const personalLine = info => info.status === 'signed_in'
   ? 'Personal     ' + label(info.user) + ' · ' + info.origin + ' · ' + describe(info.workspace)
   : 'Personal     ' + (info.code || 'signed out');
 
+function pollingInterval(value) {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid polling interval.');
+  return value;
+}
+
 async function login(opts, io, { defaultOrigin, version, shouldOpenBrowser, openInBrowser }) {
   const origin = studioOrigin(opts['base-url'] || defaultOrigin);
-  await checkStore();
   const start = await authPost(origin, 'start', {
     client: 'osuite-cli', client_version: version,
     device_label: os.hostname().replace(/[^ -~]/g, '').trim().slice(0, 64) || 'OSuite CLI',
   });
-  const { device_code, user_code, expires_in, verification_uri_complete: link } = start;
-  if (!/^osuite_cli_dc_[\w-]{43,}$/.test(device_code) || !/^OS-[A-HJ-NP-Z2-9]{6}$/.test(user_code)
+  const { device_code, user_code, expires_in, verification_uri_complete: link } = start ?? {};
+  if (typeof device_code !== 'string' || !/^osuite_cli_dc_[\w-]{43,}$/.test(device_code)
+      || typeof user_code !== 'string' || !/^OS-[A-HJ-NP-Z2-9]{6}$/.test(user_code)
       || link !== origin + '/cli/login#code=' + user_code || start.verification_uri !== origin + '/cli/login'
       || !Number.isSafeInteger(expires_in) || expires_in < 1 || expires_in > 600) throw new Error('Invalid Studio sign-in link.');
-  // This public handoff is essential even in quiet and JSON modes.
-  const ui = setupText(message => process.stderr.write(message + '\n'));
-  ui.wait(user_code, link, expires_in);
-  if (shouldOpenBrowser(opts)) openInBrowser(link);
+  let interval = pollingInterval(start.interval);
   const end = Date.now() + expires_in * 1000;
-  let interval = start.interval;
+  await checkStore();
+  // This public handoff is essential even in quiet and JSON modes.
+  const remaining = Math.ceil((end - Date.now()) / 1000);
+  if (remaining > 0) {
+    const ui = setupText(message => process.stderr.write(message + '\n'));
+    ui.wait(user_code, link, remaining);
+    if (shouldOpenBrowser(opts)) openInBrowser(link);
+  }
   while (Date.now() < end) {
-    if (!Number.isSafeInteger(interval) || interval < 1) throw new Error('Invalid polling interval.');
     await wait(Math.min(end - Date.now(), interval * 1000));
     if (Date.now() >= end) break;
     const result = await authPost(origin, 'poll', { device_code });
-    if (result.status === 'pending') { interval = result.interval; continue; }
+    if (result.status === 'pending') { interval = pollingInterval(result.interval); continue; }
     const pair = credentials(origin, result);
     const active = randomUUID();
     const info = await locked(async state => {

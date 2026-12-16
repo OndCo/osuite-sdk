@@ -56,8 +56,10 @@ export async function mockStudio() {
             || body.client_version !== sdkVersion || !/^[ -~]{1,64}$/.test(body.device_label)) return fail('INVALID_REQUEST', 400);
         device = secret('dc');
         const uri = state.url + '/cli/login';
-        return send({ device_code: device, user_code: 'OS-K7QP2M', verification_uri: uri,
-          verification_uri_complete: state.link || uri + '#code=OS-K7QP2M', expires_in: 600, interval: 2 }, 201);
+        const start = { device_code: device, user_code: 'OS-K7QP2M', verification_uri: uri,
+          verification_uri_complete: uri + '#code=OS-K7QP2M', expires_in: 600, interval: 2 };
+        if (state.startResponse) return state.startResponse(res, start);
+        return send(start, 201);
       }
       if (path.endsWith('/poll')) {
         if (!device || !exact('device_code') || device !== body.device_code) return fail('EXPIRED_TOKEN', 410);

@@ -38,8 +38,8 @@ export function credentials(origin, result, previous) {
 }
 
 const expired = code => ['CLI_SESSION_EXPIRED', 'CLI_SESSION_REVOKED'].includes(code);
-async function failure(res) {
-  const body = await res.json().catch(() => null);
+async function failure(res, body) {
+  if (body === undefined) body = await res.json().catch(() => null);
   const code = /^[A-Z][A-Z0-9_]{0,79}$/.test(body?.code) ? body.code : undefined;
   if (expired(code)) return signIn(code);
   const exit = { WORKSPACE_REQUIRED: 2, CLI_CREDENTIAL_CONFLICT: 2, WORKSPACE_FORBIDDEN: 4,
@@ -57,18 +57,45 @@ async function failure(res) {
   });
 }
 
+// A proxy can return its own login page or a generic authorization error
+// before the request reaches Studio's personal sign-in handler.
+const authCodes = new Set([
+  'CLI_PERSONAL_AUTH_DISABLED', 'CLI_CREDENTIAL_CONFLICT', 'CLI_SESSION_EXPIRED', 'CLI_SESSION_REVOKED',
+  'CLI_TOKEN_EXPIRED', 'INVALID_REQUEST', 'ACCESS_DENIED', 'EXPIRED_TOKEN', 'SLOW_DOWN',
+]);
+const unavailable = () => Object.assign(new Error('Personal CLI access is not available on this Studio yet.'), {
+  code: 'CLI_PERSONAL_AUTH_UNAVAILABLE', exit: 1,
+  hint: 'Project access still works with osuite login.', next: ['osuite help identities'],
+});
+
+async function startResponse(res) {
+  if (res.status === 404 || res.status === 405) {
+    await res.body?.cancel().catch(() => {});
+    throw unavailable();
+  }
+  const data = await res.json().catch(error => {
+    if (error instanceof SyntaxError) throw unavailable();
+    throw error; // Preserve transport failures while reading the body.
+  });
+  if ((res.status === 401 || res.status === 403) && !authCodes.has(data?.code)) throw unavailable();
+  if (!res.ok) throw await failure(res, data);
+  if (res.status !== 201) throw new Error('Unexpected response from Studio.');
+  return data;
+}
+
 export async function authPost(origin, action, body) {
   const res = await fetch(origin + '/api/cli/auth/' + action, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
+  if (action === 'start') return startResponse(res);
   if (action === 'poll' && res.status === 429) {
     const result = await res.clone().json().catch(() => null);
     if (result?.code === 'SLOW_DOWN') return { status: 'pending', interval: Math.max(result.interval, Number(res.headers.get('retry-after')) || 0) };
   }
   if (!res.ok) throw await failure(res);
   if (res.status === 204 && action === 'logout') return;
-  if (res.status !== (action === 'start' ? 201 : 200) && !(action === 'poll' && res.status === 202)) {
+  if (res.status !== 200 && !(action === 'poll' && res.status === 202)) {
     throw new Error('Unexpected response from Studio.');
   }
   return res.json().catch(() => { throw new Error('Invalid response from Studio.'); });
@@ -81,10 +108,9 @@ async function clear(state) {
 
 async function current(state, active) {
   if (state.active !== active) throw signIn('SESSION_CHANGED');
-  if (state.refreshing) {
-    await clear(state);
-    throw signIn('REFRESH_UNCERTAIN');
-  }
+  // Never reuse an interrupted refresh. A successful new login will erase
+  // the old entry after Studio has confirmed the replacement session.
+  if (state.refreshing) throw signIn('REFRESH_UNCERTAIN');
   return valid(await load(active));
 }
 

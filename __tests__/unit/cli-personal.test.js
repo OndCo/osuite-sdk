@@ -1,12 +1,19 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { mockStudio } from '../fixtures/cli-studio.mjs';
 import { terminal } from '../fixtures/cli-personal.mjs';
+import { accountCommand } from '../../sdk/cli/personalAuth.mjs';
+import * as keychain from '../../sdk/cli/keychain.mjs';
+
+// Check the module boundary in-process and the actual platform runner in CLI children.
+vi.mock('../../sdk/cli/keychain.mjs');
+const { version } = JSON.parse(fs.readFileSync('sdk/package.json', 'utf8'));
 
 let home, project, studio, shell;
 beforeEach(async () => {
+  vi.clearAllMocks();
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'osuite-personal-'));
   project = path.join(home, 'project');
   fs.mkdirSync(project);
@@ -76,25 +83,138 @@ it('uses the device handoff and stores only account-scoped metadata outside the 
   } finally { await other.close(); }
 });
 
-it('fails closed on unavailable storage, disabled auth, rejected device codes and unsafe handoffs', async () => {
+const unavailable = {
+  code: 'CLI_PERSONAL_AUTH_UNAVAILABLE', message: 'Personal CLI access is not available on this Studio yet.',
+  hint: 'Project access still works with osuite login.', next: ['osuite help identities'],
+};
+const start = () => accountCommand({
+  entry: { path: 'auth login' }, args: { _: [] }, opts: { 'base-url': studio.url },
+}, {}, { version });
+
+function expectStoreUntouched() {
+  for (const fn of [keychain.checkStore, keychain.save, keychain.erase, keychain.load]) expect(fn).not.toHaveBeenCalled();
+  expect(shell.helpers).toBe(0);
+}
+
+async function expectStartFailure(error, code = 1) {
+  const cmd = 'auth login --no-browser --base-url ' + studio.url;
+  await expect(start()).rejects.toThrow(error.message);
+  expect(await run(cmd)).toEqual({
+    code, stdout: '', stderr: [error.message, error.hint, 'Next  ' + error.next.join(' · '), ''].join('\n'),
+  });
+  expect(await run(cmd + ' --json')).toEqual({ code, stdout: '', stderr: JSON.stringify({ error }) + '\n' });
+  expectStoreUntouched();
+}
+
+it.each([
+  [404, '<html>Missing route</html>'], [404, { code: 'CLI_SESSION_REVOKED' }], [404, { code: 'AGENT_IDENTITY_REVOKED' }],
+  [401, { error: 'Unauthorized' }], [403, { error: 'Forbidden' }], [403, { code: 'FORBIDDEN' }],
+  [401, { code: 'CLI_UNKNOWN' }], [405, { code: 'ACCESS_DENIED' }],
+  [200, '<html>Sign in</html>'], [201, 'not JSON'], [502, 'Bad gateway'],
+])('reports unavailable personal access for start HTTP %i with %j', async (status, body) => {
+  studio.startResponse = res => typeof body === 'string'
+    ? res.writeHead(status, { 'content-type': 'text/html' }).end(body)
+    : res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  await expectStartFailure(unavailable);
+  expect(studio.requests.map(r => r.path)).toEqual(Array(3).fill('/api/cli/auth/start'));
+});
+
+it('preserves disabled access, recognised CLI refusals and connection failures before probing storage', async () => {
+  studio.disabled = true;
+  await expectStartFailure({
+    code: 'CLI_PERSONAL_AUTH_DISABLED', message: 'Studio returned CLI_PERSONAL_AUTH_DISABLED.',
+    hint: 'Personal CLI access is disabled on this Studio.', next: ['osuite help identities'],
+  });
+  studio.disabled = false;
+  studio.startResponse = res => res.writeHead(401).end(JSON.stringify({ code: 'CLI_SESSION_REVOKED' }));
+  await expectStartFailure({
+    code: 'CLI_SESSION_REVOKED', message: 'Studio revoked this personal session.',
+    hint: 'Sign in again with osuite auth login.', next: ['osuite auth login'],
+  }, 3);
+  studio.startResponse = res => res.writeHead(403).end(JSON.stringify({ code: 'ACCESS_DENIED' }));
+  await expectStartFailure({
+    code: 'ACCESS_DENIED', message: 'Studio returned ACCESS_DENIED.',
+    hint: 'Start a new personal sign-in.', next: ['osuite auth login'],
+  }, 4);
+  await studio.close();
+  await expectStartFailure({
+    code: 'NETWORK', message: 'fetch failed',
+    hint: 'Check the Studio URL and network connection.', next: ['osuite doctor'],
+  });
+});
+
+it('does not mistake a timed-out start body for a non-JSON response', async () => {
+  studio.startResponse = res => res.writeHead(201).flushHeaders();
+  const signal = AbortSignal.timeout(200);
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(signal);
+  try { await expect(start()).rejects.toMatchObject({ name: 'TimeoutError' }); }
+  finally { timeout.mockRestore(); }
+  expectStoreUntouched();
+});
+
+it('validates the whole handoff before checking storage or showing a code', async () => {
+  for (const changes of [
+    { verification_uri_complete: 'https://untrusted.example.test/cli/login#code=OS-K7QP2M' },
+    { verification_uri: 'wrong' }, { device_code: 'invalid' }, { user_code: ['OS-K7QP2M'] },
+    { expires_in: 601 }, { interval: 0 }, { interval: undefined },
+  ]) {
+    studio.startResponse = (res, data) => res.writeHead(201).end(JSON.stringify({ ...data, ...changes }));
+    await expectStartFailure({
+      code: 'ERROR', message: 'interval' in changes ? 'Invalid polling interval.' : 'Invalid Studio sign-in link.',
+      hint: 'Check the project configuration.', next: ['osuite doctor'],
+    });
+  }
+});
+
+it('keeps signed-out personal commands away from the store and Studio', async () => {
+  for (const cmd of ['auth logout', 'auth status', 'workspace list', 'workspace show', 'workspace use org_mock',
+    'keys list', 'agents identities list', 'policies export-preapprovals list', 'approvals deny act_1', '-w org_mock decisions list']) {
+    const result = await run(cmd + ' --json');
+    expect(result.code, cmd).toBe(3);
+    expect(JSON.parse(result.stderr).error.code).toBe('NOT_SIGNED_IN');
+  }
+  expect(studio.requests).toHaveLength(0);
+  expect(shell.helpers).toBe(0);
+  expect(fs.readdirSync(home)).toEqual(['project']);
+});
+
+it('leaves an interrupted refresh untouched and unusable until a new login succeeds', async () => {
+  await login();
+  const file = path.join(home, fs.readdirSync(home, { recursive: true }).find(p => p.endsWith('personal.json')));
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...state, refreshing: true }));
+  const count = shell.helpers;
+  const requests = studio.requests.length;
+  for (const cmd of ['auth status', 'auth logout', 'workspace list', 'decisions list']) {
+    const result = await run(cmd + ' --json', { env: projectEnv() });
+    expect(result.code).toBe(3);
+    expect(JSON.parse(result.stderr).error.code).toBe('REFRESH_UNCERTAIN');
+  }
+  expect(shell.helpers).toBe(count);
+  expect(studio.requests).toHaveLength(requests);
+  await login();
+  expect((await run('auth status')).code).toBe(0);
+});
+
+it('abandons a valid start without showing or polling the code if the store is locked', async () => {
   const cmd = 'auth login --no-browser --base-url ' + studio.url;
   shell.locked = true;
   const result = await run(cmd + ' --json');
   expect(result.code).toBe(3);
+  expect(result.stdout).toBe('');
   expect(JSON.parse(result.stderr).error.hint).toContain('secret-tool');
-  shell.locked = false;
+  expect(result.stderr).not.toContain('OS-K7QP2M');
+  expect(studio.requests.map(r => r.path)).toEqual(['/api/cli/auth/start']);
+  expect(shell.helpers).toBe(1);
+});
+
+it('fails closed on invalid origins and rejected device codes', async () => {
+  const cmd = 'auth login --no-browser --base-url ' + studio.url;
   for (const url of ['http://example.invalid', studio.url + '/extra', 'https://user:pass@example.invalid']) {
     expect((await run('auth login --base-url ' + url)).code).toBe(2);
   }
   expect(studio.requests).toHaveLength(0);
-  studio.disabled = true;
-  expect((await run(cmd)).stderr).toContain('CLI_PERSONAL_AUTH_DISABLED');
-  studio.disabled = false;
-  studio.link = 'https://untrusted.example.test/cli/login#code=OS-K7QP2M';
-  const unsafe = await run(cmd);
-  expect(unsafe.code).toBe(1);
-  expect(unsafe.stderr).not.toContain('untrusted');
-  studio.link = null;
+  expect(shell.helpers).toBe(0);
   studio.polls = ['deny', 'expired'];
   expect((await run(cmd)).stderr).toContain('ACCESS_DENIED');
   expect((await run(cmd)).stderr).toContain('EXPIRED_TOKEN');

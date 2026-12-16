@@ -11,6 +11,8 @@ export function observeResponses({ debug, onRevoked }) {
     check();
     const response = await fetch(url, init);
     if (debug) process.stderr.write(`[osuite] ${init?.method || 'GET'} HTTP ${response.status}\n`);
+    // Personal sign-in starts anonymously. A proxy response cannot revoke a project identity.
+    if (init?.method === 'POST' && response.url && new URL(response.url).pathname === '/api/cli/auth/start') return response;
     // Guard can return HTTP 200 for both a block and an observe-only warning.
     // Inspect only the response envelope. Stream events are checked as they arrive.
     const type = response.headers.get('content-type') || '';

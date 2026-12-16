@@ -88,9 +88,9 @@
     {
       "path": "__tests__/fixtures/cli-studio.mjs",
       "source": "__tests__/fixtures/cli-studio.mjs",
-      "size": 18752,
+      "size": 18840,
       "mode": 420,
-      "sha256": "694c1b265725a0e9c82465bc64e3b534bd73da6b98ad7c9481ac7504ad43f93c"
+      "sha256": "d14e5d5fb581790ee29c4304380de170b2e423650aa8c80c72f2f9f8eb4d5832"
     },
     {
       "path": "__tests__/unit/cli-help.test.js",
@@ -109,9 +109,9 @@
     {
       "path": "__tests__/unit/cli-personal.test.js",
       "source": "__tests__/unit/cli-personal.test.js",
-      "size": 18022,
+      "size": 24047,
       "mode": 420,
-      "sha256": "9ad9b9f4606cf75977916688456715fdb9e490543e3521cae4920e141a40ed72"
+      "sha256": "d3f1d9fb0d188dcf5e58668f339ba44cb2e32dd6151dd5aca787b5eca54bd1fb"
     },
     {
       "path": "__tests__/unit/cli-preflight.test.js",
@@ -578,9 +578,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 13101,
+      "size": 13288,
       "mode": 420,
-      "sha256": "67ee28425d58556a580437a9047a8661662581b22b6d126f61516662bd9f731c"
+      "sha256": "fd31bcd152d55062a6cc893f02f09782724f6d6c2fb9aaa4991df45a58205bb0"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -711,16 +711,16 @@
     {
       "path": "sdk/cli/personalAuth.mjs",
       "source": "sdk/cli/personalAuth.mjs",
-      "size": 5328,
+      "size": 5577,
       "mode": 420,
-      "sha256": "b1038653c3425901994d85059cd80d9a6bc5ea47720af6937c9e61de42a1e8ee"
+      "sha256": "5819391c0622e319deb0b731e86ebf5db8e99f13701dd08cd8692ef148ba121b"
     },
     {
       "path": "sdk/cli/personalClient.mjs",
       "source": "sdk/cli/personalClient.mjs",
-      "size": 10953,
+      "size": 12329,
       "mode": 420,
-      "sha256": "e7bc5bd2ed62b050522465feb713bf2750bb8c4af1f2136c2598ee74ec815dbb"
+      "sha256": "47eccbcc8f1a308f48c4d63627539cf2855a3aa691a2456ae120bb61deeeabf1"
     },
     {
       "path": "sdk/cli/preflight.mjs",
@@ -760,9 +760,9 @@
     {
       "path": "sdk/cli/transport.mjs",
       "source": "sdk/cli/transport.mjs",
-      "size": 1760,
+      "size": 1981,
       "mode": 420,
-      "sha256": "d03e85521bdf0ddf5b89eb7bd8edbb85dd56679129e9ffdc53103f511c77a4bf"
+      "sha256": "5d548c8b39e5c6c1d47ebcb1e1f45410d9625f1009bc79b0b4dcf751425685c4"
     },
     {
       "path": "sdk/cli/workspace.mjs",
