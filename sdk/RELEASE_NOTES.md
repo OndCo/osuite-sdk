@@ -11,7 +11,9 @@
 
 ## Migration and governance
 
-Read data from stdout and diagnostics from stderr. Check the exit code before continuing. If Studio returns `HUMAN_APPROVER_REQUIRED`, the CLI returns a review link and exits 5. Send the link to a human reviewer and stop. Workspace-key decisions retain the actor type recorded by Studio.
+Read data from stdout and diagnostics from stderr. Check the exit code before continuing. On success, `osuite try` writes just the acknowledgement to stdout or includes it in the JSON `output` field. The decision receipts from `test`, `demo` and `login --test` also go to stdout.
+
+If Studio returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, the CLI returns a review link and exits 5. Send the link to a human reviewer and stop. Workspace-key decisions retain the actor type recorded by Studio.
 
 The CLI exits 4 on `AGENT_IDENTITY_REVOKED` without retrying, including during hook diagnostics. Reconnect with `osuite connect` and confirm in Studio. A live hook in confirmed observe mode still warns and lets the host continue without granting authorization.
 

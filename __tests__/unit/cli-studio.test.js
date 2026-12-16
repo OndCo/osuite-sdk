@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { mockStudio, digest, workspace } from '../fixtures/cli-studio.mjs';
+import { TRY_OUTPUT } from '../../sdk/tryContract.js';
 import { loadRuntimeConfig } from '../../sdk/runtime/config.mjs';
 import { OBSERVE_WARNING } from '../../sdk/runtime/posture.mjs';
 
@@ -81,16 +82,61 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
   }
 });
 
-it('keeps the approval boundary and both legacy spellings without retries', async () => {
-  studio.human = true;
+it('prints only the redeemed acknowledgement on stdout and all walkthrough messages on stderr', async () => {
+  studio.tryDecision = 'allow';
+  const r = await run(['try']);
+  expect(r.code, r.stderr).toBe(0);
+  expect(r.stdout).toBe(TRY_OUTPUT + '\n');
+  const replayUrl = studio.url + '/replay/' + studio.requests[0].body.action_id;
+  expect(r.stderr.split('\n')).toEqual([
+    expect.stringMatching(/^Synthetic walkthrough:/), 'Review and evidence: ' + replayUrl,
+    'Walkthrough completed. Evidence: ' + replayUrl, '',
+  ]);
+  expect(studio.requests.map(r => r.method)).toEqual(['POST', 'GET', 'POST', 'PATCH']);
+  expect(studio.requests[3].body).toMatchObject({ status: 'completed', output_summary: TRY_OUTPUT });
+});
+
+it('keeps the try result in quiet mode and in a single JSON document', async () => {
+  studio.tryDecision = 'allow';
+  expect(await run(['try', '--quiet'])).toEqual({ code: 0, stdout: TRY_OUTPUT + '\n', stderr: '' });
+  const r = await run(['try', '--json']);
+  expect(r.code, r.stderr).toBe(0);
+  expect(r.stderr).toBe('');
+  const actionId = studio.requests.at(-1).path.split('/').at(-1);
+  expect(JSON.parse(r.stdout)).toEqual({ status: 'completed', actionId, replayUrl: studio.url + '/replay/' + actionId, output: TRY_OUTPUT });
+});
+
+it.each([['deny', 1], ['expired', 1], ['blocked', 6]])('does not print or redeem a try action on %s', async (decision, exit) => {
+  studio.tryDecision = decision;
+  for (const flags of [[], ['--json']]) {
+    studio.requests.length = 0;
+    const r = await run(['try', ...flags]);
+    expect(r.code).toBe(exit);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).not.toContain(TRY_OUTPUT);
+    expect(studio.requests.map(r => r.method)).toEqual(['POST', 'GET']);
+  }
+});
+
+it.each(['HUMAN_APPROVER_REQUIRED', 'PASSKEY_REQUIRED'])('hands %s to a person without retries, including aliases', async code => {
+  studio.approvalCode = code;
+  const review_url = studio.url + '/approvals?action=act_1&review=fixture';
   for (const cmd of ['approve', 'deny', 'approvals approve', 'approvals deny']) {
     const r = await run([...cmd.split(' '), 'act_1', '--reason=review', '--json']);
     expect(r.code).toBe(5);
-    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
+    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url });
+    expect(r.stderr).toBe('');
     expect(studio.requests.at(-1)).toMatchObject({ method: 'POST', path: '/api/approvals/act_1',
       body: { decision: cmd.endsWith('approve') ? 'allow' : 'deny', reasoning: 'review' } });
   }
-  expect(studio.requests).toHaveLength(4);
+  const text = await run(['approvals', 'approve', 'act_1']);
+  expect(text.code).toBe(5);
+  expect(text.stdout).toContain(code);
+  expect(text.stdout).toContain(review_url);
+  expect(studio.requests).toHaveLength(5);
+});
+
+it('keeps the review and approvals aliases', async () => {
   expect((await run(['review', 'act_1'])).code).toBe(0);
   expect((await run(['approvals'])).stdout).toContain('act_1');
 });
@@ -164,6 +210,19 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   else expect(second.stderr).toContain('enforce by default');
 });
 
+it('keeps the demo receipt separate from setup progress', async () => {
+  const args = ['demo', '--base-url', studio.url, '--no-browser'];
+  const r = await run(args, { connected: false });
+  expect(r.code, r.stderr).toBe(0);
+  expect(r.stdout).toContain('Local demo sample');
+  expect(r.stdout).toContain('Test decision recorded · Allowed');
+  expect(r.stdout).not.toContain('Approve this terminal');
+  expect(r.stderr).toContain('Approve this terminal');
+  expect(r.stderr).not.toContain('act_test_');
+  const json = await run([...args, '--json'], { connected: false });
+  expect(JSON.parse(json.stdout)).toMatchObject({ sample: true, decision: 'allow' });
+});
+
 it('handles revoked ACK and signed terminal test without a second attempt', async () => {
   const login = ['login', '--base-url', studio.url, '--no-browser', '--test'];
   studio.failure = 'revoked';
@@ -176,7 +235,12 @@ it('handles revoked ACK and signed terminal test without a second attempt', asyn
   studio.failure = null;
   const success = await run(login, { connected: false });
   expect(success.code, success.stderr).toBe(0);
-  expect(success.stderr).toContain('First decision recorded · allow');
+  expect(success.stdout).toContain('First decision recorded · allow');
+  expect(success.stderr).not.toContain('act_test_');
+  const test = await run(['test'], { connected: false });
+  expect(test.stdout).toContain('Test decision recorded · Allowed');
+  expect(test.stdout).not.toContain('3/3  Test');
+  expect(test.stderr).toContain('3/3  Test');
   studio.failure = 'revoked';
   studio.failAt = '/first-decision';
   const r = await run(['test', '--json'], { connected: false });

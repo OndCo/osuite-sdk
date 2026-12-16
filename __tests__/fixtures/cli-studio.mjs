@@ -10,8 +10,8 @@ const action = { action_id: 'act_1', declared_goal: 'npm test', agent_id: 'mock-
 const key = 'synthetic-project-key';
 export async function mockStudio() {
   const requests = [], events = [];
-  const state = { requests, actions: [action], human: false, failure: null, key };
-  let enrolled, signing;
+  const state = { requests, actions: [action], approvalCode: null, tryDecision: null, failure: null, key };
+  let enrolled, signing, walkthrough;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, state.url);
     const path = url.pathname;
@@ -46,7 +46,7 @@ export async function mockStudio() {
       const suffix = body.onboarding ? '?source=login#code=OS-K7QP2M' : `?runtime=${body.runtime}&source=cli&code=OS-K7QP2M`;
       return send({ protocol_version: 2, user_code: 'OS-K7QP2M', device_code: 'mock', poll_token: 'fixture',
         verification_uri_complete: state.url + '/connect' + suffix, expires_in: 420, connection_id: 'dev_fixture',
-        sample: false, runtime_requests: [] }, 201);
+        sample: Boolean(body.sample_only), runtime_requests: [] }, 201);
     }
     if (path.endsWith('/poll')) {
       signing ??= generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -65,10 +65,31 @@ export async function mockStudio() {
       if (method === 'GET') return send({ connected: true, workspace, connection_id: 'dev_fixture' });
       if (body.operation === 'configured') return send({ configured: true });
       if (body.operation === 'test' && body._signature) {
-        const receipt = { action_id: body.action_id, decision: 'allow', workspace, reason: 'Test policy', sample: false };
+        const receipt = { action_id: body.action_id, decision: 'allow', workspace, reason: 'Test policy', sample: Boolean(enrolled.sample_only) };
         state.actions = [{ action_id: body.action_id, agent_id: enrolled.agent_id, status: 'completed', decision: 'allow', declared_goal: 'CLI test' }, action];
         return send({ receipt }, 201);
       }
+    }
+    if (state.tryDecision && path === '/api/actions' && method === 'POST' && body.action_id?.startsWith('act_try_')) {
+      if (walkthrough?.action_id !== body.action_id) {
+        walkthrough = { ...body, status: 'pending_approval' };
+        return send({ action: walkthrough }, 201);
+      }
+      if (walkthrough.status !== 'running' || walkthrough.approval_redeemed_at) return send({}, 409);
+      walkthrough.approval_redeemed_at = new Date().toISOString();
+      return send({ action: walkthrough, approval: { state: 'approved', reused: true } });
+    }
+    if (walkthrough && path === '/api/actions/' + walkthrough.action_id) {
+      if (method === 'GET' && walkthrough.status === 'pending_approval') {
+        if (state.tryDecision === 'allow') Object.assign(walkthrough, {
+          status: 'running', approval_decision: 'allow', approved_by: 'human', approved_at: new Date().toISOString(),
+          approval_expires_at: new Date(Date.now() + 60000).toISOString(),
+        });
+        else if (state.tryDecision === 'deny') Object.assign(walkthrough, { status: 'failed', approval_decision: 'deny' });
+        else walkthrough.status = state.tryDecision;
+      }
+      if (method === 'PATCH' && walkthrough.approval_redeemed_at) Object.assign(walkthrough, body);
+      return send({ action: walkthrough });
     }
     if (path === '/api/actions' && ['GET', 'HEAD'].includes(method)) {
       const actions = state.actions.filter(a => !url.searchParams.get('status') || url.searchParams.get('status') === a.status);
@@ -78,7 +99,7 @@ export async function mockStudio() {
     if (path === '/api/actions/act_1/trace') return send({ trace: [action] });
     if (path === '/api/actions/act_1/receipt') return send({ receipt: basic, integrity_reference: { digest } });
     if (path === '/api/approvals/act_1' && method === 'POST') {
-      if (state.human) return send({ code: 'HUMAN_APPROVER_REQUIRED', review_url: state.url + '/approvals?action=act_1' }, 403);
+      if (state.approvalCode) return send({ code: state.approvalCode, review_url: state.url + '/approvals?action=act_1&review=fixture' }, 403);
       return send({ actor_type: 'programmatic_approver', decision: body.decision });
     }
     if (path === '/api/agents') return send({ agents: [{ agent_id: 'mock-agent' }], meta: { org_id: workspace.id } });

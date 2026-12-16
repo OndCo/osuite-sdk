@@ -122,7 +122,10 @@ use a supported Node LTS release, preferably Node 24, for new installations.
 
 `osuite try` opens one harmless, synthetic review. It prints one fixed local
 acknowledgement only after an eligible human approves and the server freshly
-redeems that exact grant. A missing, denied or unconfirmed grant does not execute.
+redeems that exact grant. Text mode writes the acknowledgement alone to stdout
+and progress and evidence links to stderr. With `--json`, the acknowledgement
+is the `output` field of a single result. Denied and expired requests leave
+stdout empty.
 Slack and email notifications require configured workspace channels.
 
 ## Failure Handling In 2.11.1
@@ -656,7 +659,7 @@ a basic v1 receipt with an independently trusted SHA-256 digest. A download
 alone does not establish trust. File outputs create new files.
 
 A project key cannot cast a human vote. When Studio returns
-`HUMAN_APPROVER_REQUIRED`, share the review URL with the reviewer and stop
+`HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, share the review URL with the reviewer and stop
 (exit 5). Where Studio explicitly allows key decisions, those remain
 programmatic. The aliases `approvals`, `approve`, `deny`, `review`, `receipt`
 and `coverage` remain available. Use `osuite try` for a fixed demonstration

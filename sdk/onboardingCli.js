@@ -17,9 +17,9 @@ const marks = { done: '✓ Done', attention: '! Needs attention', failed: '× Fa
 const safeText = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, 600);
 const plain = () => !process.stdout.isTTY || Object.hasOwn(process.env, 'NO_COLOR');
 
-function status(kind, message) {
+function status(kind, message, emit = print) {
   const label = marks[kind];
-  print(`${plain() ? label : `${colors[kind]}${label}\x1b[0m`}  ${safeText(message)}`);
+  emit(`${plain() ? label : `${colors[kind]}${label}\x1b[0m`}  ${safeText(message)}`);
 }
 
 function failure(code, message) {
@@ -181,21 +181,23 @@ export async function runOnboardingTest(args, deps, { sample = false } = {}) {
     const response = await api.request('POST', endpoint, { operation: 'test', action_id: run.actionId });
     const receipt = testResponse(response, { orgId, actionId: run.actionId, sample });
     removeCredentialFile(root, pendingPath);
+    const { writeResult = print } = deps;
+    if (!writeResult) return receipt;
     if (deps.wizard && !sample) {
-      ui.decision(baseUrl, receipt.decision, receipt.action_id);
+      setupText(writeResult).decision(baseUrl, receipt.decision, receipt.action_id);
       ui.next();
       return receipt;
     }
     const decision = { allow: 'Allowed', warn: 'Allowed with warnings', block: 'Blocked', require_approval: 'Review required',
       require_dual_approval: 'Dual review required', simulate_first: 'Simulation required' }[receipt.decision] || 'Recorded';
-    status('done', `Test decision recorded · ${decision}`);
-    print(`  Action ID   ${receipt.action_id}`);
-    print(`  Workspace   ${safeText(receipt.workspace.name)} (${safeText(orgId)})`);
-    print(`  Source      ${sample ? 'Local demo sample' : 'CLI test'}`);
-    print(`  Reason      ${safeText(receipt.reason)}`);
+    status('done', `Test decision recorded · ${decision}`, writeResult);
+    writeResult(`  Action ID   ${receipt.action_id}`);
+    writeResult(`  Workspace   ${safeText(receipt.workspace.name)} (${safeText(orgId)})`);
+    writeResult(`  Source      ${sample ? 'Local demo sample' : 'CLI test'}`);
+    writeResult(`  Reason      ${safeText(receipt.reason)}`);
     const query = sample ? '' : `?${new URLSearchParams({ orgId })}`;
-    print(`  Studio      ${baseUrl}/decisions/${receipt.action_id}${query}`);
-    print(`  Replay      ${baseUrl}/replay/${receipt.action_id}${query}`);
+    writeResult(`  Studio      ${baseUrl}/decisions/${receipt.action_id}${query}`);
+    writeResult(`  Replay      ${baseUrl}/replay/${receipt.action_id}${query}`);
     return receipt;
   } finally { release(); }
 }

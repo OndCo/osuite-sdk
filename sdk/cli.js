@@ -9,7 +9,7 @@ import { inspectStudio } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
-import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
+import { usage, disconnected, nextSteps, reportError, requiresHumanReview } from './cli/errors.mjs';
 import { observeResponses } from './cli/transport.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -1352,14 +1352,19 @@ async function tryWalkthrough(args) {
     }
   }
   const config = readConfig();
+  let output;
   const result = await runTryFlow({
-    client: requireClient(), emit: io.progress,
+    client: requireClient(), progress: io.progress,
+    effect(value) {
+      if (opts.json) output = value;
+      else write(value);
+    },
     timeoutMs: args['timeout-ms'] === undefined ? 300000 : Number(args['timeout-ms']),
     privateKeyBase64: envValue('OSUITE_PRIVATE_KEY_BASE64', 'DASHCLAW_PRIVATE_KEY_BASE64'),
     signatureRequired: config.signatureMode === 'required',
   });
-  if (opts.json) return io.data(result);
-  write(`Walkthrough completed. Evidence: ${result.replayUrl}`);
+  if (opts.json) return io.data({ ...result, output });
+  io.progress(`Walkthrough completed. Evidence: ${result.replayUrl}`);
 }
 
 function renderActionRow(action) {
@@ -1415,12 +1420,12 @@ async function decide(actionId, decision, args) {
   try {
     result = await client.approveAction(actionId, decision, args.reason || args.reasoning);
   } catch (error) {
-    // Agents share this machine's API key, so the workspace only accepts
-    // decisions from a person signed in to Studio.
-    if (error?.response?.code === 'HUMAN_APPROVER_REQUIRED') {
+    // Neither a signed-in reviewer nor their passkey can be replaced by an API key.
+    const code = error?.response?.code;
+    if (requiresHumanReview(code)) {
       const review_url = error.response.review_url || `${client.baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
       process.exitCode = 5;
-      return io.data({ status: 'needs_human', review_url }, `HUMAN_APPROVER_REQUIRED  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
+      return io.data({ status: 'needs_human', review_url }, `${code}  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
     }
     throw error;
   }
@@ -1908,10 +1913,11 @@ async function dispatch({ entry, args, sub, raw }) {
   if (command === 'init') return init(args._[0] || 'generic', args);
   if (['login', 'test', 'demo'].includes(command)) {
     const sample = command === 'demo';
-    const deps = { wizard: command !== 'test', checkIdentity, startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
+    const deps = { wizard: command !== 'test', writeResult: opts.json ? null : write,
+      checkIdentity, startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
       parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
     if (opts.json) args['no-input'] = true;
-    setOnboardingOutput(command === 'test' && !opts.json ? write : io.progress);
+    setOnboardingOutput(io.progress);
     try {
       const result = command === 'test' ? await runOnboardingTest(args, deps) : await runOnboardingLogin(args, deps, { sample });
       if (opts.json) io.data(result || { status: 'connected' });

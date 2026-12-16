@@ -53,13 +53,25 @@ function harness(states = ['pending_approval', 'running']) {
   return { client, emit, options };
 }
 describe('onboarding try client', () => {
+  it('separates progress from the single effect between redemption and outcome recording', async () => {
+    const { client, emit, options } = harness();
+    const progress = vi.fn(), effect = vi.fn();
+    await runTryFlow({ ...options, progress, effect });
+    expect(emit).not.toHaveBeenCalled();
+    expect(progress).toHaveBeenCalledTimes(2);
+    expect(progress).not.toHaveBeenCalledWith(TRY_OUTPUT);
+    expect(effect.mock.calls).toEqual([[TRY_OUTPUT]]);
+    expect(effect.mock.invocationCallOrder[0]).toBeGreaterThan(client.createAction.mock.invocationCallOrder[1]);
+    expect(effect).toHaveBeenCalledBefore(client.updateOutcome);
+  });
   it('prints once only after the exact action is approved', async () => {
     const { client, emit, options } = harness();
     const result = await runTryFlow(options);
     expect(client.createAction).toHaveBeenCalledTimes(2);
     expect(client.createAction.mock.calls[1][0]).toEqual(client.createAction.mock.calls[0][0]);
     expect(client.getAction).toHaveBeenCalledTimes(2);
-    expect(emit).toHaveBeenCalledWith(TRY_OUTPUT);
+    expect(emit).toHaveBeenCalledTimes(3);
+    expect(emit).toHaveBeenLastCalledWith(TRY_OUTPUT);
     expect(client.updateOutcome).toHaveBeenCalledTimes(1);
     expect(result.replayUrl).toMatch(/^https:\/\/studio.test\/replay\/act_try_/);
   });

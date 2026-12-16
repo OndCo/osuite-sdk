@@ -13,6 +13,11 @@ function assertApprovedAction(current, proposed, now, { redeemed = false } = {})
   if (!current || current.action_id !== proposed.action_id || current.agent_id !== proposed.agent_id || !isTryAction(current)) {
     throw new Error('The returned action does not match the fixed walkthrough binding');
   }
+  if (current.status === 'blocked') {
+    throw Object.assign(new Error('Policy blocked the walkthrough. Nothing was executed.'), { code: 'POLICY_BLOCKED' });
+  }
+  if (current.status === 'expired') throw new Error('The walkthrough approval expired. Nothing was executed.');
+  if (current.approval_decision === 'deny') throw new Error('The walkthrough was denied. Nothing was executed.');
   let votes = current.approval_votes || [];
   try { if (typeof votes === 'string') votes = JSON.parse(votes); } catch { votes = null; }
   if (current.status !== 'running' || current.approval_decision !== 'allow'
@@ -30,6 +35,7 @@ function assertApprovedAction(current, proposed, now, { redeemed = false } = {})
 
 export async function runTryFlow({
   client, emit = (text) => process.stdout.write(`${text}\n`),
+  progress = emit, effect = emit,
   now = () => Date.now(), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   timeoutMs = 300000, intervalMs = 2000, privateKeyBase64 = '', signatureRequired = false,
 } = {}) {
@@ -46,8 +52,8 @@ export async function runTryFlow({
     action._signature = signer.sign(Buffer.from(privateKeyBase64, 'base64').toString('utf8'), 'base64');
   }
 
-  emit('Synthetic walkthrough: one fixed terminal acknowledgement, only after a human approves. No shell command or external tool will run.');
-  emit(`Review and evidence: ${replayUrl}`);
+  progress('Synthetic walkthrough: one fixed terminal acknowledgement, only after a human approves. No shell command or external tool will run.');
+  progress(`Review and evidence: ${replayUrl}`);
   const created = await client.createAction(action);
   const initial = created?.action;
   if (!initial || initial.action_id !== action.action_id || initial.agent_id !== action.agent_id
@@ -72,7 +78,7 @@ export async function runTryFlow({
       throw new Error('No freshly redeemed approval for the same walkthrough. Nothing was executed.');
     }
     assertApprovedAction(admission.action, action, now, { redeemed: true });
-    emit(TRY_OUTPUT);
+    effect(TRY_OUTPUT);
     try {
       const updated = await client.updateOutcome(action.action_id, {
         status: 'completed', output_summary: TRY_OUTPUT, side_effects: ['Printed one fixed local acknowledgement'],
@@ -82,7 +88,7 @@ export async function runTryFlow({
         throw new Error('Outcome acknowledgement did not match');
       }
     } catch {
-      throw new Error(`The local acknowledgement was printed, but its outcome is unconfirmed. Do not repeat it; check ${replayUrl}`);
+      throw new Error(`The walkthrough grant was redeemed, but its outcome is unconfirmed. Do not repeat it; check ${replayUrl}`);
     }
     return { actionId: action.action_id, replayUrl, status: 'completed' };
   }

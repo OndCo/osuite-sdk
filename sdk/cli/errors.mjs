@@ -15,6 +15,7 @@ export const nextSteps = {
 
 export const usage = message => Object.assign(new Error(message), { code: 'USAGE', exit: 2 });
 export const disconnected = () => Object.assign(new Error('OSuite is not connected yet.'), { code: 'NOT_CONNECTED' });
+export const requiresHumanReview = code => code === 'HUMAN_APPROVER_REQUIRED' || code === 'PASSKEY_REQUIRED';
 export const isRevoked = data => [data?.code, data?.error, data?.error?.code].includes('AGENT_IDENTITY_REVOKED');
 export const revoked = () => Object.assign(new Error("This project's agent identity was revoked in Studio (AGENT_IDENTITY_REVOKED)."), { code: 'AGENT_IDENTITY_REVOKED' });
 
@@ -24,7 +25,7 @@ export function reportError(error, json) {
     || (error.exit === 2 ? 'USAGE' : error.name === 'GuardBlockedError' ? 'POLICY_BLOCKED'
       : error.cause?.code || error.name === 'TimeoutError' ? 'NETWORK' : 'ERROR');
   const code = error.response?.code || error.response?.error?.code || error.code || fallback;
-  const group = Object.hasOwn(nextSteps, code) ? code : fallback;
+  const group = requiresHumanReview(code) ? 'HUMAN_APPROVER_REQUIRED' : Object.hasOwn(nextSteps, code) ? code : fallback;
   const [hint, ...next] = nextSteps[group];
   const message = group === 'AGENT_IDENTITY_REVOKED' ? revoked().message : error.message;
   const detail = { code, message, hint: error.hint || hint, next: error.next || next };
