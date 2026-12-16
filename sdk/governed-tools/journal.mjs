@@ -10,6 +10,7 @@ const APPLICATION_ID = 0x4f53544a;
 const MAX_DATABASE_BYTES = 256 * 1024 * 1024;
 const MAX_WAL_BYTES = 16 * 1024 * 1024;
 const MAX_SIDECAR_READS = 8;
+const STARTUP_TIMEOUT_MS = 5000;
 const WAIT = new Int32Array(new SharedArrayBuffer(4));
 const DIGEST = /^[0-9a-f]{64}$/;
 const SAFE_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -40,13 +41,16 @@ class JournalError extends Error {
 
 function fail(code) { throw new JournalError(code); }
 
-function sanitize(error) {
-  if (error instanceof JournalError) return error;
+function storageErrorCode(error) {
   const sqliteCode = typeof error?.errcode === 'number' ? error.errcode & 0xff : null;
-  if (sqliteCode === 5 || sqliteCode === 6) return new JournalError('JOURNAL_BUSY');
-  if (sqliteCode === 11 || sqliteCode === 26) return new JournalError('JOURNAL_CORRUPT');
-  if (sqliteCode === 13) return new JournalError('JOURNAL_CAPACITY');
-  return new JournalError('JOURNAL_UNAVAILABLE');
+  if (sqliteCode === 5 || sqliteCode === 6) return 'JOURNAL_BUSY';
+  if (sqliteCode === 11 || sqliteCode === 26) return 'JOURNAL_CORRUPT';
+  if (sqliteCode === 13) return 'JOURNAL_CAPACITY';
+  return 'JOURNAL_UNAVAILABLE';
+}
+
+function sanitize(error) {
+  return error instanceof JournalError ? error : new JournalError(storageErrorCode(error));
 }
 
 function dataObject(value, keys, code, required = []) {
@@ -202,7 +206,6 @@ export class OperationJournal {
   #file;
   #directory;
   #maxOperations;
-  #busyTimeoutMs;
 
   constructor(path, options = {}) {
     let fd;
@@ -210,9 +213,9 @@ export class OperationJournal {
       const config = dataObject(options, ['maxOperations', 'busyTimeoutMs', 'create'], 'JOURNAL_CONFIG');
       const create = config.create === undefined ? true : config.create;
       this.#maxOperations = config.maxOperations === undefined ? 10000 : config.maxOperations;
-      this.#busyTimeoutMs = config.busyTimeoutMs === undefined ? 1000 : config.busyTimeoutMs;
+      const busyTimeoutMs = config.busyTimeoutMs === undefined ? 1000 : config.busyTimeoutMs;
       if (typeof create !== 'boolean' || !Number.isSafeInteger(this.#maxOperations) || this.#maxOperations < 1
-        || !Number.isSafeInteger(this.#busyTimeoutMs) || this.#busyTimeoutMs < 0 || this.#busyTimeoutMs > 5000) fail('JOURNAL_CONFIG');
+        || !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 5000) fail('JOURNAL_CONFIG');
       if (typeof path !== 'string' || !isAbsolute(path) || path.length > 4096 || path.includes('\0')
         || path.includes('?') || path.endsWith(sep) || path.split(sep).some(part => part === '..' || part === '.')) fail('JOURNAL_PATH');
       if (typeof process.getuid !== 'function') fail('JOURNAL_PERMISSIONS');
@@ -240,20 +243,8 @@ export class OperationJournal {
       this.#checkFiles();
       if (!create && this.#file.size === 0) fail('JOURNAL_SCHEMA');
       syncDirectory(this.#directory.path);
-      this.#db = new DatabaseSync(this.#path, { enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: false });
-      this.#checkFiles();
-      this.#db.exec(`PRAGMA busy_timeout=${this.#busyTimeoutMs}; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;`);
-      // Reopening must not turn an uninitialized or truncated file into a journal.
-      if (!create && (this.#db.prepare('PRAGMA user_version').get().user_version !== VERSION
-        || this.#db.prepare('PRAGMA application_id').get().application_id !== APPLICATION_ID)) fail('JOURNAL_SCHEMA');
-      this.#startup(() => {
-        if (this.#db.prepare('PRAGMA journal_mode=WAL').get().journal_mode !== 'wal') fail('JOURNAL_UNAVAILABLE');
-      });
-      this.#db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=64; PRAGMA journal_size_limit=1048576;');
-      const pageSize = this.#db.prepare('PRAGMA page_size').get().page_size;
-      const maxPages = Math.floor(MAX_DATABASE_BYTES / pageSize);
-      if (this.#db.prepare(`PRAGMA max_page_count=${maxPages}`).get().max_page_count > maxPages) fail('JOURNAL_CAPACITY');
-      this.#transaction(() => this.#schema(create), true);
+      this.#startup(create, busyTimeoutMs);
+      this.#db.exec(`PRAGMA busy_timeout=${busyTimeoutMs};`);
       this.#checkFiles();
     } catch (error) {
       try { this.#db?.close(); } catch { /* Never expose storage causes or paths. */ }
@@ -273,6 +264,7 @@ export class OperationJournal {
     if (stat) checkFile(stat);
     if (this.#file && (!stat || !sameFile(stat, this.#file))) fail('JOURNAL_PERMISSIONS');
     for (const suffix of ['-wal', '-shm', '-journal']) checkSidecar(this.#path + suffix);
+    return stat;
   }
 
   #run(fn) {
@@ -283,27 +275,46 @@ export class OperationJournal {
     } catch (error) { throw sanitize(error); }
   }
 
-  #startup(fn) {
-    const deadline = performance.now() + this.#busyTimeoutMs;
-    try {
-      for (;;) {
-        this.#db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.ceil(deadline - performance.now()))};`);
-        try { return fn(); }
-        catch (error) {
-          const remaining = deadline - performance.now();
-          if (sanitize(error).code !== 'JOURNAL_BUSY' || remaining <= 0) throw error;
-          Atomics.wait(WAIT, 0, 0, Math.min(5, remaining));
-        }
+  #startup(create, busyTimeoutMs) {
+    // A single clock covers WAL conversion, all other pragmas and the schema transaction.
+    const deadline = performance.now() + (create ? STARTUP_TIMEOUT_MS : busyTimeoutMs);
+    let backoff = 4;
+    for (;;) {
+      try { return this.#initialize(create); }
+      catch (error) {
+        if (storageErrorCode(error) !== 'JOURNAL_BUSY') throw error;
+        this.#db?.close();
+        this.#db = null;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw error;
+        Atomics.wait(WAIT, 0, 0, Math.min(remaining, backoff * (0.5 + Math.random() / 2)));
+        backoff = Math.min(backoff * 2, 64);
+        // Keep the original directory and database identities pinned across attempts.
+        const file = this.#checkFiles();
+        if (!create && file.size === 0) fail('JOURNAL_SCHEMA');
+        if (performance.now() >= deadline) throw error;
       }
-    } finally {
-      this.#db.exec(`PRAGMA busy_timeout=${this.#busyTimeoutMs};`);
     }
   }
 
-  #transaction(fn, startup = false) {
-    // Retry only startup lock acquisition. Never replay an operation or its evidence.
-    if (startup) this.#startup(() => this.#db.exec('BEGIN IMMEDIATE'));
-    else this.#db.exec('BEGIN IMMEDIATE');
+  #initialize(create) {
+    this.#db = new DatabaseSync(this.#path, { enableForeignKeyConstraints: true, enableDoubleQuotedStringLiterals: false });
+    this.#checkFiles();
+    // Let startup handle contention without stacking per-statement SQLite waits.
+    this.#db.exec('PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;');
+    // Reopening must not turn an uninitialized or truncated file into a journal.
+    if (!create && (this.#db.prepare('PRAGMA user_version').get().user_version !== VERSION
+      || this.#db.prepare('PRAGMA application_id').get().application_id !== APPLICATION_ID)) fail('JOURNAL_SCHEMA');
+    if (this.#db.prepare('PRAGMA journal_mode=WAL').get().journal_mode !== 'wal') fail('JOURNAL_UNAVAILABLE');
+    this.#db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=64; PRAGMA journal_size_limit=1048576;');
+    const pageSize = this.#db.prepare('PRAGMA page_size').get().page_size;
+    const maxPages = Math.floor(MAX_DATABASE_BYTES / pageSize);
+    if (this.#db.prepare(`PRAGMA max_page_count=${maxPages}`).get().max_page_count > maxPages) fail('JOURNAL_CAPACITY');
+    this.#transaction(() => this.#schema(create));
+  }
+
+  #transaction(fn) {
+    this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.#checkFiles();
       if (lstatSync(this.#path).size > MAX_DATABASE_BYTES

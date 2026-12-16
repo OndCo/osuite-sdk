@@ -703,9 +703,7 @@ journalTest('busy operation transactions time out without replay and remain usab
   assert.equal(raw.prepare('SELECT count(*) AS n FROM evidence').get().n, 2);
 });
 
-journalTest('the default lock budget admits a short independent writer without replaying the claim or evidence', async t => {
-  const f = storage(t), journal = f.open();
-  journal.prepare(record);
+async function holdWriter(t, path) {
   const child = worker(t, `
     const db = new DatabaseSync(data.path);
     try {
@@ -715,11 +713,18 @@ journalTest('the default lock budget admits a short independent writer without r
       db.exec('ROLLBACK');
       return 'released';
     } finally { db.close(); }
-  `, { path: f.path });
+  `, { path });
   const locked = new Promise(resolve => child.child.on('message', message => { if (message.locked) resolve(); }));
   await child.ready;
   child.start();
   await locked;
+  return child;
+}
+
+journalTest('the default lock budget admits a short independent writer without replaying the claim or evidence', async t => {
+  const f = storage(t), journal = f.open();
+  journal.prepare(record);
+  const child = await holdWriter(t, f.path);
   assert.equal(journal.claim(scope, record.operationId, ['prepared'], 'requesting', 'owner-1'), true);
   assert.equal((await child.finished).result, 'released');
   const raw = f.raw();
@@ -729,31 +734,86 @@ journalTest('the default lock budget admits a short independent writer without r
   assert.equal(raw.prepare('SELECT count(*) AS n FROM evidence').get().n, 2);
 });
 
-journalTest('startup WAL retries consume one shrinking busy-timeout budget', t => {
+for (const mode of ['DELETE', 'WAL']) {
+  const step = mode === 'DELETE' ? 'WAL conversion' : 'schema transaction';
+  journalTest(`first open waits past the operation timeout for ${step}`, async t => {
+    const f = storage(t);
+    writeFileSync(f.path, '', { mode: 0o600 });
+    const raw = f.raw();
+    raw.exec(`PRAGMA journal_mode=${mode}`);
+    const child = await holdWriter(t, f.path);
+    const journal = f.open({ busyTimeoutMs: 20 });
+    assert.equal((await child.finished).result, 'released');
+    journal.prepare(record);
+    assert.equal(journal.claim(scope, record.operationId, ['prepared'], 'requesting', 'owner-1'), true);
+    assert.equal(journal.claim(scope, record.operationId, ['prepared'], 'requesting', 'owner-2'), false);
+    assert.equal(raw.prepare('SELECT count(*) AS n FROM evidence').get().n, 2);
+  });
+}
+
+journalTest('a locked schema rolls back before retry and restores the configured operation timeout', t => {
+  const f = storage(t);
+  const exec = DatabaseSync.prototype.exec;
+  const timeouts = [];
+  let attempts = 0;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql === 'BEGIN IMMEDIATE') timeouts.push(this.prepare('PRAGMA busy_timeout').get().timeout);
+    if (sql.startsWith('CREATE TABLE evidence') && ++attempts === 1) {
+      throw Object.assign(new Error(), { errcode: 262 }); // SQLITE_LOCKED_SHAREDCACHE
+    }
+    return exec.call(this, sql);
+  });
+  const journal = f.open({ busyTimeoutMs: 37 });
+  journal.prepare(record);
+  assert.equal(attempts, 2);
+  assert.deepEqual(timeouts, [0, 0, 37]);
+  assert.equal(f.raw().prepare('SELECT count(*) AS n FROM evidence').get().n, 1);
+});
+
+journalTest('WAL conversion and schema contention share one five-second startup deadline', t => {
   const f = storage(t);
   writeFileSync(f.path, '', { mode: 0o600 });
-  const reader = f.raw();
-  reader.exec('CREATE TABLE blocker(value TEXT); BEGIN IMMEDIATE;');
-  const prepare = DatabaseSync.prototype.prepare;
-  const budgets = [];
-  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
-    if (sql === 'PRAGMA journal_mode=WAL') budgets.push(prepare.call(this, 'PRAGMA busy_timeout').get().timeout);
-    return prepare.call(this, sql);
+  const writer = f.raw();
+  writer.exec('BEGIN IMMEDIATE');
+  let elapsed = 0;
+  const waits = [];
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.method(Atomics, 'wait', (_array, _index, _value, ms) => {
+    waits.push(ms);
+    if (waits.length === 1) {
+      // Move the lock to WAL and leave just one millisecond for the schema transaction.
+      writer.exec('ROLLBACK; PRAGMA journal_mode=WAL; BEGIN IMMEDIATE');
+      elapsed = 4999;
+    } else elapsed += ms;
   });
-  const before = performance.now();
   rejectsCode(() => f.open({ busyTimeoutMs: 40 }), 'JOURNAL_BUSY');
-  assert.ok(performance.now() - before < 1000);
-  assert.ok(budgets.length > 1, `Expected immediate WAL contention, observed budgets: ${budgets}`);
-  assert.ok(budgets.some(budget => budget < 40), `Startup did not shrink its wait budget: ${budgets}`);
-  reader.exec('ROLLBACK');
+  assert.equal(waits.length, 2);
+  assert.equal(waits[1], 1);
+  assert.equal(elapsed, 5000);
+  writer.exec('ROLLBACK');
+});
+
+journalTest('startup rechecks the pinned database before reopening after contention', t => {
+  const f = storage(t);
+  writeFileSync(f.path, '', { mode: 0o600 });
+  const writer = f.raw();
+  writer.exec('BEGIN IMMEDIATE');
+  const wait = t.mock.method(Atomics, 'wait', () => {
+    writer.exec('ROLLBACK');
+    writer.close();
+    renameSync(f.path, join(f.dir, 'moved.sqlite'));
+  });
+  rejectsCode(() => f.open(), 'JOURNAL_PERMISSIONS');
+  assert.equal(wait.mock.callCount(), 1);
+  assert.equal(existsSync(f.path), false);
 });
 
 journalTest('failed second open cannot release another same-process connection lock', async t => {
   const f = storage(t);
-  writeFileSync(f.path, '', { mode: 0o600 });
+  f.open().close();
   const reader = f.raw();
-  reader.exec('CREATE TABLE blocker(value TEXT); BEGIN; SELECT * FROM blocker;');
-  rejectsCode(() => f.open({ busyTimeoutMs: 10 }), 'JOURNAL_BUSY');
+  reader.exec('PRAGMA journal_mode=DELETE; BEGIN; SELECT * FROM operations;');
+  rejectsCode(() => f.open({ create: false, busyTimeoutMs: 10 }), 'JOURNAL_BUSY');
   const child = worker(t, `
     const db = new DatabaseSync(data.path);
     db.exec('PRAGMA busy_timeout=0');

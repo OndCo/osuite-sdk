@@ -578,9 +578,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 13288,
+      "size": 13470,
       "mode": 420,
-      "sha256": "fd31bcd152d55062a6cc893f02f09782724f6d6c2fb9aaa4991df45a58205bb0"
+      "sha256": "f1a81681ec84ef6ecc2164939952e8c4df34b0192ee6905f0a90de611222ce00"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -977,9 +977,9 @@
     {
       "path": "sdk/governed-tools/journal.mjs",
       "source": "sdk/governed-tools/journal.mjs",
-      "size": 21786,
+      "size": 22115,
       "mode": 420,
-      "sha256": "570cdd5d2818695cebb0837055d1adf1e3077dda7dd3bc3a67b7067dbf855021"
+      "sha256": "3cd4d39f5970d866b2978fb7016a4d9bcff3960cdf3b9dfb2ec190f20e8903ca"
     },
     {
       "path": "sdk/governed-tools/mcp.mjs",
@@ -1054,9 +1054,9 @@
     {
       "path": "sdk/governed-tools/test/journal.test.mjs",
       "source": "sdk/governed-tools/test/journal.test.mjs",
-      "size": 54163,
+      "size": 56339,
       "mode": 420,
-      "sha256": "59dca0cf1e568973db6858d28b73ba1c933b75af5d9ad8eb186af1d485344f08"
+      "sha256": "6660ce749af7d2bbde64a17972324b8282ceaee7dd50ba831869e505ed8b80a6"
     },
     {
       "path": "sdk/governed-tools/test/mcp.test.mjs",

@@ -47,6 +47,7 @@ osuite doctor --imports --from ./service --json
 ## Fixes
 
 - Fixed a race that could cause a false `JOURNAL_PERMISSIONS` error when several processes first opened the same operation journal while SQLite repeatedly removed sidecar files. The SDK checks each path up to eight times and rejects unsafe replacements immediately.
+- Concurrent first opens now retry SQLite lock contention for up to five seconds to avoid premature `JOURNAL_BUSY` errors. Ordinary operations keep their configured `busyTimeoutMs`.
 
 # SDK 2.24.0 release candidate
 
