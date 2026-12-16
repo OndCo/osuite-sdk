@@ -279,7 +279,7 @@
       "source": "__tests__/unit/sdk-credential-storage.test.js",
       "size": 8273,
       "mode": 420,
-      "sha256": "383f70d80e460f9ec36756e4b2033bdd620e4529c756325542aa114c3f468a01"
+      "sha256": "05d6396d89d248812a650d14486efcdee99490762e9f3a418d20337e85265dba"
     },
     {
       "path": "__tests__/unit/sdk-cursor-cli.test.js",
@@ -356,14 +356,14 @@
       "source": "scripts/sdk-release/template/package-lock.json",
       "size": 53252,
       "mode": 420,
-      "sha256": "ae8f0180ffdeb1b3568414fa98478926bc12db40287a422aed86e3d1bbc9ba49"
+      "sha256": "d7752bfbda4c8a1746b879e315870156348bd93acdac357985914a6608c389d1"
     },
     {
       "path": "package.json",
       "source": "scripts/sdk-release/template/package.json",
       "size": 1499,
       "mode": 420,
-      "sha256": "6cf5c5277bfd3f4f49854ca3c2ff39aaaa565835d11854a682654cbb37a46281"
+      "sha256": "02214f01ab11ed78a3fdae9197ee07bc50cd2945c30b1cee1d12ba72a54a5a4b"
     },
     {
       "path": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",
@@ -578,9 +578,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 8094,
+      "size": 13101,
       "mode": 420,
-      "sha256": "8f437be29e14f052453c577458698669c9258f1d179a57a5607b58f96986ee13"
+      "sha256": "67ee28425d58556a580437a9047a8661662581b22b6d126f61516662bd9f731c"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -1259,7 +1259,7 @@
       "source": "sdk/package.json",
       "size": 2519,
       "mode": 420,
-      "sha256": "539c2428df8e373f6c750f2f8128fd71ec5ee76b43866437cc515c081b658180"
+      "sha256": "94645b591d597d80c72853e01e1d626c317b88a1bdcdfd47e8bf94cfc93bea66"
     },
     {
       "path": "sdk/projectHooks.js",

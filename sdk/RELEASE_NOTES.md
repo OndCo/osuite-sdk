@@ -1,3 +1,52 @@
+# SDK 2.25.0 release candidate
+
+## Behaviour changes
+
+- For a failed action, `waitForApproval()` throws `ApprovalDeniedError` only on a confirmed denial. Otherwise it throws an `Error` with `code` set to `ACTION_FAILED` for a known failure or `OUTCOME_UNKNOWN` when execution is uncertain. For an unknown outcome, keep the operation ID and check the original resource before taking further action. Expired and cancelled reviews still raise `ApprovalDeniedError`.
+- `osuite approvals approve` and its alias `osuite approve` always hand off to Studio and exit 5. The CLI prints a review link without submitting a vote or a reason. JSON output includes `status: "needs_human"` and `review_url` even when selecting fields. Use `--base-url` to override the project or default Studio URL.
+- Personal sign-in requires a Studio with personal CLI access enabled. If access is disabled, `osuite auth login` returns `CLI_PERSONAL_AUTH_DISABLED`.
+
+## Personal sign-in and workspace access
+
+Sign in with `osuite auth login`, list memberships with `osuite workspace list` and save a default with `osuite workspace use ID`. Use `--workspace ID` or `-w ID` for one command. Access follows your current role. Run `osuite auth logout` to revoke the session.
+
+Ordinary reads, including logs, tamper-evident receipts and decision explanations, use your personal session when signed in and the project key otherwise. Connected amount previews follow the same rule. A failed request never switches identities. Project login, hooks, SDK clients and MCP continue to use project credentials.
+
+The CLI stores personal sessions in the operating system credential store. A missing or locked store, an expired session or an uncertain refresh exits 3. Check both identities with `osuite status` or `osuite doctor`. See `osuite help identities`, grouped help, shell completions and the command registry in `osuite help --json`.
+
+## Governance
+
+- Sign in personally to list agent identities, key metadata and export pre-approvals. With the appropriate role, you can deny an approval, revoke an agent identity, export pre-approval or API key, or raise a runtime's enforcement mode.
+- Review the current and proposed posture before updating it. If a concurrent edit conflicts, the CLI shows the difference and exits 1.
+- If Studio returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`, the CLI exits 5 and preserves `error.code` on stderr in JSON mode. Stop and have a person review the action in Studio. Personal commands that require broader access return `studio_url` and exit 5. The generic API command accepts only GET and HEAD.
+
+## CLI output for scripts
+
+After Studio confirms redemption, `osuite try` writes one acknowledgement line to stdout. Progress, evidence links and the completion message go to stderr. `--quiet` keeps the acknowledgement. With `--json`, read the `output` field of the single result object. Denied, expired and blocked requests leave stdout empty.
+
+`osuite test`, `osuite demo` and `osuite login --test` write decision receipts to stdout and setup progress to stderr. Check the exit code before consuming a result.
+
+## Governed operations
+
+- Derive a stable operation ID with `buildOperationId({ intent, version, sequence })`. Check an ID or a native call offline with `validateOperationId` and `validateInvocation`. Validation errors identify the field separately from the code and message. The CLI exits 2 for an invalid ID.
+- Read approval counts, missing votes, release state and decision evidence with `client.getApprovalStatus(actionId)`. Approval alone does not confirm release. Use `explainOperation` to compare the result with local evidence. If the status route returns 404, the explanation reports `source: "local"` only after a successful read of the matching action.
+- Preview signed USD amount evidence with `previewAmountMapping`. Check for tools in the same system with display-only amounts or missing mappings before enabling a rule. A connected preview evaluates workspace policies. A local preview runs trusted application mappings offline.
+
+```sh
+osuite ids build --intent invoice:42 --version 1 --sequence 1
+osuite ids check invoice_42 --json
+osuite decisions explain act_123 --json
+osuite policies preview-amount --tool billing.pay --system billing --amount 1250 --currency USD --signed
+osuite policies preview-amount --local ./registry.mjs --tool billing.pay --amount 1250 --currency USD
+osuite doctor --imports --from ./service --json
+```
+
+`doctor --imports` resolves every public ESM entry from the selected directory in a child process without `NODE_PATH`. This offline check exits 1 if any entry fails. Running governed tools still requires Node 24 on POSIX. This release adds no runtime dependencies.
+
+## Fixes
+
+- Fixed a race that could cause a false `JOURNAL_PERMISSIONS` error when several processes first opened the same operation journal while SQLite repeatedly removed sidecar files. The SDK checks each path up to eight times and rejects unsafe replacements immediately.
+
 # SDK 2.24.0 release candidate
 
 ## Project CLI
