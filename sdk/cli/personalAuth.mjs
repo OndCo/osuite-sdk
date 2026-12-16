@@ -20,11 +20,11 @@ export const personalLine = info => info.status === 'signed_in'
   ? 'Personal     ' + label(info.user) + ' · ' + info.origin + ' · ' + describe(info.workspace)
   : 'Personal     ' + (info.code || 'signed out');
 
-async function login(opts, io, { defaultOrigin, shouldOpenBrowser, openInBrowser }) {
+async function login(opts, io, { defaultOrigin, version, shouldOpenBrowser, openInBrowser }) {
   const origin = studioOrigin(opts['base-url'] || defaultOrigin);
   await checkStore();
   const start = await authPost(origin, 'start', {
-    client: 'osuite-cli', client_version: '2.25.0',
+    client: 'osuite-cli', client_version: version,
     device_label: os.hostname().replace(/[^ -~]/g, '').trim().slice(0, 64) || 'OSuite CLI',
   });
   const { device_code, user_code, expires_in, verification_uri_complete: link } = start;

@@ -33,6 +33,20 @@ async function select() {
   expect(result.code, result.stderr).toBe(0);
 }
 
+it('sends the installed SDK package version in the personal sign-in start request', async () => {
+  const sdk = path.join(home, 'sdk');
+  fs.cpSync('sdk', sdk, { recursive: true });
+  const manifest = path.join(sdk, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  pkg.version += '-test';
+  fs.writeFileSync(manifest, JSON.stringify(pkg));
+  studio.disabled = true; // Capture the request without starting the polling loop.
+  await terminal(home, project, path.join(sdk, 'cli.js')).run(['auth', 'login', '--no-browser', '--base-url', studio.url]);
+  expect(studio.requests).toMatchObject([{
+    method: 'POST', path: '/api/cli/auth/start', body: { client: 'osuite-cli', client_version: pkg.version },
+  }]);
+});
+
 it('uses the device handoff and stores only account-scoped metadata outside the project', { timeout: 60000 }, async () => {
   studio.polls = ['pending', 'slow'];
   await login();

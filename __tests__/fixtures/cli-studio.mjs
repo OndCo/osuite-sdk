@@ -1,7 +1,9 @@
 // Loopback-only Studio for child-process tests and installed-package transcripts.
 import { createServer } from 'node:http';
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
+const sdkVersion = JSON.parse(readFileSync(new URL('../../sdk/package.json', import.meta.url), 'utf8')).version;
 export const workspace = { id: 'org_mock', name: 'Mock Studio' };
 export const basic = { receipt_type: 'osuite.basic_receipt.v1', workspace_id: workspace.id, action_id: 'act_1', action_type: 'test' };
 const hash = input => createHash('sha256').update(input).digest('hex');
@@ -51,7 +53,7 @@ export async function mockStudio() {
       if (personal) return fail('CLI_CREDENTIAL_CONFLICT', 400);
       if (path.endsWith('/start')) {
         if (!exact('client', 'client_version', 'device_label') || body.client !== 'osuite-cli'
-            || body.client_version !== '2.25.0' || !/^[ -~]{1,64}$/.test(body.device_label)) return fail('INVALID_REQUEST', 400);
+            || body.client_version !== sdkVersion || !/^[ -~]{1,64}$/.test(body.device_label)) return fail('INVALID_REQUEST', 400);
         device = secret('dc');
         const uri = state.url + '/cli/login';
         return send({ device_code: device, user_code: 'OS-K7QP2M', verification_uri: uri,

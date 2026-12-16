@@ -1826,7 +1826,9 @@ async function dispatch({ entry, args, sub, raw, personal }) {
   const [op] = sub;
   if (command === 'auth' || command === 'workspace') {
     const { accountCommand } = await import('./cli/personalAuth.mjs');
-    return accountCommand({ entry, args, opts }, io, { defaultOrigin: DEFAULT_BASE_URL, shouldOpenBrowser, openInBrowser });
+    return accountCommand({ entry, args, opts }, io, {
+      defaultOrigin: DEFAULT_BASE_URL, version: pkg.version, shouldOpenBrowser, openInBrowser,
+    });
   }
   const selected = () => personal || requireClient();
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)

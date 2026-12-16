@@ -88,9 +88,9 @@
     {
       "path": "__tests__/fixtures/cli-studio.mjs",
       "source": "__tests__/fixtures/cli-studio.mjs",
-      "size": 18597,
+      "size": 18752,
       "mode": 420,
-      "sha256": "fcb8a3660d84fbfa084f261943598e4b8cd0f9aa95e9f879b5efa33522c4418c"
+      "sha256": "694c1b265725a0e9c82465bc64e3b534bd73da6b98ad7c9481ac7504ad43f93c"
     },
     {
       "path": "__tests__/unit/cli-help.test.js",
@@ -109,9 +109,9 @@
     {
       "path": "__tests__/unit/cli-personal.test.js",
       "source": "__tests__/unit/cli-personal.test.js",
-      "size": 17278,
+      "size": 18022,
       "mode": 420,
-      "sha256": "0c440efe5692a943ab9c3df52b6ba78f9e7ea6a39bb65a655575d8bf038620c4"
+      "sha256": "9ad9b9f4606cf75977916688456715fdb9e490543e3521cae4920e141a40ed72"
     },
     {
       "path": "__tests__/unit/cli-preflight.test.js",
@@ -627,9 +627,9 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 99564,
+      "size": 99597,
       "mode": 493,
-      "sha256": "8aaeb2a86b6609d540e76f671ef3ed6a25733af37686f8e4ee3e07a3b21aae27"
+      "sha256": "5abd57faec103d97df605b5be1bef87fbbee5b284966bc2e088293669885fe74"
     },
     {
       "path": "sdk/cli/actions.mjs",
@@ -711,9 +711,9 @@
     {
       "path": "sdk/cli/personalAuth.mjs",
       "source": "sdk/cli/personalAuth.mjs",
-      "size": 5320,
+      "size": 5328,
       "mode": 420,
-      "sha256": "6c93f172a2f662b2737f1ff736a9c7aafcd8089ca7c4869305072d0ed676f7b5"
+      "sha256": "b1038653c3425901994d85059cd80d9a6bc5ea47720af6937c9e61de42a1e8ee"
     },
     {
       "path": "sdk/cli/personalClient.mjs",
