@@ -856,28 +856,33 @@ journalTest('database, WAL, SHM and rollback-journal links are rejected even whe
   }
 });
 
-journalTest('startup rechecks an owner-only SQLite sidecar retired during lstat', t => {
-  for (const suffix of ['-wal', '-shm', '-journal']) {
-    for (const replacement of ['absent', 'private-file']) {
-      const f = storage(t), retired = retiredSidecarStat(f, suffix), target = f.path + suffix;
-      if (replacement === 'private-file') writeFileSync(target, '', { mode: 0o600 });
-      let reads = 0;
-      // Model the captured lstat race using metadata from an actually unlinked SQLite sidecar.
-      withLstat(t, (original, file, ...args) => {
-        if (file === target && reads++ === 0) return retired;
-        return original(file, ...args);
-      }, () => {
-        const journal = f.open();
-        assert.equal(journal.get(scope, record.operationId).state, 'prepared');
+for (const suffix of ['-wal', '-shm', '-journal']) {
+  for (const replacement of ['absent', 'private-file']) {
+    for (const retiredReads of [1, 2, 7]) {
+      journalTest(`startup accepts ${suffix} (${retiredReads} retired, then ${replacement})`, t => {
+        const f = storage(t), retired = retiredSidecarStat(f, suffix), target = f.path + suffix;
+        if (replacement === 'private-file') writeFileSync(target, '', { mode: 0o600 });
+        let reads = 0, checking = true;
+        // Count only the first check, since startup checks the same paths several times.
+        withLstat(t, (original, file, ...args) => {
+          if (file !== target && reads) checking = false;
+          if (checking && file === target && ++reads <= retiredReads) return retired;
+          return original(file, ...args);
+        }, () => {
+          const journal = f.open();
+          assert.equal(journal.get(scope, record.operationId).state, 'prepared');
+        });
+        assert.equal(reads, retiredReads + 1);
+        assert.equal(f.raw().prepare('SELECT count(*) AS n FROM evidence').get().n, 1);
       });
-      assert.ok(reads >= 2, `${suffix}/${replacement} was not rechecked`);
-      assert.equal(f.raw().prepare('SELECT count(*) AS n FROM evidence').get().n, 1);
     }
   }
-});
+}
 
 journalTest('a sidecar recheck still rejects unsafe replacement paths', t => {
-  for (const kind of ['public-file', 'symlink', 'hardlink', 'directory', 'foreign-owner', 'still-unlinked']) {
+  for (const kind of [
+    'public-file', 'symlink', 'hardlink', 'directory', 'foreign-owner', 'unlinked-public-file', 'still-unlinked',
+  ]) {
     const f = storage(t), retired = retiredSidecarStat(f, '-shm'), target = `${f.path}-shm`;
     const other = join(f.dir, 'untouched-target');
     writeFileSync(other, 'must-not-change', { mode: 0o600 });
@@ -886,7 +891,7 @@ journalTest('a sidecar recheck still rejects unsafe replacement paths', t => {
     else if (kind === 'directory') mkdirSync(target, { mode: 0o700 });
     else {
       writeFileSync(target, '', { mode: 0o600 });
-      if (kind === 'public-file') chmodSync(target, 0o644);
+      if (kind === 'public-file' || kind === 'unlinked-public-file') chmodSync(target, 0o644);
     }
     let reads = 0;
     withLstat(t, (original, file, ...args) => {
@@ -894,11 +899,12 @@ journalTest('a sidecar recheck still rejects unsafe replacement paths', t => {
         if (reads++ === 0 || kind === 'still-unlinked') return retired;
         const stat = original(file, ...args);
         if (kind === 'foreign-owner') stat.uid = process.getuid() + 1;
+        if (kind === 'unlinked-public-file') stat.nlink = 0;
         return stat;
       }
       return original(file, ...args);
     }, () => rejectsCode(() => f.open(), 'JOURNAL_PERMISSIONS'));
-    assert.equal(reads, 2, `${kind} must fail on the single bounded recheck`);
+    assert.equal(reads, kind === 'still-unlinked' ? 8 : 2, kind);
     assert.equal(readFileSync(other, 'utf8'), 'must-not-change');
   }
 });

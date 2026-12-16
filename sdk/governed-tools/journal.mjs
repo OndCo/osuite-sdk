@@ -9,6 +9,7 @@ const VERSION = 1;
 const APPLICATION_ID = 0x4f53544a;
 const MAX_DATABASE_BYTES = 256 * 1024 * 1024;
 const MAX_WAL_BYTES = 16 * 1024 * 1024;
+const MAX_SIDECAR_READS = 8;
 const WAIT = new Int32Array(new SharedArrayBuffer(4));
 const DIGEST = /^[0-9a-f]{64}$/;
 const SAFE_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -102,6 +103,17 @@ function maybeStat(path) {
 function checkFile(stat, expectedLinks = 1) {
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== expectedLinks
     || stat.uid !== process.getuid() || (stat.mode & 0o077)) fail('JOURNAL_PERMISSIONS');
+}
+
+function checkSidecar(path) {
+  // Concurrent first opens can retire successive rollback journals during lstat.
+  for (let read = 0; read < MAX_SIDECAR_READS; read++) {
+    const stat = maybeStat(path);
+    if (!stat) return;
+    if (stat.nlink !== 0) return checkFile(stat);
+    checkFile(stat, 0);
+  }
+  fail('JOURNAL_PERMISSIONS');
 }
 
 function checkAncestor(stat) {
@@ -257,19 +269,10 @@ export class OperationJournal {
   #checkFiles() {
     const current = privateDirectory(this.#directory.path, false);
     if (!sameFile(current.stat, this.#directory.stat)) fail('JOURNAL_PERMISSIONS');
-    for (const suffix of ['', '-wal', '-shm', '-journal']) {
-      let stat = maybeStat(`${this.#path}${suffix}`);
-      if (suffix && stat?.nlink === 0) {
-        // SQLite can retire a sidecar during lstat. Recheck once, retaining all
-        // type, ownership and mode checks on both observations.
-        checkFile(stat, 0);
-        stat = maybeStat(`${this.#path}${suffix}`);
-      }
-      if (stat) {
-        checkFile(stat);
-        if (!suffix && this.#file && !sameFile(stat, this.#file)) fail('JOURNAL_PERMISSIONS');
-      } else if (!suffix && this.#file) fail('JOURNAL_PERMISSIONS');
-    }
+    const stat = maybeStat(this.#path);
+    if (stat) checkFile(stat);
+    if (this.#file && (!stat || !sameFile(stat, this.#file))) fail('JOURNAL_PERMISSIONS');
+    for (const suffix of ['-wal', '-shm', '-journal']) checkSidecar(this.#path + suffix);
   }
 
   #run(fn) {

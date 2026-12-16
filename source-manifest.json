@@ -977,9 +977,9 @@
     {
       "path": "sdk/governed-tools/journal.mjs",
       "source": "sdk/governed-tools/journal.mjs",
-      "size": 21770,
+      "size": 21786,
       "mode": 420,
-      "sha256": "aa1afd928d7769a97e262bde96224671c385d511afefdd07fa1d8403218d1e4d"
+      "sha256": "570cdd5d2818695cebb0837055d1adf1e3077dda7dd3bc3a67b7067dbf855021"
     },
     {
       "path": "sdk/governed-tools/mcp.mjs",
@@ -1054,9 +1054,9 @@
     {
       "path": "sdk/governed-tools/test/journal.test.mjs",
       "source": "sdk/governed-tools/test/journal.test.mjs",
-      "size": 53902,
+      "size": 54163,
       "mode": 420,
-      "sha256": "cf9cb3ead1f9122c1970677542847d1ba60237d9e4f8d768e5bedb4dbb55ef0b"
+      "sha256": "59dca0cf1e568973db6858d28b73ba1c933b75af5d9ad8eb186af1d485344f08"
     },
     {
       "path": "sdk/governed-tools/test/mcp.test.mjs",
