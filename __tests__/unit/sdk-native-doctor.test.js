@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
+import { subprocessTimeout, subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 
 const cli = path.resolve('sdk/cli.js');
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048,
@@ -54,7 +55,7 @@ async function scenario(runtime, { status = 200, recovery = null, noBundle = fal
       child = spawn(process.execPath, [cli, 'doctor', '--runtime', runtime], { cwd: root,
         env: { PATH: process.env.PATH, HOME: root, NO_COLOR: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
       let output = '', timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, 10000);
+      const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, subprocessTimeout);
       child.stdout.on('data', b => { output += b; }); child.stderr.on('data', b => { output += b; });
       child.on('close', code => { clearTimeout(timer); resolve({ code, output, timedOut }); });
     });
@@ -73,7 +74,7 @@ async function scenario(runtime, { status = 200, recovery = null, noBundle = fal
   }
 }
 
-describe('runtime-scoped native connection diagnostics', () => {
+describe('runtime-scoped native connection diagnostics', subprocessTestOptions(), () => {
   it.each(['sdk', 'mcp'])('checks only the %s bundle and current posture, without running a Hook', async runtime => {
     const result = await scenario(runtime);
     expect(result.code, result.output).toBe(0);

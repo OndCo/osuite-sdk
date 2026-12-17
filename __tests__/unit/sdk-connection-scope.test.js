@@ -4,13 +4,13 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { subprocessTimeout, subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 import { getInstallationIdentity, migrateMcpInstallation, readMcpMigration } from '../../sdk/installationIdentity.js';
 import { acquireCredentialLock } from '../../sdk/credentials.js';
 
 const cli = path.resolve('sdk/cli.js');
 // These cases run several real CLI processes and fsync credential files.
-const integrationOptions = { timeout: 30_000 };
-const processTimeout = 10_000;
+const integrationOptions = subprocessTestOptions(4);
 const roots = [];
 const children = new Map();
 const servers = new Set();
@@ -32,7 +32,7 @@ function read(root, file) {
 function bundle(root, runtime) {
   return suffixes.map(suffix => read(root, `${paths[runtime]}${suffix}`));
 }
-function connect(root, runtime, url, { args = [], env = {}, processTimeoutMs = processTimeout } = {}) {
+function connect(root, runtime, url, { args = [], env = {}, processTimeoutMs = subprocessTimeout } = {}) {
   return new Promise((resolve, reject) => {
     const signal = testSignal;
     signal.throwIfAborted();
@@ -121,7 +121,7 @@ afterEach(async () => {
   directories.forEach(root => fs.rmSync(root, { recursive: true, force: true }));
 });
 
-describe('CLI test process lifecycle', () => {
+describe('CLI test process lifecycle', subprocessTestOptions(), () => {
   it('reaps a subprocess before reporting its test-only deadline', async () => {
     await studio(async (url, state) => {
       state.pending = true;

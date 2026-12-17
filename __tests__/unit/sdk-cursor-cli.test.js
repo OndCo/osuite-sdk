@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { subprocessTimeout, subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 import { CREDENTIAL_PATHS } from '../../sdk/credentials.js';
 
 const cli = path.resolve('sdk/cli.js');
@@ -13,12 +14,12 @@ function project() {
   return root;
 }
 function run(root, args) {
-  return spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', timeout: 10000,
+  return spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', timeout: subprocessTimeout,
     env: { PATH: path.dirname(process.execPath), HOME: root, NO_COLOR: '1', OSUITE_NO_BROWSER: '1' } });
 }
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 
-describe('Cursor CLI enrollment identity', () => {
+describe('Cursor CLI enrollment identity', subprocessTestOptions(), () => {
   it('installs packaged Cursor hooks rather than falling through to generic SDK setup', () => {
     const root = project();
     const fixture = path.join(root, 'bootstrap.json');

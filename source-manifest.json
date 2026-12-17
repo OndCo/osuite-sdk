@@ -93,6 +93,13 @@
       "sha256": "d14e5d5fb581790ee29c4304380de170b2e423650aa8c80c72f2f9f8eb4d5832"
     },
     {
+      "path": "__tests__/fixtures/subprocess-timeout.mjs",
+      "source": "__tests__/fixtures/subprocess-timeout.mjs",
+      "size": 474,
+      "mode": 420,
+      "sha256": "b43b5e532023bc249b4e756860a264ef43ffb7e70eecf5a4c61a09ba69993148"
+    },
+    {
       "path": "__tests__/unit/cli-help.test.js",
       "source": "__tests__/unit/cli-help.test.js",
       "size": 3380,
@@ -144,9 +151,9 @@
     {
       "path": "__tests__/unit/runtime-native-host-wire.test.js",
       "source": "__tests__/unit/runtime-native-host-wire.test.js",
-      "size": 14806,
+      "size": 14963,
       "mode": 420,
-      "sha256": "2186b31c6453b0cd1cdf0a7030c736f7d3ceda7a9b2c499033153171982b5897"
+      "sha256": "655c2309495227de269f6b15802e8b3f630b5d26639e95192d3e725a228ecdc6"
     },
     {
       "path": "__tests__/unit/runtime-node-admission.test.js",
@@ -263,9 +270,9 @@
     {
       "path": "__tests__/unit/sdk-connection-scope.test.js",
       "source": "__tests__/unit/sdk-connection-scope.test.js",
-      "size": 32905,
+      "size": 33002,
       "mode": 420,
-      "sha256": "795277a99315b7d4e40bf8f5b112220bf2552b6fef6b60f371ec51fbd0a3bed5"
+      "sha256": "c358b8a724ab7b83c9aaeccafff0b1468950e2bde7ad8c191f3912aaec8a65ac"
     },
     {
       "path": "__tests__/unit/sdk-credential-helper.test.js",
@@ -284,9 +291,9 @@
     {
       "path": "__tests__/unit/sdk-cursor-cli.test.js",
       "source": "__tests__/unit/sdk-cursor-cli.test.js",
-      "size": 2309,
+      "size": 2441,
       "mode": 420,
-      "sha256": "05028b0e4e050089a29bae2ca9cb8f755aede28e5fe8d6b22e716bec9de0e829"
+      "sha256": "41d67fa4010c28124ec09bdd340a507504c993c94b6428558c62349622782bd8"
     },
     {
       "path": "__tests__/unit/sdk-device-connect-recovery.test.js",
@@ -326,9 +333,9 @@
     {
       "path": "__tests__/unit/sdk-native-doctor.test.js",
       "source": "__tests__/unit/sdk-native-doctor.test.js",
-      "size": 10157,
+      "size": 10289,
       "mode": 420,
-      "sha256": "2c5d3a874e10f71648cfc3b9c939ad329bdc543b7e8f27fb18168353d6f3b36d"
+      "sha256": "cbedc470596ede8ae3d7cda745e509202770f47f9699f82d48563606870e9f1c"
     },
     {
       "path": "__tests__/unit/sdk-onboarding-p0.test.js",

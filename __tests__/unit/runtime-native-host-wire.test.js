@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { subprocessTimeout, subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 import { buildNodeRuntimeBootstrap, findHookInstallations, installProjectFile, runHookCheck } from '../../sdk/projectHooks.js';
 
 // This fixture deliberately does not import server routes, event mappers,
@@ -16,7 +17,7 @@ async function child(command, root, env, input) {
   return new Promise((resolve, reject) => {
     const process = spawn('/bin/sh', ['-c', command], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
-    const timer = setTimeout(() => { process.kill('SIGKILL'); reject(new Error('Fixture child exceeded 10s')); }, 10000);
+    const timer = setTimeout(() => { process.kill('SIGKILL'); reject(new Error(`Fixture child exceeded ${subprocessTimeout}ms`)); }, subprocessTimeout);
     process.stdout.on('data', data => { stdout += data; });
     process.stderr.on('data', data => { stderr += data; });
     process.on('error', error => { clearTimeout(timer); reject(error); });
@@ -116,12 +117,12 @@ async function fixture(host = 'cursor', options = {}) {
   const names = host === 'cursor' ? { pre: 'preToolUse', post: 'postToolUse', failure: 'postToolUseFailure' } : { pre: 'PreToolUse', post: 'PostToolUse' };
   return { root, marker, env, requests, signed, events, toolInput,
     run: (phase, extra = {}) => child(commands[names[phase]][0].command, root, env, { ...baseInput, hook_event_name: names[phase], ...extra }),
-    doctor: () => runHookCheck({ projectRoot: root, installation: findHookInstallations(root, ['cursor'])[0], shellEnv: env, timeoutMs: 10000 }),
+    doctor: () => runHookCheck({ projectRoot: root, installation: findHookInstallations(root, ['cursor'])[0], shellEnv: env, timeoutMs: subprocessTimeout }),
     close: async () => { await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); },
   };
 }
 
-describe('Independent native host wire fixtures (not live host/model sessions)', () => {
+describe('Independent native host wire fixtures (not live host/model sessions)', subprocessTestOptions(5), () => {
   it.each(['cursor', 'codex-plugin'])('%s selected commands sign real HTTP and bind the exact input without executing it', async host => {
     const f = await fixture(host);
     try {
@@ -159,7 +160,7 @@ describe('Independent native host wire fixtures (not live host/model sessions)',
       expect(f.requests.filter(call => call.path === '/api/actions/act-native-wire' && call.method === 'GET')).toHaveLength(1);
       expect(existsSync(f.marker)).toBe(false);
     } finally { await f.close(); }
-  }, 10000);
+  });
 
   it('Cursor retains exact receipt binding and opaque output, then retries only the unacknowledged report', async () => {
     const f = await fixture('cursor', { lostOutcomeAck: true });
