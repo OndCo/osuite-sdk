@@ -21,7 +21,7 @@ export async function mockStudio() {
     scopes: [{ id: 'exp_1', version: 2, tool_name: 'export', revoked_at: null }],
     posture: { mode: 'observe', on_guard_unavailable: 'allow', require_signature: true,
       require_assumption_capture: true, approval_timeout_seconds: 75 },
-    polls: [],
+    polls: [], confirmationsEnabled: false, confirmations: new Map(), confirmationPolls: [], approvalPolls: [],
   });
   function issue() {
     access = secret('at');
@@ -101,6 +101,58 @@ export async function mockStudio() {
       if (state.forbid) return fail('FORBIDDEN', 403);
       if (state.redirect) return res.writeHead(307, { location: state.redirect }).end();
       const human = page => fail('HUMAN_IN_STUDIO_REQUIRED', 403, { studio_url: state.reviewLink || state.url + page });
+      const own = () => [...state.confirmations.values()].filter(c => c.user === state.user.id && c.org === org);
+      const publicRecord = ({ user, org, sessionId, ...record }) => record;
+      const propose = (operation, page) => {
+        if (!state.confirmationsEnabled) return human(page);
+        if (state.confirmationsDisabled) return fail('CLI_CONFIRMATIONS_DISABLED', 503);
+        if (Buffer.byteLength(JSON.stringify(body)) > 16384) return fail('BODY_TOO_LARGE', 413);
+        if (operation === 'export.add' && (!/^https:\/\/[^/]+\/.+/.test(body.destination)
+            || !['tool_name', 'data_classification', 'agent_id', 'credential_id'].every(k => body[k])
+            || !/^[a-f\d]{64}$/i.test(body.key_fingerprint) || JSON.stringify(body).includes('*'))) {
+          return fail('INVALID_REQUEST', 400);
+        }
+        if (state.proposalError) return fail(state.proposalError, 400);
+        if (own().filter(c => c.state === 'pending' && c.sessionId === session.id).length >= 5) return fail('CONFIRMATION_LIMIT', 429);
+        const id = 'clc_' + randomBytes(16).toString('base64url');
+        const expires_in = state.proposalLifetime ?? 600;
+        const summary = 'Review ' + operation + ' in ' + org;
+        const now = Date.now();
+        state.confirmations.set(id, { id, operation, summary, user: state.user.id, org, sessionId: session.id,
+          state: 'pending', created_at: new Date(now).toISOString(), expires_at: new Date(now + expires_in * 1000).toISOString() });
+        const proposal = { code: 'HUMAN_CONFIRMATION_REQUIRED', confirmation_id: id,
+          confirm_url: state.url + '/cli/confirm#code=' + randomBytes(32).toString('base64url'), expires_in, summary };
+        if (state.proposalResponse) return state.proposalResponse(res, proposal);
+        return send(proposal, 428);
+      };
+      if (path === '/api/cli/confirmations' || path.startsWith('/api/cli/confirmations/')) {
+        if (!state.confirmationsEnabled) return fail('CLI_CONFIRMATIONS_DISABLED', 503);
+        const rows = own();
+        for (const row of rows) {
+          if (row.state === 'pending' && Date.parse(row.expires_at) <= Date.now()) row.state = 'expired';
+        }
+        if (path === '/api/cli/confirmations' && method === 'GET') {
+          return send({ confirmations: rows.reverse().slice(0, 50).map(publicRecord) });
+        }
+        if (!['GET', 'DELETE'].includes(method)) return fail('NOT_AVAILABLE_FOR_CLI', 403);
+        const row = rows.find(c => path === '/api/cli/confirmations/' + c.id);
+        if (!row) return fail('NOT_FOUND', 404);
+        if (method === 'DELETE') {
+          if (row.state !== 'pending') return fail('CONFIRMATION_NOT_PENDING', 409);
+          Object.assign(row, { state: 'cancelled', decided_at: new Date().toISOString() });
+        } else if (state.confirmationPolls.length && ['pending', 'executing'].includes(row.state)) {
+          // Simulate the independent browser's decision between status reads.
+          const step = state.confirmationPolls.shift();
+          if (typeof step === 'function') return step(res, publicRecord(row));
+          Object.assign(row, step);
+        }
+        return send(publicRecord(row));
+      }
+      if (path === '/api/policies' && ['POST', 'PATCH', 'DELETE'].includes(method)) {
+        if (method === 'PATCH' && !body.id || method === 'DELETE' && !url.searchParams.get('id')) return fail('INVALID_REQUEST', 400);
+        return propose('policy.' + method.toLowerCase(), '/policies');
+      }
+      if (path === '/api/keys' && method === 'POST') return propose('key.create', '/settings/keys');
       if (path === '/api/policies/export-preapprovals') {
         if (method === 'GET') return send({ scopes: state.scopes, org_id: org });
         if (method === 'DELETE') {
@@ -109,6 +161,7 @@ export async function mockStudio() {
           scope.revoked_at = new Date().toISOString();
           return send({ scope });
         }
+        if (method === 'POST') return propose('export.add', '/policies#export-preapprovals');
         return human('/policies#export-preapprovals');
       }
       if (method === 'POST' && path.startsWith('/api/approvals/')) {
@@ -122,11 +175,11 @@ export async function mockStudio() {
         if (state.race) { state.posture.approval_timeout_seconds++; return fail('POSTURE_CHANGED', 409); }
         const modes = ['observe', 'enforce', 'strict'];
         const p = body.posture;
-        if (!exact('posture') || !p || Object.keys(p).length !== 5
+        if (!exact('posture', ...url.searchParams.keys()) || !p || Object.keys(p).length !== 5
             || modes.indexOf(p.mode) <= modes.indexOf(state.posture.mode)
             || !(p.on_guard_unavailable === state.posture.on_guard_unavailable || p.on_guard_unavailable === 'block')
             || ['approval_timeout_seconds','require_signature','require_assumption_capture'].some(k => p[k] !== state.posture[k])) {
-          return human('/runtimes');
+          return propose('posture.set', '/runtimes');
         }
         state.posture = p;
         return send({ success: true, posture: p });
@@ -213,6 +266,9 @@ export async function mockStudio() {
     }
     if (state.approvalCode && path === '/api/actions/act_1/approval-status' && method === 'GET') {
       return fail(state.approvalCode, 403);
+    }
+    if (state.approvalPolls.length && path === '/api/actions/act_1/approval-status' && method === 'GET') {
+      return send({ action_id: action.action_id, ...state.approvalPolls.shift() });
     }
     if (path === '/api/actions/act_1/approval-status' && method === 'GET') return send({
       action_id: action.action_id, operation_id: 'op_1', execution: { state: 'not_started', released: false, outcome_known: true },

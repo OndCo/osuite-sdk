@@ -4,11 +4,13 @@ import path from 'node:path';
 import os from 'node:os';
 import { mockStudio } from '../fixtures/cli-studio.mjs';
 import { terminal } from '../fixtures/cli-personal.mjs';
+import { subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 import { accountCommand } from '../../sdk/cli/personalAuth.mjs';
 import * as keychain from '../../sdk/cli/keychain.mjs';
 
 // Check the module boundary in-process and the actual platform runner in CLI children.
 vi.mock('../../sdk/cli/keychain.mjs');
+vi.setConfig({ testTimeout: subprocessTestOptions(3).timeout });
 const { version } = JSON.parse(fs.readFileSync('sdk/package.json', 'utf8'));
 
 let home, project, studio, shell;
@@ -54,7 +56,7 @@ it('sends the installed SDK package version in the personal sign-in start reques
   }]);
 });
 
-it('uses the device handoff and stores only account-scoped metadata outside the project', { timeout: 60000 }, async () => {
+it('uses the device handoff and stores only account-scoped metadata outside the project', async () => {
   studio.polls = ['pending', 'slow'];
   await login();
   expect(studio.requests.map(r => r.path.split('/').at(-1))).toEqual(['start', 'poll', 'poll', 'poll']);
@@ -415,7 +417,7 @@ it('clears a revoked family or reused refresh and preserves project revocation i
   expect(shell.size()).toBe(0);
 });
 
-it('keeps project enrollment, hooks, test and MCP isolated even if personal storage is locked', { timeout: 60000 }, async () => {
+it('keeps project enrollment, hooks, test and MCP isolated even if personal storage is locked', async () => {
   await select();
   shell.locked = true;
   const count = shell.helpers;

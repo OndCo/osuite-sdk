@@ -14,6 +14,11 @@ export function output(opts) {
   let sent = false;
   const print = value => process.stdout.write(redactTokens(value) + '\n');
   return {
+    // Automation must receive the full handoff even with field selection.
+    handoff(value) {
+      sent = true;
+      print(JSON.stringify(value));
+    },
     data(value, text) {
       sent = true;
       print(opts.json ? JSON.stringify(selectFields(value, opts.json))

@@ -47,7 +47,7 @@ async function failure(res, body) {
   // Error bodies are untrusted and may echo credentials. Only take the code
   // and the separately validated human handoff from the response.
   return Object.assign(new Error('Studio returned ' + (code || 'HTTP ' + res.status) + '.'), {
-    status: res.status, code, exit, studioUrl: body?.studio_url,
+    status: res.status, code, exit, studioUrl: body?.studio_url, retryAfter: res.headers.get('retry-after'),
     ...(code === 'CLI_PERSONAL_AUTH_DISABLED'
       ? { hint: 'Personal CLI access is disabled on this Studio.', next: ['osuite help identities'] } : {}),
     ...(code === 'CLI_TOKEN_EXPIRED' || code === 'EXPIRED_TOKEN' || code === 'ACCESS_DENIED'
@@ -170,6 +170,15 @@ export async function personalClient(opts) {
       const res = await fetch(url, { method: options.method, headers, body: options.body, redirect: 'error',
         signal: options.signal ?? AbortSignal.timeout(15000) });
       if (res.ok) return res;
+      if (res.status === 428 && ['POST', 'PATCH', 'DELETE'].includes(options.method)) {
+        const body = await res.json().catch(() => null);
+        const error = await failure(res, body);
+        if (error.code === 'HUMAN_CONFIRMATION_REQUIRED') {
+          const { confirmation_id, confirm_url, expires_in, summary } = body;
+          error.confirmation = { confirmation_id, confirm_url, expires_in, summary };
+        }
+        throw error;
+      }
       let error = await failure(res);
       // HEAD has no error body. Only /me with the same access token can
       // distinguish an expired access token from a revoked session.
@@ -194,7 +203,15 @@ export async function personalClient(opts) {
         });
         if (next && !attempt) { pair = next; continue; }
       }
-      if (error.code === 'HUMAN_IN_STUDIO_REQUIRED' && res.status === 403) {
+      if (error.code === 'CLI_CONFIRMATIONS_DISABLED' && res.status === 503 && error.studioUrl == null) {
+        const page = url.pathname === '/api/keys' ? '/settings/keys'
+          : url.pathname === '/api/policies/export-preapprovals' ? '/policies#export-preapprovals'
+          : url.pathname === '/api/policies' ? '/policies'
+          : url.pathname.startsWith('/api/runtimes/') ? '/runtimes' : '/cli/sessions';
+        error.studioUrl = baseUrl + page;
+      }
+      if ((error.code === 'HUMAN_IN_STUDIO_REQUIRED' && res.status === 403)
+          || (error.code === 'CLI_CONFIRMATIONS_DISABLED' && res.status === 503)) {
         let link;
         try { link = new URL(error.studioUrl); } catch { /* invalid link */ }
         if (link?.origin !== baseUrl || link.username || link.password || link.pathname === '/'

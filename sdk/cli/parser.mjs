@@ -6,26 +6,28 @@ export const topics = {
 Use osuite auth login, then osuite workspace list and osuite workspace use ID.
 -w ID selects a personal workspace for one invocation. Personal sessions are bound to the login origin.
 Reads, including decisions explain and connected policies preview-amount, prefer personal sign-in.
-Admin reads, denial, revocation and posture changes require it.
+Admin reads, denial, revocation, posture changes and confirmations require it.
+Review each proposal in the same Studio account and workspace. Confirm with your passkey.
 ids build, ids check, doctor --imports and policies preview-amount --local work offline without credentials.
-approvals approve prints a review link without signing in or casting a vote. Use --base-url to select Studio.
+approvals approve never votes. In a connected terminal it reads approval status. Use --no-wait for just the link.
 Project login, connect, test, hooks, the SDK and MCP use only project credentials.
 A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
   agents: `OSuite for agents
 Use osuite status --json, then osuite decisions list --json.
 Project credentials identify a runtime. Agents cannot approve their own actions.
-If Studio requires a person, provide the review link and stop. Never retry a revoked identity.
+Use --no-wait for proposals and approvals. Give the link to the person and stop at exit 5.
+Never retry a revoked identity.
 Data goes to stdout. Messages and errors go to stderr. Use --no-input for unattended work.
 See osuite help json and osuite help exit-codes.`,
   'exit-codes': `OSuite exit codes
 0  Success
-1  Error or failed diagnosis, including a failed doctor --imports check
+1  Error, failed diagnosis, denied approval or unsuccessful confirmation
 2  Usage error, invalid operation ID or invalid input to ids build
 3  Not connected or credentials rejected
 4  Forbidden or agent identity revoked
-5  A human must review in Studio, including every approvals approve handoff
+5  A human must review in Studio and the CLI is not waiting
 6  Blocked by policy
-130  Interrupted
+130  Interrupted. Resume a proposal with osuite confirmations wait ID
 Offline receipt verification retains its format-specific codes (0–7). Codex execution retains its host and trust codes.`,
   json: `OSuite JSON
 --json writes one document to stdout. Streams use NDJSON, one document per line.
@@ -35,8 +37,11 @@ ID validation errors can include error.path. Successful ID commands return {"ok"
 doctor --imports reports ok and checks on stdout, with a diagnostic on stderr if a check fails.
 decisions explain reports source, approval and execution separately. A fallback action read has source "local".
 policies preview-amount returns the Studio preview or a local mapping report with --local.
-Personal requests requiring Studio return {"status":"needs_human","studio_url":"…"} and exit 5.
-approvals approve returns {"status":"needs_human","review_url":"…"} on stdout and exits 5.
+Without a terminal or with --no-wait or --no-input, proposals exit 5 with
+{"status":"needs_human","confirmation_id":"…","confirm_url":"…","expires_in":600,"summary":"…"}.
+With confirmations disabled, the Studio handoff uses studio_url and exits 5.
+When not waiting, approvals approve returns {"status":"needs_human","review_url":"…"} and exits 5.
+osuite confirmations wait ID --json returns status, confirmation_id and the available resource_id on success.
 Use osuite help --json to discover commands, aliases, options and examples.`,
   environment: `OSuite environment
 OSUITE_BASE_URL        Project Studio origin only

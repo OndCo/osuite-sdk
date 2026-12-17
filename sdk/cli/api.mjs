@@ -31,7 +31,9 @@ export async function http(client, path, options = {}) {
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw Object.assign(new Error(body.error?.message || body.error || `HTTP ${res.status}`), { status: res.status, response: body });
+    throw Object.assign(new Error(body.error?.message || body.error || `HTTP ${res.status}`), {
+      status: res.status, response: body, retryAfter: res.headers.get('retry-after'),
+    });
   }
   return res;
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { helpText, registry, management } from './cli/registry.mjs';
+import { helpText, registry, management, confirmable } from './cli/registry.mjs';
 import { parse, topics } from './cli/parser.mjs';
 import { setupText } from './cli/text.mjs';
 import { status } from './cli/status.mjs';
@@ -9,6 +9,7 @@ import { inspectStudio, readPath } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
+import { confirmations, handleProposal, shouldWait, waitForApproval } from './cli/confirmations.mjs';
 import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
 import { observeResponses } from './cli/transport.mjs';
 import { spawn } from 'node:child_process';
@@ -1425,10 +1426,17 @@ async function review(actionId, client) {
 }
 
 // A CLI approval is always a handoff, even if a project key could cast a vote.
-function approvalLink(actionId) {
-  const baseUrl = validatedBaseUrl(envValue('OSUITE_BASE_URL', 'DASHCLAW_BASE_URL') || DEFAULT_BASE_URL);
+function approvalLink(actionId, args, personal) {
+  const project = readConfig();
+  const baseUrl = validatedBaseUrl(personal?.baseUrl || opts['base-url'] || project.baseUrl || DEFAULT_BASE_URL);
   if (!baseUrl) throw usage('Use a valid Studio URL without credentials, query or fragment.');
   const review_url = `${baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
+  // A link override never retargets a credential. The original handoff also
+  // works offline, without a login, workspace or readable credential store.
+  if (shouldWait(args, opts) && (personal ? personal.workspace : project.apiKey && validatedBaseUrl(project.baseUrl) === baseUrl)) {
+    process.stderr.write('Open  ' + review_url + '\nWaiting for a review in Studio…\n');
+    return waitForApproval(personal || requireClient(), actionId, io);
+  }
   process.exitCode = 5;
   return io.data({ status: 'needs_human', review_url },
     `HUMAN_APPROVER_REQUIRED  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
@@ -1820,7 +1828,7 @@ function ambiguousProject(client) {
       || (env.OSUITE_BASE_URL || env.DASHCLAW_BASE_URL || '').replace(/\/$/, '') !== client.baseUrl));
 }
 
-async function dispatch({ entry, args, sub, raw, personal }) {
+async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   const command = entry.handler;
   const [id] = args._;
   const [op] = sub;
@@ -1831,18 +1839,25 @@ async function dispatch({ entry, args, sub, raw, personal }) {
     });
   }
   const selected = () => personal || requireClient();
-  if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)
+  if (['decisions', 'approvals', 'confirmations', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)
       || entry.path === 'receipts get') {
     const required = entry.positional?.split(' ').length || 0;
     if (args._.length !== required || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
     if (Number(args.limit) === 0 || Number(args.limit) > 200) throw usage('Use --limit between 1 and 200.');
+    if (command === 'confirmations') return confirmations(personal, op, id, io, onWait);
     if (personal && management.has(entry.path)) {
       if (!personal.workspace) throw usage('Select a workspace ID with -w ID or osuite workspace use ID.');
       if (!opts.workspace && entry.path !== 'policies export-preapprovals list' && ambiguousProject(personal)) {
         throw usage('Project and personal workspace scopes differ or are uncertain. Specify -w ID for this operation.');
       }
       const { manage } = await import('./cli/management.mjs');
-      return manage(personal, { entry, args, opts }, io);
+      try {
+        return await manage(personal, { entry, args, opts }, io);
+      } catch (error) {
+        if (!error.confirmation || !confirmable.has(entry.path)) throw error;
+        const openBrowser = url => { if (shouldOpenBrowser(opts)) openInBrowser(url); };
+        return handleProposal(personal, error, { entry, args, opts, openBrowser, onWait }, io);
+      }
     }
     if (entry.path === 'policies preview-amount') {
       const { previewAmount } = await import('./cli/preflight.mjs');
@@ -1853,7 +1868,7 @@ async function dispatch({ entry, args, sub, raw, personal }) {
       if (!op || op === 'list') return approvals(args, selected());
       if (op === 'watch') return watch(selected(), args, io);
       if (op === 'show') return review(id, selected());
-      if (op === 'approve') return approvalLink(id);
+      if (op === 'approve') return approvalLink(id, args, personal);
       throw usage(entry.usage);
     }
     if (command === 'logs') return op === 'tail' ? tail(selected(), args, io) : exportLogs(selected(), args, io, opts);
@@ -1974,7 +1989,8 @@ async function selectIdentity(parsed) {
     personalError = diagnosis.error;
     personalText = personalLine(diagnosisReport.personal);
     if (command === 'doctor') write(personalText);
-  } else if (entry.auth === 'personal' || entry.auth === 'personal or project') {
+  } else if (entry.auth === 'personal' || entry.auth === 'personal or project'
+      || (entry.path === 'approvals approve' && shouldWait(args, opts))) {
     const { personalClient, signedIn } = await import('./cli/personalClient.mjs');
     if (entry.auth === 'personal' || opts.workspace || signedIn()) {
       parsed.personal = await personalClient(opts);
@@ -1982,7 +1998,7 @@ async function selectIdentity(parsed) {
     }
   } else if (opts.workspace && entry.path !== 'approvals approve') throw usage('This command does not use personal workspaces.');
   if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
-  if (opts['base-url'] && entry.path !== 'external configure' && !['connect', 'login', 'demo'].includes(command)) {
+  if (opts['base-url'] && !['external configure', 'approvals approve'].includes(entry.path) && !['connect', 'login', 'demo'].includes(command)) {
     process.env.OSUITE_BASE_URL = opts['base-url'];
   }
 }
@@ -1995,7 +2011,7 @@ async function main() {
   if (!help && entry?.path === 'approvals approve' && opts.json) opts.json = true;
   io = output(opts);
   if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
-    'auth', 'workspace', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
+    'auth', 'workspace', 'confirmations', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       const extra = topic === 'agents' ? '\n\n' + helpText(registry.find(item => item.path === 'agents'), pkg.version) : '';
       return io.data({ topic, text: topics[topic] }, topics[topic] + extra);
@@ -2025,9 +2041,13 @@ async function main() {
     && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
   NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
   checkIdentity = observeResponses({ debug: opts.debug && !opts.json, onRevoked: command === 'mcp' ? () => process.stdin.destroy() : undefined });
+  let resume;
+  parsed.onWait = command => { resume = command; };
   const interrupt = () => {
     const message = ['login', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run osuite ${command} again to resume.` : 'Interrupted.';
-    reportError(Object.assign(new Error(message), { code: 'INTERRUPTED' }), opts.json);
+    reportError(Object.assign(new Error(message), { code: 'INTERRUPTED' }, resume && {
+      hint: 'Waiting stopped. The proposal was left in Studio. Resume polling with the command below.', next: [resume],
+    }), opts.json);
     process.exit(130);
   };
   process.once('SIGINT', interrupt);

@@ -653,7 +653,7 @@ shell completions. See `osuite help identities`, `help agents`, `help json`,
 | Section | Commands |
 | --- | --- |
 | Get started | login, connect, status, doctor, test |
-| Govern | approvals, decisions, policies, agents, runtimes, keys, logs, ids |
+| Govern | approvals, confirmations, decisions, policies, agents, runtimes, keys, logs, ids |
 | Proofs | receipts, checkpoint |
 | Account | auth, workspace |
 | More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |
@@ -724,24 +724,85 @@ current and proposed posture before sending the merged settings. Studio
 decides whether the change increases enforcement. If a concurrent update
 intervenes, review the displayed difference before trying again.
 
-`osuite approvals approve act_123` prints a Studio review link and exits 5.
-The CLI sends no vote or reason, even with a project key or a personal session.
-JSON output always includes `{"status":"needs_human","review_url":"…"}`,
-even when selecting fields. The link uses
-`--base-url`, the project Studio URL or the default Studio, in that order.
-For a custom Studio without a project connection, pass its origin explicitly.
+### Reviewing approvals
+
+`osuite approvals approve act_123` prints the existing Studio review link.
+In a connected terminal it polls the approval status using your personal
+workspace or project connection. It exits 0 when allowed and 1 on denial
+or expiry. A vote still requires a reviewer in Studio. The CLI submits
+neither a vote nor a reason, and creates no proposal.
+
+Use `osuite approve act_123 --no-wait --json` to get just the link.
+Without a terminal, with `--no-input` or without a connection, the CLI also
+hands off and exits 5. JSON output includes
+`{"status":"needs_human","review_url":"…"}` even when selecting fields.
+Link-only mode uses `--base-url`, the project Studio URL or the default Studio,
+in that order. For a custom Studio without a project connection, pass its
+origin explicitly. Waiting with a personal session uses its login origin.
 If an API request returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`,
 the CLI exits 5 and directs the reviewer to Studio. In JSON mode, stderr
 preserves the original error code.
 
-Personal `policies create|edit|delete`,
-`policies export-preapprovals add`, `keys create` and looser posture changes
-request a link from Studio. On `HUMAN_IN_STUDIO_REQUIRED` the CLI exits 5
-with `{"status":"needs_human","studio_url":"…"}` in JSON mode. A person
-completes the operation in Studio. Export scopes require an explicit HTTPS
-destination path, `tool_name`, `data_classification`, `agent_id`,
-`credential_id` and a 64-hex `key_fingerprint`. Optional fields include
-`destination_tenant_id` and a future UTC `expires_at`. No wildcards.
+### Confirming changes in Studio
+
+When Studio enables confirmations, personal commands can propose changes to
+policies, exact export scopes, keys and runtime posture. Studio decides
+whether a posture change can take effect directly. Lateral, looser or mixed
+changes require confirmation. To target a runtime more narrowly, supply
+`--agent-id` and/or `--provider` when setting its posture.
+
+```sh
+osuite policies create --body '{"name":"Review","policy_type":"risk_threshold","rules":{"threshold":70}}'
+osuite policies edit pol_123 --body '{"name":"Review high risk actions"}'
+osuite policies delete pol_123 --no-browser
+osuite keys create --label reporting --role member
+osuite runtimes posture set codex observe --no-wait
+osuite policies export-preapprovals add \
+  --destination https://reports.example.com/v1/invoices \
+  --tool-name report.export --data-classification internal \
+  --agent-id agent_123 --credential-id key_123 --key-fingerprint "$FINGERPRINT" \
+  --destination-tenant-id tenant_123 --expires-at 2030-01-01T00:00:00Z
+```
+
+Supply an explicit HTTPS destination path and an exact 64-hex fingerprint.
+Wildcards are forbidden. The tenant ID and future UTC expiry are optional.
+Instead of field flags, `--body` accepts a JSON object with the Studio field
+names `destination`, `tool_name`, `data_classification`, `agent_id`,
+`credential_id`, `key_fingerprint`, `destination_tenant_id` and `expires_at`.
+Policy creation, policy edits and key creation also accept `--body`. Studio
+validates the request before creating a proposal. The body limit is 16 KiB.
+
+In a terminal, check the summary and open the link if the browser does not
+open automatically. Use `--no-browser` to open it yourself. Review the change
+in Studio with the same account and workspace and use your passkey to
+confirm. Each proposal expires after ten minutes. A new API key's secret
+appears once in the confirming browser. The CLI never prints or saves it.
+
+Without a terminal, with `--no-wait` or with `--no-input`, the CLI exits 5
+and writes a single JSON object to stdout even without `--json`.
+
+```json
+{"status":"needs_human","confirmation_id":"clc_…","confirm_url":"https://studio.osuite.ai/cli/confirm#code=…","expires_in":600,"summary":"…"}
+```
+
+Keep the link private. Use the returned confirmation ID to check the
+decision. Ctrl-C stops waiting with exit 130 and leaves the proposal in
+Studio. Only `cancel` withdraws a pending proposal.
+
+```sh
+osuite confirmations list --json
+osuite confirmations show "$ID"
+osuite confirmations wait "$ID" --json
+osuite confirmations cancel "$ID"
+```
+
+An explicit `wait` works in scripts. Success exits 0 with the affected
+resource ID when available. Decline, failure, expiry and cancellation exit
+1. On failure the CLI reports the route's error code. A malformed handoff
+exits 1 with `CONFIRMATION_LINK_INVALID`. When Studio returns
+`CLI_CONFIRMATIONS_DISABLED` or `HUMAN_IN_STUDIO_REQUIRED`, follow the
+Studio link to complete the change there. The CLI exits 5 with
+`{"status":"needs_human","studio_url":"…"}` in JSON mode.
 
 ### Project connection
 

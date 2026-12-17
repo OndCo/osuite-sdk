@@ -1,0 +1,338 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { mockStudio } from '../fixtures/cli-studio.mjs';
+import { terminal } from '../fixtures/cli-personal.mjs';
+import { subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
+import { proposal, waitForConfirmation } from '../../sdk/cli/confirmations.mjs';
+
+const base = '/api/cli/confirmations';
+const example = 'clc_' + 'a'.repeat(22);
+const fragment = '#code=' + 'x'.repeat(43);
+const scope = { destination: 'https://reports.example.com/v1/invoices', tool_name: 'report.export',
+  data_classification: 'internal', agent_id: 'a_1', credential_id: 'key_1', key_fingerprint: 'a'.repeat(64),
+  destination_tenant_id: 't_1', expires_at: '2099-06-01T12:00:00Z' };
+const done = { state: 'done', result: { status: 201, resource_id: 'pol_2' } };
+const errorCode = result => JSON.parse(result.stderr.trim().split('\n').at(-1)).error.code;
+
+describe('personal Studio confirmations', subprocessTestOptions(5), () => {
+  let home, studio, shell;
+  const run = (cmd, options) => shell.run(cmd.split(' '), options);
+  const propose = async () => {
+    const result = await run('policies delete pol_1 --json=id');
+    expect(result.code, result.stderr).toBe(5);
+    return JSON.parse(result.stdout).confirmation_id;
+  };
+
+  beforeEach(async () => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'osuite-confirm-'));
+    studio = await mockStudio();
+    studio.confirmationsEnabled = true;
+    shell = terminal(home, home);
+    const login = await run('auth login --no-browser --base-url ' + studio.url);
+    expect(login.code, login.stderr).toBe(0);
+    expect((await run('workspace use org_mock')).code).toBe(0);
+    studio.requests.length = 0;
+  });
+  afterEach(async () => {
+    await studio.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it('sends the exact export fields or JSON body and returns one complete handoff even without --json', async () => {
+    const fields = Object.entries(scope).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value]);
+    for (const [args, tty] of [[fields, false], [['--body', JSON.stringify(scope), '--no-wait'], true],
+      [[...fields, '--no-input', '--json=status'], true]]) {
+      const result = await shell.run(['policies', 'export-preapprovals', 'add', ...args], { tty });
+      expect(result.code, result.stderr).toBe(5);
+      const info = JSON.parse(result.stdout);
+      expect(info).toEqual({ status: 'needs_human', confirmation_id: expect.stringMatching(/^clc_[\w-]{22}$/),
+        confirm_url: studio.url + '/cli/confirm#code=' + info.confirm_url.split('#code=')[1],
+        expires_in: 600, summary: 'Review export.add in org_mock' });
+      expect(info.confirm_url.split('#code=')[1]).toMatch(/^[\w-]{43}$/);
+      expect(studio.requests.at(-1)).toMatchObject({ path: '/api/policies/export-preapprovals', method: 'POST',
+        personal: true, org: 'org_mock', project: false });
+      expect(studio.requests.at(-1).body).toEqual(scope);
+    }
+    expect(shell.opened).toEqual([]);
+    expect(studio.requests).toHaveLength(3);
+    expect(studio.scopes).toHaveLength(1);
+  });
+
+  it('forwards policy shapes, binds the edit ID and lets Studio classify changes for the exact target', async () => {
+    const body = { name: 'Check amount', policy_type: 'risk_threshold', rules: { threshold: 40 } };
+    expect((await shell.run(['policies', 'create', '--body', JSON.stringify(body)])).code).toBe(5);
+    expect((await run('policies edit pol_1 --name test --rules {"threshold":70}')).code).toBe(5);
+    await propose();
+    studio.posture.mode = 'strict';
+    studio.posture.on_guard_unavailable = 'block';
+    const result = await run('runtimes posture set codex observe --agent-id agent_2 --provider local --on-guard-unavailable allow --no-require-signature');
+    expect(result.code, result.stderr).toBe(5);
+    expect(JSON.parse(result.stdout).status).toBe('needs_human');
+    expect(studio.requests).toMatchObject([
+      { path: '/api/policies', method: 'POST', body }, { path: '/api/policies', method: 'PATCH', body: { name: 'test', id: 'pol_1', rules: { threshold: 70 } } },
+      { path: '/api/policies', method: 'DELETE', hasBody: false },
+      { path: '/api/runtimes/codex_hooks/posture', method: 'GET' },
+      { path: '/api/runtimes/codex_hooks/posture', method: 'POST', revision: expect.any(String) },
+    ]);
+    expect([...studio.requests[2].query]).toEqual([['id', 'pol_1']]);
+    const target = { agent_id: 'agent_2', provider: 'local' };
+    for (const request of studio.requests.slice(-2)) expect(Object.fromEntries(request.query)).toEqual(target);
+    expect(studio.requests.at(-1).body).toEqual({ ...target, posture: { ...studio.posture, mode: 'observe',
+      require_signature: false, on_guard_unavailable: 'allow' } });
+    expect(studio.posture.mode).toBe('strict');
+    expect(studio.confirmations.size).toBe(4);
+    expect((await run('runtimes posture set codex strict')).code).toBe(5); // lateral
+    const limited = await run('policies delete pol_1 --json');
+    expect([limited.code, errorCode(limited)]).toEqual([1, 'CONFIRMATION_LIMIT']);
+    expect(studio.confirmations.size).toBe(5);
+  });
+
+  it('rejects invalid inputs and preserves route errors, auth and workspace exit codes', async () => {
+    for (const cmd of ['policies edit pol_1 --body {"id":"pol_2"}', 'policies create --body []',
+      'policies create --name Example --body {}', 'confirmations cancel ../execute', 'confirmations show clc_short',
+      'policies export-preapprovals add --tool-name *', 'policies export-preapprovals add --destination http://example.com/x',
+      'policies export-preapprovals add --body {"destination":"https://example.com/*"}',
+      'policies export-preapprovals add --key-fingerprint bad', 'policies export-preapprovals add --expires-at 2001-01-01T12:00:00Z']) {
+      expect((await run(cmd)).code, cmd).toBe(2);
+    }
+    expect(studio.requests).toHaveLength(0);
+    const large = await shell.run(['policies', 'create', '--body', JSON.stringify({ name: 'x'.repeat(16384) }), '--json']);
+    expect([large.code, errorCode(large)]).toEqual([1, 'BODY_TOO_LARGE']);
+    studio.proposalError = 'POLICY_INVALID';
+    const bad = await run('policies create --body {} --json');
+    expect([bad.code, errorCode(bad)]).toEqual([1, 'POLICY_INVALID']);
+    expect(studio.confirmations.size).toBe(0);
+    expect((await run('confirmations list -w org_missing')).code).toBe(4);
+    studio.revoked = true;
+    expect((await run('confirmations list')).code).toBe(3);
+  });
+
+  it('rejects foreign, noncanonical and malformed handoffs before display or launch, and never follows redirects', async () => {
+    const other = await mockStudio();
+    try {
+      const prefix = studio.url + '/cli/confirm';
+      for (const url of [other.url + '/cli/confirm' + fragment, studio.url + '/cli/login' + fragment,
+        prefix + '#code=short', prefix + '?x=1' + fragment, prefix + fragment + '&next=evil']) {
+        studio.proposalResponse = (res, data) => res.writeHead(428).end(JSON.stringify({ ...data, confirm_url: url }));
+        const r = await run('policies delete pol_1 --json', { tty: true });
+        expect([r.code, errorCode(r), r.stdout]).toEqual([1, 'CONFIRMATION_LINK_INVALID', '']);
+        expect(r.stderr).not.toContain(url);
+      }
+      expect(shell.opened).toEqual([]);
+      studio.redirect = other.url + base;
+      for (const cmd of ['confirmations wait ' + example, 'confirmations cancel ' + example, 'policies delete pol_1']) {
+        expect((await run(cmd)).code).toBe(1);
+      }
+      expect((await run('confirmations list --base-url ' + other.url)).code).toBe(2);
+      expect(other.requests).toHaveLength(0);
+    } finally { await other.close(); }
+  });
+
+  it('lists, shows and cancels only a pending proposal and never issues a browser request', async () => {
+    const id = await propose();
+    expect(JSON.parse((await run('confirmations list --json')).stdout)).toMatchObject([{ id, state: 'pending' }]);
+    expect(JSON.parse((await run('confirmations show ' + id + ' --json')).stdout)).toMatchObject({ id, state: 'pending' });
+    expect((await run('confirmations show ' + id + ' -w org_other')).code).toBe(1);
+    const cancel = await run('confirmations cancel ' + id + ' --json');
+    expect(cancel.code).toBe(0);
+    expect(JSON.parse(cancel.stdout)).toMatchObject({ id, state: 'cancelled' });
+    expect(studio.requests.at(-1)).toMatchObject({ method: 'DELETE', hasBody: false, path: base + '/' + id });
+    const again = await run('confirmations cancel ' + id + ' --json');
+    expect([again.code, errorCode(again)]).toEqual([1, 'CONFIRMATION_NOT_PENDING']);
+    expect((await run('confirmations wait ' + id)).code).toBe(1);
+    expect(studio.requests.slice(1).every(r => [base, base + '/' + id].includes(r.path) && r.personal && !r.project)).toBe(true);
+  });
+
+  it('opens only the validated fragment, polls through execution and never prints or persists key material', async () => {
+    const secret = 'secret-marker-never-log';
+    const writes = shell.writes;
+    studio.confirmationPolls = [{ state: 'executing' }, { state: 'done', secret,
+      result: { status: 201, resource_id: 'key_2', api_key: secret, secret, response: { value: secret } } }];
+    const result = await run('keys create --role member --label reporting --json', { tty: true });
+    expect(result.code, result.stderr).toBe(0);
+    const info = JSON.parse(result.stdout);
+    expect(info).toEqual({ status: 'done', confirmation_id: expect.any(String), resource_id: 'key_2' });
+    expect(shell.opened).toHaveLength(1);
+    expect(shell.opened[0]).toContain(studio.url + '/cli/confirm#code=');
+    expect(result.stderr).toContain('Review key.create');
+    expect(result.stderr).toContain('browser only');
+    expect(result.stderr).toContain(shell.opened[0]);
+    const statusPath = base + '/' + info.confirmation_id;
+    expect(studio.requests).toMatchObject([{ path: '/api/keys', method: 'POST', body: { label: 'reporting', role: 'member' } },
+      { method: 'GET', path: statusPath }, { method: 'GET', path: statusPath }]);
+    expect(studio.requests.every(r => !r.query.size && r.personal && !r.project)).toBe(true);
+    expect(result.stdout + result.stderr).not.toContain(secret);
+    for (const cmd of ['confirmations list', 'confirmations show ' + info.confirmation_id]) {
+      const r = await run(cmd + ' --json');
+      expect(r.stdout).toContain('key_2');
+      expect(r.stdout + r.stderr).not.toContain(secret);
+    }
+    expect(shell.writes).toBe(writes);
+    studio.proposalResponse = res => res.writeHead(201).end(JSON.stringify({ api_key: secret }));
+    const unexpected = await run('keys create --body {"label":"demo"} --debug');
+    expect(unexpected.code).toBe(1);
+    expect(unexpected.stdout + unexpected.stderr).not.toContain(secret);
+    expect(shell.writes).toBe(writes);
+    for (const file of fs.readdirSync(home, { recursive: true })) {
+      const location = path.join(home, file);
+      if (fs.statSync(location).isFile()) expect(fs.readFileSync(location, 'utf8')).not.toContain(secret);
+    }
+  });
+
+  it('resumes explicitly in a pipe and returns route failures, declines, cancellation and expiry as exit 1', async () => {
+    for (const [state, code] of [['failed', 'PASSKEY_REQUIRED'], ['declined', 'CONFIRMATION_DECLINED'],
+      ['cancelled', 'CONFIRMATION_CANCELLED'], ['expired', 'CONFIRMATION_EXPIRED']]) {
+      const id = await propose();
+      studio.confirmationPolls = [{ state, result: { code: 'PASSKEY_REQUIRED' } }];
+      const result = await run('confirmations wait ' + id + ' --json');
+      expect([result.code, errorCode(result), result.stdout]).toEqual([1, code, '']);
+    }
+    const id = await propose();
+    studio.confirmationPolls = [done];
+    const result = await run('confirmations wait ' + id + ' --json');
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).resource_id).toBe('pol_2');
+  });
+
+  it('obeys rate limiting on reads and rejects mismatched or malformed status responses', async () => {
+    const id = await propose();
+    const cmd = 'confirmations wait ' + id + ' --json';
+    studio.confirmationPolls = [
+      res => res.writeHead(429, { 'retry-after': '2' }).end('{"code":"SLOW_DOWN"}'),
+      res => res.writeHead(200).end(JSON.stringify({ ...done, id: example })),
+      res => res.writeHead(200).end('secret-marker-invalid-json'),
+    ];
+    expect((await run(cmd)).code).toBe(1);
+    const malformed = await run(cmd);
+    expect(malformed.code).toBe(1);
+    expect(malformed.stdout + malformed.stderr).not.toContain('secret-marker');
+    expect(studio.requests.map(r => r.method)).toEqual(['DELETE', 'GET', 'GET', 'GET']);
+  });
+
+  it('stops at the 428 deadline without a late poll, and leaves an interrupted proposal pending with a resume command', async () => {
+    studio.proposalLifetime = 1;
+    const expired = await run('policies delete pol_1 --no-browser --json', { tty: true });
+    expect([expired.code, errorCode(expired)]).toEqual([1, 'CONFIRMATION_EXPIRED']);
+    expect(studio.requests).toHaveLength(1);
+    studio.proposalLifetime = 600;
+    let sent = false;
+    const paused = await run('policies delete pol_2 --no-browser', { tty: true, onProgress(text, child) {
+      if (text.includes('Waiting for confirmation') && !sent) { sent = true; child.kill('SIGINT'); }
+    } });
+    const id = [...studio.confirmations.keys()].at(-1);
+    expect(paused.code).toBe(130);
+    expect(paused.stderr).toContain('osuite confirmations wait ' + id);
+    expect(studio.confirmations.get(id).state).toBe('pending');
+    expect(shell.opened).toEqual([]);
+    expect(studio.requests).toHaveLength(2);
+  });
+
+  it('uses the v1 link on 503 or 403 and never polls when the flag is off', async () => {
+    studio.confirmationsDisabled = true;
+    for (const enabled of [true, false]) {
+      studio.confirmationsEnabled = enabled;
+      const result = await run('policies delete pol_1 --json', { tty: true });
+      expect(result.code).toBe(5);
+      expect(JSON.parse(result.stdout)).toEqual({ status: 'needs_human', studio_url: studio.url + '/policies' });
+    }
+    expect((await run('confirmations list --json')).code).toBe(5);
+    expect(studio.requests.map(r => r.method)).toEqual(['DELETE', 'DELETE', 'GET']);
+    expect(shell.opened).toEqual([]);
+  });
+
+  it('waits for a terminal approval in a TTY, without voting, creating proposals or trusting a link in status data', async () => {
+    for (const flag of ['--no-input', '--no-wait']) {
+      const result = await run('approve act_1 --json ' + flag + ' --base-url ' + studio.url, { tty: true });
+      expect(result.code).toBe(5);
+      expect(JSON.parse(result.stdout).review_url).toBe(studio.url + '/approvals?action=act_1');
+    }
+    expect(studio.requests).toHaveLength(0);
+    studio.approvalPolls = [
+      { approval: { state: 'pending', review_url: 'https://other.example.com' } },
+      { approval: { state: 'approved' }, business: { decision: 'allow' } },
+      { approval: { state: 'denied' }, business: { decision: 'deny' } },
+      { approval: { state: 'pending', expires_at: '2000-01-01T00:00:00Z' } },
+    ];
+    const allowed = await run('approvals approve act_1 --json', { tty: true });
+    expect(allowed.code, allowed.stderr).toBe(0);
+    expect(JSON.parse(allowed.stdout)).toEqual({ action_id: 'act_1', decision: 'allow' });
+    expect(allowed.stderr).toContain(studio.url + '/approvals?action=act_1');
+    expect(allowed.stderr).not.toContain('other.example.com');
+    for (const code of ['APPROVAL_DENIED', 'APPROVAL_EXPIRED']) {
+      const result = await run('approve act_1 --json', { tty: true });
+      expect([result.code, errorCode(result)]).toEqual([1, code]);
+    }
+    expect(studio.requests).toHaveLength(4);
+    expect(studio.requests.every(r => r.personal && !r.project && r.method === 'GET' && r.path === '/api/actions/act_1/approval-status')).toBe(true);
+    expect(studio.confirmations.size).toBe(0);
+  });
+
+  it('uses only the configured project origin for a project status read, and still supports a link without credentials', async () => {
+    expect((await run('auth logout')).code).toBe(0);
+    studio.requests.length = 0;
+    const env = { OSUITE_API_KEY: studio.key, OSUITE_BASE_URL: studio.url, OSUITE_AGENT_ID: 'mock-agent' };
+    const other = await mockStudio();
+    try {
+      const link = await run('approve act_1 --json --base-url ' + other.url, { tty: true, env });
+      expect(link.code).toBe(5);
+      expect(JSON.parse(link.stdout).review_url).toBe(other.url + '/approvals?action=act_1');
+      expect(other.requests).toHaveLength(0);
+    } finally { await other.close(); }
+    expect((await run('approve act_1', { tty: true })).code).toBe(5);
+    studio.approvalPolls = [{ approval: { state: 'expired' } }];
+    const expired = await run('approve act_1 --json', { tty: true, env });
+    expect([expired.code, errorCode(expired)]).toEqual([1, 'APPROVAL_EXPIRED']);
+    expect(studio.requests).toMatchObject([{ method: 'GET', path: '/api/actions/act_1/approval-status', project: true, personal: false }]);
+  });
+});
+
+it('checks the original confirmation URL without parser normalization', () => {
+  const origin = 'https://studio.example';
+  const valid = { confirmation_id: example, confirm_url: origin + '/cli/confirm' + fragment, expires_in: 600, summary: 'Review' };
+  expect(proposal(origin, valid)).toMatchObject(valid);
+  for (const url of ['https://alice@studio.example/cli/confirm', origin + '/other/../cli/confirm',
+    origin + '/cli/confirm/', origin + '/cli/confirm?', origin + '/cli/confirm\n', origin + '/cli/confirm%23']) {
+    expect(() => proposal(origin, { ...valid, confirm_url: url + fragment })).toThrow('CONFIRMATION_LINK_INVALID');
+  }
+  for (const invalid of [{ confirmation_id: 'clc_x' }, { expires_in: -1 }, { expires_in: 601 }, { summary: {} }]) {
+    expect(() => proposal(origin, { ...valid, ...invalid })).toThrow();
+  }
+});
+
+describe('confirmation polling clock', () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(0); });
+  afterEach(() => { vi.useRealTimers(); });
+  const pending = { id: example, state: 'pending', expires_at: new Date(600000).toISOString() };
+
+  it('starts at two seconds, backs off to ten and honors both forms of Retry-After', async () => {
+    const times = [];
+    const client = { workspace: 'org_mock', async http(path) {
+      expect(path).toBe(base + '/' + example);
+      times.push(Date.now() / 1000);
+      if (times.length === 1) throw Object.assign(new Error('slow down'), { status: 429, retryAfter: '6' });
+      if (times.length === 3) return Response.json(pending, { headers: { 'retry-after': new Date(30000).toUTCString() } });
+      return Response.json(times.length === 5 ? { ...pending, ...done } : pending);
+    } };
+    const data = vi.fn();
+    const result = waitForConfirmation(client, example, { data }, vi.fn(), { deadline: 600000 });
+    await vi.advanceTimersByTimeAsync(40000);
+    await result;
+    expect(times).toEqual([2, 8, 16, 30, 40]);
+    expect(data).toHaveBeenCalledWith(expect.objectContaining({ resource_id: 'pol_2' }), expect.stringContaining('pol_2'));
+  });
+
+  it('honors an initial Retry-After and a shortened expiry without another read', async () => {
+    const client = { workspace: 'org_mock', http: vi.fn(async () => Response.json({
+      ...pending, state: 'executing', expires_at: new Date(6000).toISOString(),
+    })) };
+    const result = expect(waitForConfirmation(client, example, {}, vi.fn(), { deadline: 600000, retryAfter: '5' }))
+      .rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED', exit: 1 });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(client.http).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1001);
+    await result;
+    expect(client.http).toHaveBeenCalledTimes(1);
+  });
+});

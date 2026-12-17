@@ -4,6 +4,41 @@ import { usage } from './errors.mjs';
 const scopes = '/api/policies/export-preapprovals';
 const modes = ['observe', 'enforce', 'strict'];
 
+function jsonObject(value, flag) {
+  let data;
+  try { data = JSON.parse(value); } catch { /* Do not echo request contents. */ }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw usage('Use a JSON object for --' + flag + '.');
+  return data;
+}
+
+function requestBody({ _, body, 'no-wait': noWait, ...fields }) {
+  if (body !== undefined) {
+    if (Object.keys(fields).length) throw usage('Use --body or individual fields, not both.');
+    return jsonObject(body, 'body');
+  }
+  if (fields.rules) fields.rules = jsonObject(fields.rules, 'rules');
+  return Object.fromEntries(Object.entries(fields).map(([name, value]) => [name.replaceAll('-', '_'), value]));
+}
+
+function scopeBody(args) {
+  const data = requestBody(args);
+  if (Object.values(data).some(value => typeof value === 'string' && /\*|%2a/i.test(value))) {
+    throw usage('Export scopes cannot contain wildcards.');
+  }
+  if (data.destination !== undefined) {
+    let url;
+    try { url = new URL(data.destination); } catch { /* Report the field only. */ }
+    if (url?.protocol !== 'https:' || url.pathname === '/' || url.username || url.password
+        || /[\s\\?#]/.test(data.destination)) throw usage('Supply an explicit HTTPS destination path.');
+  }
+  if (data.key_fingerprint !== undefined && !/^[a-f\d]{64}$/i.test(data.key_fingerprint)) {
+    throw usage('Supply a 64-hex key fingerprint.');
+  }
+  if (data.expires_at != null && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(data.expires_at)
+      || !(Date.parse(data.expires_at) > Date.now()))) throw usage('Supply a future UTC expiry.');
+  return data;
+}
+
 function effective(doc) {
   const p = doc.effective_posture ?? doc.posture;
   if (!modes.includes(p?.mode) || !['allow', 'block'].includes(p.on_guard_unavailable)
@@ -22,20 +57,29 @@ function diff(before, after) {
 async function setPosture(client, args, opts) {
   const [runtime, mode] = args._;
   const guard = args['on-guard-unavailable'];
-  if (!modes.includes(mode) || (guard && guard !== 'block')) throw usage('Choose observe, enforce or strict and optionally --on-guard-unavailable block.');
+  if (!modes.includes(mode) || (guard && guard !== 'block' && !(guard === 'allow' && mode !== 'strict'))) {
+    throw usage('Choose observe, enforce or strict. Strict requires --on-guard-unavailable block.');
+  }
+  const timeout = args['approval-timeout-seconds'];
+  if (Number(timeout) < 1) throw usage('Choose a positive approval timeout.');
+  const target = { agent_id: args['agent-id'], provider: args.provider };
   const path = '/api/runtimes/' + encodeURIComponent(runtimeId(runtime)) + '/posture';
-  const doc = await client._request(path);
+  const read = () => client._request(path, 'GET', null, target);
+  const doc = await read();
   const before = effective(doc);
-  const posture = { ...before, mode, on_guard_unavailable: guard || (mode === 'strict' ? 'block' : before.on_guard_unavailable) };
+  const posture = { mode, on_guard_unavailable: guard || (mode === 'strict' ? 'block' : before.on_guard_unavailable),
+    require_signature: args['require-signature'] ?? before.require_signature,
+    require_assumption_capture: args['require-assumption-capture'] ?? before.require_assumption_capture,
+    approval_timeout_seconds: Number(timeout ?? before.approval_timeout_seconds) };
   const change = { before, proposed: posture };
   process.stderr.write((opts.json ? JSON.stringify(change) : 'Posture  ' + diff(before, posture)) + '\n');
   try {
     const headers = doc.revision ? { 'If-Match': doc.revision } : undefined;
-    const result = await client._request(path, 'POST', { posture }, {}, headers);
+    const result = await client._request(path, 'POST', { posture, ...target }, target, headers);
     return { ...change, result };
   } catch (err) {
     if (err.status !== 409) throw err;
-    const current = effective(await client._request(path));
+    const current = effective(await read());
     throw Object.assign(new Error('Studio posture changed. ' + diff(before, current)), {
       code: 'POSTURE_CHANGED', exit: 1, hint: 'Review the new posture before deciding again.', next: ['osuite runtimes posture get ' + runtime],
     });
@@ -74,11 +118,16 @@ export async function manage(client, { entry, args, opts }, io) {
     }
     case 'runtimes posture set':
       return done(await setPosture(client, args, opts));
-    case 'policies create': await request('/api/policies', 'POST', {}); break;
-    case 'policies edit': await request('/api/policies', 'PATCH', { id }); break;
+    case 'policies create': await request('/api/policies', 'POST', requestBody(args)); break;
+    case 'policies edit': {
+      const fields = requestBody(args);
+      if (Object.hasOwn(fields, 'id') && fields.id !== id) throw usage('The policy IDs must match.');
+      await request('/api/policies', 'PATCH', { ...fields, id });
+      break;
+    }
     case 'policies delete': await request('/api/policies?id=' + encoded, 'DELETE'); break;
-    case 'policies export-preapprovals add': await request(scopes, 'POST', {}); break;
-    case 'keys create': await request('/api/keys', 'POST', {}); break;
+    case 'policies export-preapprovals add': await request(scopes, 'POST', scopeBody(args)); break;
+    case 'keys create': await request('/api/keys', 'POST', requestBody(args)); break;
     default: throw usage(entry.usage);
   }
   // A liberal server response must not expose a key or claim a human vote.

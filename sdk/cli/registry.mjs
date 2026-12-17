@@ -30,9 +30,28 @@ const out = value('output', 'Write a new file instead of printing the payload.',
 const since = value('since', 'ISO date or duration such as 1h or 7d.');
 const agent = value('agent', 'Filter by agent ID.');
 const evaluator = value('evaluator', 'Studio evaluator ID.');
+const noWait = bool('no-wait', 'Return the Studio link and exit 5 without waiting for a person.');
+const body = value('body', 'Supply the Studio request as a JSON object instead of individual fields.');
+const policy = [body, value('name', 'Policy name.'), value('policy-type', 'Policy type.'), value('rules', 'Rules as a JSON object.')];
+const exportFields = [
+  value('destination', 'Explicit HTTPS destination URL including a path.'),
+  value('tool-name', 'Exact tool_name.'), value('data-classification', 'Exact data_classification.'),
+  value('agent-id', 'Exact agent_id.'), value('credential-id', 'Exact credential_id.'),
+  value('key-fingerprint', '64-hex key_fingerprint.'), value('destination-tenant-id', 'Optional destination_tenant_id.'),
+  value('expires-at', 'Optional future UTC expires_at, e.g. 2030-01-01T00:00:00Z.'),
+];
+export const confirmable = new Set(['policies create', 'policies edit', 'policies delete',
+  'policies export-preapprovals add', 'keys create', 'runtimes posture set']);
 const flags = {
+  'policies create': policy, 'policies edit': policy,
+  'policies export-preapprovals add': [body, ...exportFields],
+  'keys create': [body, value('label', 'Key label.'), value('role', 'Key role.')],
   'policies export-preapprovals revoke': [number('version', 'Expected version. Omit to read the active version.')],
-  'runtimes posture set': [value('on-guard-unavailable', 'Set to block or omit to keep the current setting.')],
+  'runtimes posture set': [value('on-guard-unavailable', 'Set block or allow. Strict requires block.'),
+    value('agent-id', 'Target this agent.'), value('provider', 'Target this provider.'),
+    bool('require-signature', 'Require signed requests. Use --no-require-signature to disable.'),
+    bool('require-assumption-capture', 'Require assumption capture. Use --no-require-assumption-capture to disable.'),
+    number('approval-timeout-seconds', 'Positive approval timeout in seconds.')],
   'ids build': [value('intent', 'Persistent business intent identifier.'), value('version', 'Intent version.'),
     number('sequence', 'Stable sequence number within this version.')],
   'policies preview-amount': [value('tool', 'Native tool name.'), number('amount', 'Amount in minor units.'),
@@ -41,7 +60,7 @@ const flags = {
     value('local', 'Load trusted SDK bindings from a local ESM file without contacting Studio.')],
   'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
   'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
-  'approvals approve': reason.map(flag => ({ ...flag, description: 'Accepted for compatibility. Enter the reason in Studio.' })),
+  'approvals approve': [noWait, ...reason.map(flag => ({ ...flag, description: 'Accepted for compatibility. Enter the reason in Studio.' }))],
   'approvals deny': reason,
   'approvals list': page, 'approvals show': [],
   'receipts get': [out],
@@ -81,7 +100,12 @@ const flags = {
 const examples = {
   'auth login': 'auth login --no-browser', 'workspace use': 'workspace use org_123',
   'agents identities revoke': 'agents identities revoke agent_123',
-  'policies edit': 'policies edit pol_123', 'policies delete': 'policies delete pol_123',
+  'policies create': `policies create --name Review --policy-type risk_threshold --rules '{"threshold":70}'`,
+  'policies edit': `policies edit pol_123 --body '{"name":"Review"}'`, 'policies delete': 'policies delete pol_123',
+  'keys create': 'keys create --label reporting --role member',
+  'policies export-preapprovals add': 'policies export-preapprovals add --destination https://example.com/invoices --tool-name export --data-classification internal --agent-id agent_123 --credential-id key_123 --key-fingerprint "$FINGERPRINT"',
+  'confirmations show': 'confirmations show "$ID"', 'confirmations wait': 'confirmations wait "$ID"',
+  'confirmations cancel': 'confirmations cancel "$ID"',
   'policies export-preapprovals revoke': 'policies export-preapprovals revoke exp_123 --version 1',
   'keys revoke': 'keys revoke key_123', 'runtimes posture set': 'runtimes posture set codex strict',
   doctor: 'doctor --imports --from ./service',
@@ -90,7 +114,7 @@ const examples = {
   'policies preview-amount': 'policies preview-amount --tool ledger.pay --amount 1250 --currency USD --signed',
   'decisions list': 'decisions list --since 1h --json id,verdict,agent,summary',
   'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
-  'approvals approve': 'approvals approve act_123 --json', 'approvals deny': 'approvals deny act_123',
+  'approvals approve': 'approvals approve act_123 --no-wait --json', 'approvals deny': 'approvals deny act_123',
   'approvals show': 'approvals show act_123', 'receipts get': 'receipts get act_123 -o receipt.json',
   'policies show': 'policies show pol_123', 'policies simulate': `policies simulate --policy-type risk_threshold --rules '{"threshold":70}'`,
   'agents show': 'agents show codex', 'runtimes show': 'runtimes show codex', 'runtimes posture get': 'runtimes posture get codex',
@@ -106,20 +130,19 @@ const examples = {
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
   'Get started': 'login connect status doctor test',
-  Govern: 'approvals decisions policies agents runtimes keys logs ids',
+  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp try explain demo completion help version',
 };
 export const management = new Set([
-  'approvals deny', 'agents identities revoke', 'runtimes posture set',
-  'keys revoke', 'keys create', 'policies create', 'policies edit', 'policies delete',
-  'policies export-preapprovals list', 'policies export-preapprovals add', 'policies export-preapprovals revoke',
+  ...confirmable, 'approvals deny', 'agents identities revoke', 'keys revoke',
+  'policies export-preapprovals list', 'policies export-preapprovals revoke',
 ]);
 
 function identity(path, handler) {
   if (path === 'approvals approve') return 'none';
-  if (['auth', 'workspace'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
+  if (['auth', 'workspace', 'confirmations'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
       || management.has(path)) return 'personal';
   if (['status', 'doctor'].includes(handler)) return 'both';
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
@@ -135,6 +158,7 @@ function add(path, summary, usage = '', aliases = []) {
   const offlineFlag = { doctor: 'imports', 'policies preview-amount': 'local' }[path];
   const positional = {
     'workspace use': 'workspaceId', 'agents identities revoke': 'agentId', 'keys revoke': 'id',
+    'confirmations show': 'id', 'confirmations wait': 'id', 'confirmations cancel': 'id',
     'policies export-preapprovals revoke': 'id', 'policies edit': 'id', 'policies delete': 'id',
     'runtimes posture set': 'runtime mode',
     'ids check': 'id', 'decisions explain': 'actionId',
@@ -144,7 +168,7 @@ function add(path, summary, usage = '', aliases = []) {
   }[path];
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   registry.push({ path, aliases, summary, ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...globals, ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    flags: [...globals, ...(confirmable.has(path) ? [noWait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -181,25 +205,31 @@ add('approvals', 'List pending approvals or select a review operation.', '[comma
 add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
 add('approvals show', 'Render a decision review card.', '<actionId>', ['review']);
 add('approvals watch', 'Poll pending approvals and print changes.', '[--interval SECONDS]');
-add('approvals approve', 'Print a Studio review link and exit 5 without submitting a vote.', '<actionId> [--base-url ORIGIN]', ['approve']);
+add('approvals approve', 'Print the review link and wait in a connected terminal. Only Studio can record the vote.', '<actionId> [--base-url ORIGIN] [--no-wait]', ['approve']);
 add('approvals deny', 'Deny an action subject to Studio authorization.', '<actionId> [--reason TEXT]', ['deny']);
+add('confirmations', 'Manage your Studio proposals.', '<command>');
+add('confirmations list', 'List your pending and recent proposals.');
+add('confirmations show', 'Read a proposal and its safe result.', '<id>');
+add('confirmations wait', 'Wait for a decision or expiry, including in scripts. Ctrl-C leaves the proposal in Studio.', '<id>');
+add('confirmations cancel', 'Cancel one pending proposal.', '<id>');
 add('logs', 'Read workspace activity.', '<command>');
 add('logs tail', 'Stream Studio events and resume after disconnects.', '[--agent ID] [--type EVENT]');
 add('logs export', 'Export recent activity within the Studio export window.', '[--since TIME] [--until TIME] [--format csv|json] [-o FILE]');
-add('policies', 'Read, test and simulate policies.', '<command>');
+add('policies', 'Read, test, simulate and propose changes to policies.', '<command>');
 add('policies list', 'List workspace policies.');
 add('policies show', 'Inspect one policy.', '<id>');
 add('policies test', 'Run Studio tests against active policies. Studio records the test run.', '[--evaluator ID]');
 add('policies preview-amount', 'Preview amount rules in Studio or inspect local SDK bindings.',
   '--tool NAME --amount MINOR --currency ISO [--signed] [--system S] [--kind effect|record] [--local FILE]');
 add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
-add('policies create', 'Request the Studio link to create a policy.');
-add('policies edit', 'Request the Studio link to edit a policy.', '<id>');
-add('policies delete', 'Request the Studio link to delete a policy.', '<id>');
+add('policies create', 'Propose a new policy for confirmation in Studio.', '[--body JSON] [--no-wait]');
+add('policies edit', 'Propose changes to a policy for confirmation in Studio.', '<id> [--body JSON] [--no-wait]');
+add('policies delete', 'Propose deleting a policy in Studio.', '<id> [--no-wait]');
 add('policies export-preapprovals', 'Manage exact export scopes.', '<command>');
 add('policies export-preapprovals list', 'List export scopes and versions as owner or admin.');
 add('policies export-preapprovals revoke', 'Revoke one active export scope.', '<id> [--version N]');
-add('policies export-preapprovals add', 'Open Studio to add a scope. Supply an explicit HTTPS destination path, tool_name, data_classification, agent_id, credential_id and 64-hex key_fingerprint. Optional destination_tenant_id and future UTC expires_at. No wildcards.');
+add('policies export-preapprovals add', 'Propose one exact export scope in Studio. No wildcards.',
+  '--destination URL --tool-name NAME --data-classification CLASS --agent-id ID --credential-id ID --key-fingerprint HEX [--destination-tenant-id ID] [--expires-at UTC] | --body JSON');
 add('agents', 'Inspect workspace agents.', '<command>');
 add('agents list', 'List workspace agents.');
 add('agents show', 'Inspect an agent.', '<id>');
@@ -209,12 +239,12 @@ add('agents identities revoke', 'Revoke one agent identity.', '<agentId>');
 add('runtimes', 'Read runtime and posture information.', '<command>');
 add('runtimes list', 'List runtime adapters.');
 add('runtimes show', 'Inspect a runtime.', '<runtime>');
-add('runtimes posture', 'Inspect or tighten Studio governance posture.', '<command>');
+add('runtimes posture', 'Inspect or change Studio governance posture.', '<command>');
 add('runtimes posture get', 'Read workspace or project agent posture.', '<runtime>');
-add('runtimes posture set', 'Show the proposed posture and ask Studio to apply it.', '<runtime> <observe|enforce|strict> [--on-guard-unavailable block]');
+add('runtimes posture set', 'Merge with the current posture. Studio can tighten directly and requires confirmation for other changes.', '<runtime> <observe|enforce|strict> [--on-guard-unavailable block|allow] [--no-wait]');
 add('keys', 'Manage workspace API keys.', '<command>');
 add('keys revoke', 'Revoke one API key.', '<id>');
-add('keys create', 'Request the Studio link to create a key.');
+add('keys create', 'Propose an API key. The secret is shown once in the confirming browser only.', '[--label TEXT] [--role ROLE] | --body JSON');
 add('keys list', 'List key metadata without secrets.');
 add('api', 'Read a Studio API path. Only GET and HEAD are available.', '<path> [--method GET|HEAD] [--query k=v]');
 add('adapters', 'Inspect runtime coverage.', '[status|coverage]', ['coverage']);

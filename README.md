@@ -15,7 +15,10 @@ record. Never invent a decision ID.
 ## CLI in this checkout
 
 See the [CLI command guide](sdk/README.md#cli) for personal sign-in,
-workspace selection and governance. Run `node sdk/cli.js help --json` for
+workspace selection and governance. With confirmations enabled, use
+`osuite confirmations list` to find [proposed changes](sdk/README.md#confirming-changes-in-studio)
+and `osuite confirmations wait ID` to resume waiting for a decision.
+Run `node sdk/cli.js help --json` for
 the command registry. Personal sign-in requires a Studio with the feature
 enabled. Project login and runtime enrollment remain separate.
 

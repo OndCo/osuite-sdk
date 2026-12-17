@@ -26,6 +26,7 @@ it('publishes registry metadata, structured errors and help topics', () => {
     'decisions explain': { auth: 'personal or project' },
     'policies preview-amount': { auth: 'personal or project', offlineFlag: 'local' },
     'approvals approve': { auth: 'none' }, 'approvals deny': { auth: 'personal' },
+    'confirmations wait': { auth: 'personal', positional: 'id' }, 'confirmations list': { auth: 'personal' },
     doctor: { auth: 'both', offlineFlag: 'imports' },
   });
   for (const topic of ['agents', 'identities', 'exit-codes', 'json', 'environment']) expect(run('help', topic).status).toBe(0);
@@ -44,6 +45,9 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {
     expect(script).toContain('--base-url');
     expect(script).toContain('--workspace');
     expect(script).toContain('policies export-preapprovals revoke');
+    for (const token of ['confirmations list', 'confirmations show', 'confirmations wait', 'confirmations cancel',
+      '--no-wait', '--body', '--destination', '--tool-name', '--data-classification', '--agent-id', '--credential-id',
+      '--key-fingerprint', '--destination-tenant-id', '--expires-at']) expect(script).toContain(token);
     expect(script).toContain('runtimes posture set');
     for (const name of ['ids build', 'ids check', 'decisions explain', 'policies preview-amount', '--imports', '--from', '--local']) {
       expect(script).toContain(name);

@@ -1,8 +1,17 @@
-// Replace only OS credential helpers, in the test child. The parent holds a
+// Replace OS credential helpers in the test child. The parent holds a
 // volatile keyring over IPC. No credential is written to a fixture or the env.
 const cp = require('node:child_process');
 const { Writable } = require('node:stream');
 const original = cp.execFile;
+if (process.env.OSUITE_FIXTURE_TTY) {
+  for (const stream of [process.stdin, process.stdout, process.stderr]) Object.defineProperty(stream, 'isTTY', { value: true });
+  const spawn = cp.spawn;
+  cp.spawn = (bin, args, options) => {
+    if (!['open', 'xdg-open', 'rundll32'].includes(bin)) return spawn(bin, args, options);
+    process.send({ op: 'browser', data: args.at(-1) });
+    return { on() {}, unref() {} };
+  };
+}
 cp.execFile = (bin, args, options, done) => {
   if (!/security$|secret-tool$|powershell\.exe$/i.test(bin)) return original(bin, args, options, done);
   let input = '';
