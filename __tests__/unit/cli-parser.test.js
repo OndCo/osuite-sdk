@@ -46,7 +46,7 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {
     expect(script).toContain('--workspace');
     expect(script).toContain('policies export-preapprovals revoke');
     for (const token of ['confirmations list', 'confirmations show', 'confirmations wait', 'confirmations cancel',
-      '--no-wait', '--body', '--destination', '--tool-name', '--data-classification', '--agent-id', '--credential-id',
+      '--no-wait', '--body', '--active', '--agent-ids', '--destination', '--tool-name', '--data-classification', '--agent-id', '--credential-id',
       '--key-fingerprint', '--destination-tenant-id', '--expires-at']) expect(script).toContain(token);
     expect(script).toContain('runtimes posture set');
     for (const name of ['ids build', 'ids check', 'decisions explain', 'policies preview-amount', '--imports', '--from', '--local']) {

@@ -88,9 +88,9 @@
     {
       "path": "__tests__/fixtures/cli-studio.mjs",
       "source": "__tests__/fixtures/cli-studio.mjs",
-      "size": 22879,
+      "size": 26602,
       "mode": 420,
-      "sha256": "76a36b6ad9caff651a81707a2420c60195bee8be0c671608acec7597a8eeacc8"
+      "sha256": "e92178eee8820bece88acf23691f469da8c0a1c8936f52d8e4bc968f5a475832"
     },
     {
       "path": "__tests__/fixtures/subprocess-timeout.mjs",
@@ -102,9 +102,9 @@
     {
       "path": "__tests__/unit/cli-confirmations.test.js",
       "source": "__tests__/unit/cli-confirmations.test.js",
-      "size": 20718,
+      "size": 26210,
       "mode": 420,
-      "sha256": "c094e4ce1e5dc998ece07aa64cdf7ad285e99d398e1f67184af62b120fe6a0ce"
+      "sha256": "665d909cf8dbbd4ea213f6ae6c05d0602bead48fe6789221d2ede6cd946e81af"
     },
     {
       "path": "__tests__/unit/cli-help.test.js",
@@ -116,16 +116,16 @@
     {
       "path": "__tests__/unit/cli-parser.test.js",
       "source": "__tests__/unit/cli-parser.test.js",
-      "size": 4911,
+      "size": 4938,
       "mode": 420,
-      "sha256": "5fd3c319d5603d9a3883b534428437aa2630fe02633218cf7da0f7fda2dd17e4"
+      "sha256": "cdc7c245b1d48e8f4c16906766870b286ae3580a713d57620ace47a36c537e7f"
     },
     {
       "path": "__tests__/unit/cli-personal.test.js",
       "source": "__tests__/unit/cli-personal.test.js",
-      "size": 24148,
+      "size": 24493,
       "mode": 420,
-      "sha256": "47b3e76ebd422efbcfde8ddaa69a36672dd8b4cf8d2a5424abd645e3a1855f41"
+      "sha256": "166d16f3e79f8005499512e23937163f75a5211345d79a813eb7763eca11ae80"
     },
     {
       "path": "__tests__/unit/cli-preflight.test.js",
@@ -578,9 +578,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 47602,
+      "size": 48264,
       "mode": 420,
-      "sha256": "5d93b814e63eb967f7b3b3e2e53cc3e958f29564bc2c0bb398e54115d1e84cc4"
+      "sha256": "b424763eb30bc5d88ff4bf98277add1c74bbc33b21a5fe252bef9390e2d5f2ff"
     },
     {
       "path": "sdk/RECEIPTS.md",
@@ -592,9 +592,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 15082,
+      "size": 15385,
       "mode": 420,
-      "sha256": "d6b2714febfcbfb4901a1c3ec294d2f0344751a1ba016f37b9e9bc427f027c1b"
+      "sha256": "6d01a6e5412ba6aa0eadf2f4c66432d9104e2eb75e44abe030075383e9fb968d"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -711,9 +711,9 @@
     {
       "path": "sdk/cli/management.mjs",
       "source": "sdk/cli/management.mjs",
-      "size": 7084,
+      "size": 11047,
       "mode": 420,
-      "sha256": "d5bc569549333a0b98cc9e328c33ef2d9fe0801736c80f9a84de405cb374ccbe"
+      "sha256": "cf7c3601033529b1832c8ebb559f1d440af3f0b32783f6d2cc7441215ed2f93f"
     },
     {
       "path": "sdk/cli/output.mjs",
@@ -760,9 +760,9 @@
     {
       "path": "sdk/cli/registry.mjs",
       "source": "sdk/cli/registry.mjs",
-      "size": 25962,
+      "size": 26515,
       "mode": 420,
-      "sha256": "d4d5de125291e8d86840874d9b8047d645c2880ca893f806d5ecac9700a2da2e"
+      "sha256": "a5a6819567dfd9ce56276a2fec8ce55bca2b7d4e74bdf0e2d7876bc043456f31"
     },
     {
       "path": "sdk/cli/status.mjs",

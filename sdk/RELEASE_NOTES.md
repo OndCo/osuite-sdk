@@ -2,7 +2,9 @@
 
 ## Studio confirmations
 
-- With personal sign-in and confirmations enabled in Studio, propose policy creation, edits and deletion, add exact export pre-approvals, create API keys and request runtime posture changes. Studio still applies eligible tightening changes directly. Use individual export fields or `--body` with a JSON object. Wildcards are forbidden.
+- With personal sign-in and confirmations enabled in Studio, propose policy creation, edits and deletion, add exact export pre-approvals, create API keys and request runtime posture changes. Studio still applies eligible tightening changes directly.
+- Policy creation and edits accept `--rules` as a JSON object, `--agent-ids` as a JSON array and `--active` as 0 or 1. The CLI sends rules and agent IDs as JSON strings.
+- Export pre-approvals require a future UTC `--expires-at` and a lowercase hex fingerprint. Wildcards are forbidden. For policy creation, edits and export pre-approvals, you can also supply a JSON object with `--body`.
 - Review each proposal in the same Studio account and workspace and confirm with your passkey. The CLI checks the Studio origin, path and link fragment before displaying or opening a handoff. Use `--no-browser` to open it yourself. A new key's secret appears once in that browser only.
 - In a terminal, the CLI waits for the result and reports the affected resource ID when available. Ctrl-C exits 130 without cancelling. Use `osuite confirmations list`, `show ID`, `wait ID` or `cancel ID` to manage your proposals. Proposals expire after ten minutes.
 - Without a terminal or with `--no-wait` or `--no-input`, proposals exit 5 and write one JSON object containing `status`, `confirmation_id`, `confirm_url`, `expires_in` and `summary`. When confirmations are disabled, the existing Studio link handoff and exit 5 still apply.

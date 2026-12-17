@@ -356,8 +356,11 @@ it('only prints a review link when signed in, even with a locked store and a pro
 
 it('lets Studio decide loosenings, validates links, and re-reads conflicts without another write', async () => {
   await select();
-  for (const [cmd, method] of [['policies create', 'POST'], ['policies edit pol_1', 'PATCH'],
-    ['policies delete pol_1', 'DELETE'], ['policies export-preapprovals add', 'POST'], ['keys create', 'POST'],
+  const scope = { tool_name: 'upload', destination: 'https://example.com/files', data_classification: 'internal',
+    agent_id: 'bot', credential_id: 'key_1', key_fingerprint: 'a'.repeat(64), expires_at: '2099-01-01T00:00:00Z' };
+  for (const [cmd, method] of [['policies create --name Review --policy-type risk_threshold --rules {"threshold":52}', 'POST'],
+    ['policies edit pol_1 --active 0', 'PATCH'], ['policies delete pol_1', 'DELETE'],
+    ['policies export-preapprovals add --body ' + JSON.stringify(scope), 'POST'], ['keys create', 'POST'],
     ['runtimes posture set codex observe', 'POST']]) {
     const r = await run(cmd + ' --json');
     expect(r.code, cmd + r.stderr).toBe(5);

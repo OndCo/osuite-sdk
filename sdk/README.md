@@ -752,7 +752,8 @@ changes require confirmation. To target a runtime more narrowly, supply
 `--agent-id` and/or `--provider` when setting its posture.
 
 ```sh
-osuite policies create --body '{"name":"Review","policy_type":"risk_threshold","rules":{"threshold":70}}'
+osuite policies create --name Review --policy-type risk_threshold --rules '{"threshold":70}'
+osuite policies edit pol_123 --rules '{"threshold":65}' --agent-ids '["agent_123"]' --active 1
 osuite policies edit pol_123 --body '{"name":"Review high risk actions"}'
 osuite policies delete pol_123 --no-browser
 osuite keys create --label reporting --role member
@@ -764,13 +765,23 @@ osuite policies export-preapprovals add \
   --destination-tenant-id tenant_123 --expires-at 2030-01-01T00:00:00Z
 ```
 
-Supply an explicit HTTPS destination path and an exact 64-hex fingerprint.
-Wildcards are forbidden. The tenant ID and future UTC expiry are optional.
+Creating a policy requires a name, a policy type and a JSON object for
+`--rules`. For edits, supply the policy ID and change at least one of
+`--name`, `--rules`, `--active` (0 or 1) or `--agent-ids` (a JSON array).
+An empty array applies the policy to all agents. The policy type cannot
+change. With `--body`, use Studio field names, for example
+`{"name":"Review","policy_type":"risk_threshold","rules":{"threshold":70}}`.
+The CLI validates `rules` and `agent_ids` and sends each as JSON text.
+It also accepts these fields as already encoded JSON strings.
+
+For export pre-approvals, supply an explicit HTTPS destination path, a
+64-character lowercase hex fingerprint and a future UTC expiry ending
+in `Z`. Only the tenant ID is optional. Wildcards are forbidden.
 Instead of field flags, `--body` accepts a JSON object with the Studio field
 names `destination`, `tool_name`, `data_classification`, `agent_id`,
 `credential_id`, `key_fingerprint`, `destination_tenant_id` and `expires_at`.
-Policy creation, policy edits and key creation also accept `--body`. Studio
-validates the request before creating a proposal. The body limit is 16 KiB.
+Key creation also accepts `--body`. Studio validates the request before
+creating a proposal. The body limit is 16 KiB.
 
 In a terminal, check the summary and open the link if the browser does not
 open automatically. Use `--no-browser` to open it yourself. Review the change

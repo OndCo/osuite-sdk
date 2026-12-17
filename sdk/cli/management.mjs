@@ -1,41 +1,111 @@
 import { runtimeId } from './api.mjs';
 import { usage } from './errors.mjs';
+import { isObject, safeId } from '../runtime/protocol.mjs';
 
 const scopes = '/api/policies/export-preapprovals';
 const modes = ['observe', 'enforce', 'strict'];
 
-function jsonObject(value, flag) {
-  let data;
-  try { data = JSON.parse(value); } catch { /* Do not echo request contents. */ }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw usage('Use a JSON object for --' + flag + '.');
-  return data;
+function parseJson(value) {
+  try { return JSON.parse(value); } catch { return undefined; } // Never echo request contents.
 }
 
 function requestBody({ _, body, 'no-wait': noWait, ...fields }) {
   if (body !== undefined) {
     if (Object.keys(fields).length) throw usage('Use --body or individual fields, not both.');
-    return jsonObject(body, 'body');
+    const data = parseJson(body);
+    if (!isObject(data)) throw usage('Use a JSON object for --body.');
+    return data;
   }
-  if (fields.rules) fields.rules = jsonObject(fields.rules, 'rules');
   return Object.fromEntries(Object.entries(fields).map(([name, value]) => [name.replaceAll('-', '_'), value]));
+}
+
+const policyTypes = ['risk_threshold', 'amount_threshold', 'require_approval', 'block_action_type', 'rate_limit',
+  'webhook_check', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
+
+// POST requires JSON text. PATCH accepts the same representation. Preserve
+// already encoded fields, including numeric literals in the original rules.
+function policyJson(value, valid, message) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!text || text.length > 4000 || !valid(parseJson(text))) throw usage(message);
+  return text;
+}
+
+function policyBody(args, userId) {
+  const [id] = args._;
+  const data = requestBody(args);
+  const edit = id !== undefined;
+  const fields = ['name', 'policy_type', 'rules', 'active', 'agent_ids', edit ? 'id' : 'created_by'];
+  if (!edit) {
+    for (const [alias, field] of [['policyType', 'policy_type'], ['agentIds', 'agent_ids']]) {
+      if (!Object.hasOwn(data, alias)) continue;
+      if (Object.hasOwn(data, field)) throw usage('Supply only one spelling of ' + field + '.');
+      data[field] = data[alias];
+      delete data[alias];
+    }
+    if (data.created_by != null && data.created_by !== userId) throw usage('The creator must be the signed-in user.');
+    if (data.name == null || data.policy_type == null || data.rules == null) {
+      throw usage('Supply --name, --policy-type and --rules or a --body containing all three fields.');
+    }
+  } else {
+    if (!id.trim() || (Object.hasOwn(data, 'id') && data.id !== id)) throw usage('The policy IDs must match.');
+    data.id = id;
+    if (data.name == null && data.rules == null && data.active == null && data.agent_ids === undefined) {
+      throw usage('Edit at least one of --name, --rules, --active or --agent-ids.');
+    }
+  }
+  if (Object.keys(data).some(key => !fields.includes(key))) throw usage('Unknown policy field in --body.');
+  if (data.name !== undefined && (typeof data.name !== 'string' || !data.name.trim() || data.name.length > 256)) {
+    throw usage('Supply a policy name of 1 to 256 characters.');
+  }
+  if (data.policy_type !== undefined && !policyTypes.includes(data.policy_type)) throw usage('Invalid policy type.');
+  if (args.active !== undefined) data.active = Number(args.active);
+  if (data.active != null && ![0, 1].includes(data.active) && !(edit && typeof data.active === 'boolean')) {
+    throw usage('Use 0 or 1 for --active.');
+  }
+  if (data.rules !== undefined) {
+    data.rules = policyJson(data.rules, isObject, 'Use a JSON object of at most 4000 characters for --rules.');
+  }
+  if (data.agent_ids != null) {
+    const validIds = ids => Array.isArray(ids) && ids.every(name => typeof name === 'string' && name.trim() && name.length <= 128);
+    data.agent_ids = policyJson(data.agent_ids, validIds,
+      'Use a JSON array of agent IDs (up to 128 characters each, 4000 total) for --agent-ids.');
+  }
+  return data;
+}
+
+// Check the raw path before URL parsing can hide dot segments or a default port.
+function exportDestination(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\\%?#@]/u.test(value)) return false;
+  const parts = /^https:\/\/([^/:]+)(\/[a-z0-9._~/-]*)$/i.exec(value);
+  if (!parts || parts[2].includes('//') || parts[2].split('/').some(s => s === '.' || s === '..')) return false;
+  try {
+    const { hostname } = new URL(value);
+    return hostname.length <= 253 && hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  } catch { return false; }
 }
 
 function scopeBody(args) {
   const data = requestBody(args);
-  if (Object.values(data).some(value => typeof value === 'string' && /\*|%2a/i.test(value))) {
-    throw usage('Export scopes cannot contain wildcards.');
+  const ids = ['tool_name', 'agent_id', 'credential_id'];
+  const fields = [...ids, 'data_classification', 'key_fingerprint', 'destination', 'destination_tenant_id', 'expires_at'];
+  if (Object.keys(data).some(key => !fields.includes(key))) throw usage('Unknown export scope field in --body.');
+  if (data.destination_tenant_id != null) ids.push('destination_tenant_id');
+  for (const key of ids) {
+    if (!safeId(data[key])) throw usage('Supply an exact ID for --' + key.replaceAll('_', '-') + '.');
   }
-  if (data.destination !== undefined) {
-    let url;
-    try { url = new URL(data.destination); } catch { /* Report the field only. */ }
-    if (url?.protocol !== 'https:' || url.pathname === '/' || url.username || url.password
-        || /[\s\\?#]/.test(data.destination)) throw usage('Supply an explicit HTTPS destination path.');
+  const { data_classification: classification, key_fingerprint: fingerprint, expires_at: expiry } = data;
+  if (!safeId(classification) || classification.length > 64 || /^(unknown|unspecified|unclassified|none|null)$/i.test(classification)) {
+    throw usage('Supply a known --data-classification of up to 64 characters.');
   }
-  if (data.key_fingerprint !== undefined && !/^[a-f\d]{64}$/i.test(data.key_fingerprint)) {
-    throw usage('Supply a 64-hex key fingerprint.');
+  if (!exportDestination(data.destination)) throw usage('Supply an explicit HTTPS destination path.');
+  if (typeof fingerprint !== 'string' || !/^[a-f\d]{64}$/.test(fingerprint)) {
+    throw usage('Supply a 64-character lowercase hex key fingerprint.');
   }
-  if (data.expires_at != null && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(data.expires_at)
-      || !(Date.parse(data.expires_at) > Date.now()))) throw usage('Supply a future UTC expiry.');
+  // Personal CLI proposals require an expiry even though the session route allows null.
+  if (typeof expiry !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(expiry)
+      || !(Date.parse(expiry) > Date.now()) || new Date(expiry).toISOString().slice(0, 19) !== expiry.slice(0, 19)) {
+    throw usage('Supply a future UTC --expires-at, e.g. 2030-01-01T00:00:00Z.');
+  }
   return data;
 }
 
@@ -118,13 +188,8 @@ export async function manage(client, { entry, args, opts }, io) {
     }
     case 'runtimes posture set':
       return done(await setPosture(client, args, opts));
-    case 'policies create': await request('/api/policies', 'POST', requestBody(args)); break;
-    case 'policies edit': {
-      const fields = requestBody(args);
-      if (Object.hasOwn(fields, 'id') && fields.id !== id) throw usage('The policy IDs must match.');
-      await request('/api/policies', 'PATCH', { ...fields, id });
-      break;
-    }
+    case 'policies create': await request('/api/policies', 'POST', policyBody(args, client.userId)); break;
+    case 'policies edit': await request('/api/policies', 'PATCH', policyBody(args, client.userId)); break;
     case 'policies delete': await request('/api/policies?id=' + encoded, 'DELETE'); break;
     case 'policies export-preapprovals add': await request(scopes, 'POST', scopeBody(args)); break;
     case 'keys create': await request('/api/keys', 'POST', requestBody(args)); break;

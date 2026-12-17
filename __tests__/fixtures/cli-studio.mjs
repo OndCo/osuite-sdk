@@ -10,6 +10,60 @@ const hash = input => createHash('sha256').update(input).digest('hex');
 export const digest = 'sha256:' + hash(JSON.stringify(basic, null, 2) + '\n');
 const action = { action_id: 'act_1', declared_goal: 'npm test', agent_id: 'mock-agent', status: 'pending_approval', risk_score: 30 };
 const key = 'synthetic-project-key';
+
+// Independent wire checks for Studio's validatePolicy and validatePolicyPatch.
+// Edits in this fixture target an existing risk_threshold policy.
+export function policyIssue(method, body, userId) {
+  const edit = method === 'PATCH';
+  const allowed = ['name', 'policy_type', 'rules', 'active', 'agent_ids', edit ? 'id' : 'created_by'];
+  if (Object.keys(body).some(key => !allowed.includes(key))) return 'body';
+  if (edit) {
+    if (typeof body.id !== 'string' || !body.id.trim()) return 'id';
+    if (body.policy_type != null && body.policy_type !== 'risk_threshold') return 'policy_type';
+    if (body.name == null && body.rules == null && body.active == null && body.agent_ids === undefined) return 'body';
+  } else if (body.created_by != null && body.created_by !== userId) return 'created_by';
+  if (body.active != null && !(edit ? [0, 1, true, false] : [0, 1]).includes(body.active)) return 'active';
+  const name = edit ? body.name ?? 'Review' : body.name;
+  if (typeof name !== 'string' || !name.length || name.length > 256) return 'name';
+  const type = edit ? 'risk_threshold' : body.policy_type;
+  if (!['risk_threshold', 'amount_threshold', 'require_approval', 'block_action_type', 'rate_limit', 'webhook_check',
+    'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'].includes(type)) return 'policy_type';
+  const decode = value => {
+    const text = edit && typeof value !== 'string' ? JSON.stringify(value) : value;
+    if (typeof text !== 'string' || text.length > 4000) return;
+    try { return JSON.parse(text); } catch { return; }
+  };
+  const rules = decode(edit ? body.rules ?? '{"threshold":50}' : body.rules);
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) return 'rules';
+  if (body.agent_ids != null) {
+    const ids = decode(body.agent_ids);
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !id.trim() || id.length > 128)) return 'agent_ids';
+  }
+  if (type === 'risk_threshold' && (!Number.isFinite(rules.threshold) || rules.threshold < 0 || rules.threshold > 100)) {
+    return 'rules.threshold';
+  }
+}
+
+// parseExportScope plus the mandatory expiry in the personal proposal route.
+export function validExportProposal(body) {
+  const fields = ['destination', 'tool_name', 'data_classification', 'agent_id', 'credential_id',
+    'key_fingerprint', 'destination_tenant_id', 'expires_at'];
+  const id = s => typeof s === 'string' && /^\w[\w.-]{0,199}$/.test(s) && !s.includes('..');
+  const { destination, expires_at, data_classification: label } = body;
+  if (typeof destination !== 'string' || destination.length > 2048 || /[\s\\%?#@]/.test(destination)
+      || !/^https:\/\/[^/:]+\/[\w.~/-]*$/i.test(destination) || destination.slice(8).includes('//')
+      || destination.split('/').some(s => s === '.' || s === '..') || !URL.canParse(destination)) return false;
+  const { hostname } = new URL(destination);
+  return Object.keys(body).every(k => fields.includes(k))
+    && [body.tool_name, body.agent_id, body.credential_id, label].every(id)
+    && (body.destination_tenant_id == null || id(body.destination_tenant_id))
+    && label.length <= 64 && !/^(unknown|unspecified|unclassified|none|null)$/i.test(label)
+    && typeof body.key_fingerprint === 'string' && /^[a-f0-9]{64}$/.test(body.key_fingerprint)
+    && hostname.length <= 253 && hostname.split('.').every(s => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))
+    && typeof expires_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(expires_at)
+    && Date.parse(expires_at) > Date.now() && new Date(expires_at).toISOString().slice(0, 19) === expires_at.slice(0, 19);
+}
+
 export async function mockStudio() {
   const requests = [], events = [];
   const state = { requests, actions: [action], approvalCode: null, tryDecision: null, failure: null, key };
@@ -106,11 +160,11 @@ export async function mockStudio() {
       const propose = (operation, page) => {
         if (!state.confirmationsEnabled) return human(page);
         if (state.confirmationsDisabled) return fail('CLI_CONFIRMATIONS_DISABLED', 503);
-        if (Buffer.byteLength(JSON.stringify(body)) > 16384) return fail('BODY_TOO_LARGE', 413);
-        if (operation === 'export.add' && (!/^https:\/\/[^/]+\/.+/.test(body.destination)
-            || !['tool_name', 'data_classification', 'agent_id', 'credential_id'].every(k => body[k])
-            || !/^[a-f\d]{64}$/i.test(body.key_fingerprint) || JSON.stringify(body).includes('*'))) {
-          return fail('INVALID_REQUEST', 400);
+        if (Buffer.byteLength(JSON.stringify(body)) > 16384) return fail('REQUEST_TOO_LARGE', 413);
+        if (operation === 'export_preapproval.create' && !validExportProposal(body)) return fail('INVALID_REQUEST', 400);
+        if (operation === 'policy.create' || operation === 'policy.edit') {
+          const path = policyIssue(method, body, state.user.id);
+          if (path) return fail('POLICY_INVALID_FIELD', 400, { path, validation_mode: 'strict' });
         }
         if (state.proposalError) return fail(state.proposalError, 400);
         if (own().filter(c => c.state === 'pending' && c.sessionId === session.id).length >= 5) return fail('CONFIRMATION_LIMIT', 429);
@@ -149,8 +203,8 @@ export async function mockStudio() {
         return send(publicRecord(row));
       }
       if (path === '/api/policies' && ['POST', 'PATCH', 'DELETE'].includes(method)) {
-        if (method === 'PATCH' && !body.id || method === 'DELETE' && !url.searchParams.get('id')) return fail('INVALID_REQUEST', 400);
-        return propose('policy.' + method.toLowerCase(), '/policies');
+        if (method === 'DELETE' && !url.searchParams.get('id')) return fail('INVALID_REQUEST', 400);
+        return propose({ POST: 'policy.create', PATCH: 'policy.edit', DELETE: 'policy.delete' }[method], '/policies');
       }
       if (path === '/api/keys' && method === 'POST') return propose('key.create', '/settings/keys');
       if (path === '/api/policies/export-preapprovals') {
@@ -161,7 +215,7 @@ export async function mockStudio() {
           scope.revoked_at = new Date().toISOString();
           return send({ scope });
         }
-        if (method === 'POST') return propose('export.add', '/policies#export-preapprovals');
+        if (method === 'POST') return propose('export_preapproval.create', '/policies#export-preapprovals');
         return human('/policies#export-preapprovals');
       }
       if (method === 'POST' && path.startsWith('/api/approvals/')) {

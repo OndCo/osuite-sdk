@@ -2,19 +2,71 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { mockStudio } from '../fixtures/cli-studio.mjs';
+import { mockStudio, policyIssue, validExportProposal } from '../fixtures/cli-studio.mjs';
 import { terminal } from '../fixtures/cli-personal.mjs';
 import { subprocessTestOptions } from '../fixtures/subprocess-timeout.mjs';
 import { proposal, waitForConfirmation } from '../../sdk/cli/confirmations.mjs';
+import { manage } from '../../sdk/cli/management.mjs';
+import { parse } from '../../sdk/cli/parser.mjs';
 
 const base = '/api/cli/confirmations';
 const example = 'clc_' + 'a'.repeat(22);
 const fragment = '#code=' + 'x'.repeat(43);
+const policy = { name: 'Review', policy_type: 'risk_threshold', rules: '{"threshold":52}' };
 const scope = { destination: 'https://reports.example.com/v1/invoices', tool_name: 'report.export',
   data_classification: 'internal', agent_id: 'a_1', credential_id: 'key_1', key_fingerprint: 'a'.repeat(64),
   destination_tenant_id: 't_1', expires_at: '2099-06-01T12:00:00Z' };
 const done = { state: 'done', result: { status: 201, resource_id: 'pol_2' } };
 const errorCode = result => JSON.parse(result.stderr.trim().split('\n').at(-1)).error.code;
+
+it('distinguishes the strict POST schema from PATCH validation against the existing policy', () => {
+  expect(policyIssue('POST', policy)).toBeUndefined();
+  for (const [field, value] of [['name', undefined], ['policy_type', undefined], ['rules', { threshold: 52 }],
+    ['rules', '[]'], ['rules', '"{}"'], ['rules', '{'], ['active', true], ['agent_ids', ['bot']], ['agent_ids', '[1]']]) {
+    expect(policyIssue('POST', { ...policy, [field]: value })).toBe(field);
+  }
+  const patch = { id: 'pol_1', rules: { threshold: 52 }, agent_ids: ['bot'], active: false };
+  expect(policyIssue('PATCH', patch)).toBeUndefined();
+  expect(policyIssue('PATCH', { id: 'pol_1' })).toBe('body');
+  expect(policyIssue('PATCH', { ...patch, policy_type: 'amount_threshold' })).toBe('policy_type');
+  expect(policyIssue('PATCH', { ...patch, rules: '{"threshold":101}' })).toBe('rules.threshold');
+});
+
+it('rejects malformed policy fields before contacting Studio', async () => {
+  const client = { _request: vi.fn() };
+  const invalid = [
+    ...['name', 'policy_type', 'rules'].map(key => ({ ...policy, [key]: undefined })),
+    ...[[], null, '[]', '"{}"', true, '{', '{"x":"' + 'a'.repeat(4000) + '"}'].map(rules => ({ ...policy, rules })),
+    { ...policy, active: true }, { ...policy, active: '1' }, { ...policy, agent_ids: [1] },
+    { ...policy, agent_ids: '[""]' }, { ...policy, policyType: policy.policy_type }, { ...policy, extra: 1 },
+  ];
+  for (const data of invalid) {
+    await expect(manage(client, parse(['policies', 'create', '--body', JSON.stringify(data)]), { progress() {} }))
+      .rejects.toMatchObject({ exit: 2 });
+  }
+  expect(client._request).not.toHaveBeenCalled();
+});
+
+it('requires the seven exact export fields, a future UTC instant and a literal HTTPS path', async () => {
+  const client = { _request: vi.fn() };
+  expect(validExportProposal(scope)).toBe(true);
+  const invalid = [
+    ...Object.keys(scope).filter(k => k !== 'destination_tenant_id').map(k => ({ [k]: undefined })),
+    { expires_at: null }, { expires_at: '2099-02-30T00:00:00Z' }, { expires_at: '2099-01-01T00:00:00+00:00' },
+    { expires_at: '2099-01-01T00:00:00.0001Z' }, { key_fingerprint: 'A'.repeat(64) }, { tool_name: '*' },
+    { data_classification: 'Unclassified' }, { credential_id: 123 }, { agent_id: 'bot..1' },
+    { destination_tenant_id: [] }, { destination_url: scope.destination },
+    ...['https://example.com', 'https://example.com:443/path', 'https://example.com/a/../b', 'https://bad_host/path',
+      'https://example.com/a//b', 'https://example.com/%2e', 'https://example.com/a?x'].map(destination => ({ destination })),
+  ];
+  for (const change of invalid) {
+    const body = { ...scope, ...change };
+    expect(validExportProposal(body), JSON.stringify(change)).toBe(false);
+    const cmd = parse(['policies', 'export-preapprovals', 'add', '--body', JSON.stringify(body)]);
+    await expect(manage(client, cmd, { progress() {} })).rejects.toMatchObject({ exit: 2 });
+  }
+  expect(client._request).not.toHaveBeenCalled();
+});
 
 describe('personal Studio confirmations', subprocessTestOptions(5), () => {
   let home, studio, shell;
@@ -42,6 +94,11 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
 
   it('sends the exact export fields or JSON body and returns one complete handoff even without --json', async () => {
     const fields = Object.entries(scope).flatMap(([key, value]) => ['--' + key.replaceAll('_', '-'), value]);
+    const missingExpiry = fields.slice(0, fields.indexOf('--expires-at'));
+    const rejected = await shell.run(['policies', 'export-preapprovals', 'add', ...missingExpiry]);
+    expect(rejected.code).toBe(2);
+    expect(rejected.stderr).toContain('--expires-at');
+    expect(studio.requests).toHaveLength(0);
     for (const [args, tty] of [[fields, false], [['--body', JSON.stringify(scope), '--no-wait'], true],
       [[...fields, '--no-input', '--json=status'], true]]) {
       const result = await shell.run(['policies', 'export-preapprovals', 'add', ...args], { tty });
@@ -49,7 +106,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       const info = JSON.parse(result.stdout);
       expect(info).toEqual({ status: 'needs_human', confirmation_id: expect.stringMatching(/^clc_[\w-]{22}$/),
         confirm_url: studio.url + '/cli/confirm#code=' + info.confirm_url.split('#code=')[1],
-        expires_in: 600, summary: 'Review export.add in org_mock' });
+        expires_in: 600, summary: 'Review export_preapproval.create in org_mock' });
       expect(info.confirm_url.split('#code=')[1]).toMatch(/^[\w-]{43}$/);
       expect(studio.requests.at(-1)).toMatchObject({ path: '/api/policies/export-preapprovals', method: 'POST',
         personal: true, org: 'org_mock', project: false });
@@ -60,8 +117,31 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     expect(studio.scopes).toHaveLength(1);
   });
 
+  it('sends JSON text exactly once for policy flags, structured bodies and pre-encoded bodies', async () => {
+    const full = { ...policy, active: 0, agent_ids: '["bot"]' };
+    const edit = { id: 'pol_1', rules: policy.rules, active: 1, agent_ids: '[]' };
+    const cases = [
+      ['create', ['--name', policy.name, '--policy-type', policy.policy_type, '--rules', policy.rules], policy],
+      ['create', ['--name', policy.name, '--policy-type', policy.policy_type, '--rules', policy.rules,
+        '--active', '0', '--agent-ids', '["bot"]', '--no-wait'], full],
+      ['create', ['--body', JSON.stringify(full)], full],
+      ['edit', [edit.id, '--active', '1', '--agent-ids', '[]', '--rules', policy.rules], edit],
+      ['edit', [edit.id, '--body', JSON.stringify({ rules: { threshold: 52 }, active: false, agent_ids: null })],
+        { id: edit.id, rules: policy.rules, active: false, agent_ids: null }],
+    ];
+    for (const [op, args, expected] of cases) {
+      const result = await shell.run(['policies', op, ...args]);
+      expect(result.code, result.stderr).toBe(5);
+      const request = studio.requests.at(-1);
+      expect(request).toMatchObject({ method: op === 'create' ? 'POST' : 'PATCH', path: '/api/policies' });
+      expect(request.body).toEqual(expected);
+      expect(JSON.parse(request.body.rules)).toEqual({ threshold: 52 });
+    }
+    expect(studio.requests).toHaveLength(cases.length);
+  });
+
   it('forwards policy shapes, binds the edit ID and lets Studio classify changes for the exact target', async () => {
-    const body = { name: 'Check amount', policy_type: 'risk_threshold', rules: { threshold: 40 } };
+    const body = { name: 'Check risk', policyType: 'risk_threshold', rules: { threshold: 40 }, agentIds: ['bot'] };
     expect((await shell.run(['policies', 'create', '--body', JSON.stringify(body)])).code).toBe(5);
     expect((await run('policies edit pol_1 --name test --rules {"threshold":70}')).code).toBe(5);
     await propose();
@@ -71,7 +151,8 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     expect(result.code, result.stderr).toBe(5);
     expect(JSON.parse(result.stdout).status).toBe('needs_human');
     expect(studio.requests).toMatchObject([
-      { path: '/api/policies', method: 'POST', body }, { path: '/api/policies', method: 'PATCH', body: { name: 'test', id: 'pol_1', rules: { threshold: 70 } } },
+      { path: '/api/policies', method: 'POST', body: { name: body.name, policy_type: body.policyType, rules: '{"threshold":40}', agent_ids: '["bot"]' } },
+      { path: '/api/policies', method: 'PATCH', body: { name: 'test', id: 'pol_1', rules: '{"threshold":70}' } },
       { path: '/api/policies', method: 'DELETE', hasBody: false },
       { path: '/api/runtimes/codex_hooks/posture', method: 'GET' },
       { path: '/api/runtimes/codex_hooks/posture', method: 'POST', revision: expect.any(String) },
@@ -90,7 +171,9 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
   });
 
   it('rejects invalid inputs and preserves route errors, auth and workspace exit codes', async () => {
-    for (const cmd of ['policies edit pol_1 --body {"id":"pol_2"}', 'policies create --body []',
+    for (const cmd of ['policies edit pol_1 --body {"id":"pol_2","active":0}', 'policies create --body []',
+      'policies edit pol_1 --policy-type risk_threshold', 'policies edit pol_1 --rules []', 'policies edit pol_1 --rules {',
+      'policies create --name Example --policy-type risk_threshold --rules null', 'policies edit pol_1 --active 2',
       'policies create --name Example --body {}', 'confirmations cancel ../execute', 'confirmations show clc_short',
       'policies export-preapprovals add --tool-name *', 'policies export-preapprovals add --destination http://example.com/x',
       'policies export-preapprovals add --body {"destination":"https://example.com/*"}',
@@ -98,13 +181,13 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       expect((await run(cmd)).code, cmd).toBe(2);
     }
     expect(studio.requests).toHaveLength(0);
-    const large = await shell.run(['policies', 'create', '--body', JSON.stringify({ name: 'x'.repeat(16384) }), '--json']);
-    expect([large.code, errorCode(large)]).toEqual([1, 'BODY_TOO_LARGE']);
-    studio.proposalError = 'POLICY_INVALID';
-    const bad = await run('policies create --body {} --json');
-    expect([bad.code, errorCode(bad)]).toEqual([1, 'POLICY_INVALID']);
+    const large = await shell.run(['policies', 'create', '--body', JSON.stringify({ ...policy,
+      rules: { threshold: 52, note: '字'.repeat(3500) }, agent_ids: Array(25).fill('字'.repeat(100)) }), '--json']);
+    expect([large.code, errorCode(large)]).toEqual([1, 'REQUEST_TOO_LARGE']);
+    const bad = await run('policies edit pol_1 --rules {"threshold":101} --json');
+    expect([bad.code, errorCode(bad)]).toEqual([1, 'POLICY_INVALID_FIELD']);
     studio.proposalError = 'POLICY_BLOCKED';
-    const blocked = await run('policies create --body {} --json');
+    const blocked = await run('policies create --body ' + JSON.stringify(policy) + ' --json');
     expect([blocked.code, errorCode(blocked)]).toEqual([6, 'POLICY_BLOCKED']);
     expect(studio.confirmations.size).toBe(0);
     expect((await run('confirmations list -w org_missing')).code).toBe(4);

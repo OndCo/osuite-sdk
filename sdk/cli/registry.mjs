@@ -32,18 +32,22 @@ const agent = value('agent', 'Filter by agent ID.');
 const evaluator = value('evaluator', 'Studio evaluator ID.');
 const noWait = bool('no-wait', 'Return the Studio link and exit 5 without waiting for a person.');
 const body = value('body', 'Supply the Studio request as a JSON object instead of individual fields.');
-const policy = [body, value('name', 'Policy name.'), value('policy-type', 'Policy type.'), value('rules', 'Rules as a JSON object.')];
+const policy = [body, value('name', 'Policy name (up to 256 characters).'),
+  value('rules', 'Rules as a JSON object. The CLI sends JSON text to Studio.'),
+  number('active', 'Use 1 to enable or 0 to disable.'),
+  value('agent-ids', 'JSON array of agent IDs. Use [] for all agents.')];
 const exportFields = [
   value('destination', 'Explicit HTTPS destination URL including a path.'),
   value('tool-name', 'Exact tool_name.'), value('data-classification', 'Exact data_classification.'),
   value('agent-id', 'Exact agent_id.'), value('credential-id', 'Exact credential_id.'),
-  value('key-fingerprint', '64-hex key_fingerprint.'), value('destination-tenant-id', 'Optional destination_tenant_id.'),
-  value('expires-at', 'Optional future UTC expires_at, e.g. 2030-01-01T00:00:00Z.'),
+  value('key-fingerprint', '64 lowercase hex characters for key_fingerprint.'), value('destination-tenant-id', 'Optional destination_tenant_id.'),
+  value('expires-at', 'Required future UTC expires_at, e.g. 2030-01-01T00:00:00Z.'),
 ];
 export const confirmable = new Set(['policies create', 'policies edit', 'policies delete',
   'policies export-preapprovals add', 'keys create', 'runtimes posture set']);
 const flags = {
-  'policies create': policy, 'policies edit': policy,
+  'policies create': [...policy, value('policy-type', 'Required policy type.')],
+  'policies edit': [...policy, value('policy-type', 'Optional check against the existing type. The type cannot change.')],
   'policies export-preapprovals add': [body, ...exportFields],
   'keys create': [body, value('label', 'Key label.'), value('role', 'Key role.')],
   'policies export-preapprovals revoke': [number('version', 'Expected version. Omit to read the active version.')],
@@ -103,7 +107,7 @@ const examples = {
   'policies create': `policies create --name Review --policy-type risk_threshold --rules '{"threshold":70}'`,
   'policies edit': `policies edit pol_123 --body '{"name":"Review"}'`, 'policies delete': 'policies delete pol_123',
   'keys create': 'keys create --label reporting --role member',
-  'policies export-preapprovals add': 'policies export-preapprovals add --destination https://example.com/invoices --tool-name export --data-classification internal --agent-id agent_123 --credential-id key_123 --key-fingerprint "$FINGERPRINT"',
+  'policies export-preapprovals add': 'policies export-preapprovals add --destination https://example.com/invoices --tool-name export --data-classification internal --agent-id agent_123 --credential-id key_123 --key-fingerprint "$FINGERPRINT" --expires-at 2030-01-01T00:00:00Z',
   'confirmations show': 'confirmations show "$ID"', 'confirmations wait': 'confirmations wait "$ID"',
   'confirmations cancel': 'confirmations cancel "$ID"',
   'policies export-preapprovals revoke': 'policies export-preapprovals revoke exp_123 --version 1',
@@ -222,14 +226,16 @@ add('policies test', 'Run Studio tests against active policies. Studio records t
 add('policies preview-amount', 'Preview amount rules in Studio or inspect local SDK bindings.',
   '--tool NAME --amount MINOR --currency ISO [--signed] [--system S] [--kind effect|record] [--local FILE]');
 add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
-add('policies create', 'Propose a new policy for confirmation in Studio.', '[--body JSON] [--no-wait]');
-add('policies edit', 'Propose changes to a policy for confirmation in Studio.', '<id> [--body JSON] [--no-wait]');
+add('policies create', 'Propose a new policy for confirmation in Studio.',
+  '(--name NAME --policy-type TYPE --rules JSON [--active 0|1] [--agent-ids JSON] | --body JSON) [--no-wait]');
+add('policies edit', 'Change at least one of name, rules, active or agent IDs in Studio.',
+  '<id> ([--name NAME] [--rules JSON] [--active 0|1] [--agent-ids JSON] [--policy-type TYPE] | --body JSON) [--no-wait]');
 add('policies delete', 'Propose deleting a policy in Studio.', '<id> [--no-wait]');
 add('policies export-preapprovals', 'Manage exact export scopes.', '<command>');
 add('policies export-preapprovals list', 'List export scopes and versions as owner or admin.');
 add('policies export-preapprovals revoke', 'Revoke one active export scope.', '<id> [--version N]');
 add('policies export-preapprovals add', 'Propose one exact export scope in Studio. No wildcards.',
-  '--destination URL --tool-name NAME --data-classification CLASS --agent-id ID --credential-id ID --key-fingerprint HEX [--destination-tenant-id ID] [--expires-at UTC] | --body JSON');
+  '(--destination URL --tool-name NAME --data-classification CLASS --agent-id ID --credential-id ID --key-fingerprint HEX --expires-at UTC [--destination-tenant-id ID] | --body JSON) [--no-wait]');
 add('agents', 'Inspect workspace agents.', '<command>');
 add('agents list', 'List workspace agents.');
 add('agents show', 'Inspect an agent.', '<id>');
