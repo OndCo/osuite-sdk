@@ -34,7 +34,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     expect(login.code, login.stderr).toBe(0);
     expect((await run('workspace use org_mock')).code).toBe(0);
     studio.requests.length = 0;
-  });
+  }, subprocessTestOptions(2).timeout);
   afterEach(async () => {
     await studio.close();
     fs.rmSync(home, { recursive: true, force: true });
@@ -103,6 +103,9 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     studio.proposalError = 'POLICY_INVALID';
     const bad = await run('policies create --body {} --json');
     expect([bad.code, errorCode(bad)]).toEqual([1, 'POLICY_INVALID']);
+    studio.proposalError = 'POLICY_BLOCKED';
+    const blocked = await run('policies create --body {} --json');
+    expect([blocked.code, errorCode(blocked)]).toEqual([6, 'POLICY_BLOCKED']);
     expect(studio.confirmations.size).toBe(0);
     expect((await run('confirmations list -w org_missing')).code).toBe(4);
     studio.revoked = true;
@@ -179,6 +182,15 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       const location = path.join(home, file);
       if (fs.statSync(location).isFile()) expect(fs.readFileSync(location, 'utf8')).not.toContain(secret);
     }
+  });
+
+  it('keeps browser instructions off stdout for key creation without waiting', async () => {
+    const result = await run('keys create --body {"label":"reports"} --no-wait', { tty: true });
+    expect(result.code).toBe(5);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'needs_human', summary: 'Review key.create in org_mock' });
+    expect(result.stderr).toContain('browser only');
+    expect(shell.opened).toEqual([]);
+    expect(studio.requests).toMatchObject([{ method: 'POST', path: '/api/keys', body: { label: 'reports' } }]);
   });
 
   it('resumes explicitly in a pipe and returns route failures, declines, cancellation and expiry as exit 1', async () => {

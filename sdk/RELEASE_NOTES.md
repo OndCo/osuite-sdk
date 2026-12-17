@@ -1,3 +1,18 @@
+# SDK 2.26.0 release candidate
+
+## Studio confirmations
+
+- With personal sign-in and confirmations enabled in Studio, propose policy creation, edits and deletion, add exact export pre-approvals, create API keys and request runtime posture changes. Studio still applies eligible tightening changes directly. Use individual export fields or `--body` with a JSON object. Wildcards are forbidden.
+- Review each proposal in the same Studio account and workspace and confirm with your passkey. The CLI checks the Studio origin, path and link fragment before displaying or opening a handoff. Use `--no-browser` to open it yourself. A new key's secret appears once in that browser only.
+- In a terminal, the CLI waits for the result and reports the affected resource ID when available. Ctrl-C exits 130 without cancelling. Use `osuite confirmations list`, `show ID`, `wait ID` or `cancel ID` to manage your proposals. Proposals expire after ten minutes.
+- Without a terminal or with `--no-wait` or `--no-input`, proposals exit 5 and write one JSON object containing `status`, `confirmation_id`, `confirm_url`, `expires_in` and `summary`. When confirmations are disabled, the existing Studio link handoff and exit 5 still apply.
+
+## Approval reviews
+
+`osuite approvals approve ID` and `osuite approve ID` now wait for the existing review in a connected terminal. An allowed review exits 0. Denial or expiry exits 1. The CLI only reads status and never votes. For the previous link-only behaviour, use `--no-wait`. In JSON mode, that handoff includes `review_url` and exits 5.
+
+This release adds no runtime dependencies.
+
 # SDK 2.25.0 release candidate
 
 ## Behaviour changes
