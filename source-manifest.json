@@ -368,9 +368,9 @@
     {
       "path": "package-lock.json",
       "source": "scripts/sdk-release/template/package-lock.json",
-      "size": 53252,
+      "size": 54682,
       "mode": 420,
-      "sha256": "adcab84e31a72d6aa6422064a281bcd181f3fcb8f7c407f33d548968f52a20a9"
+      "sha256": "d54cc5322c653c05db1a213444d373b528305303ee912a0921246810369733b7"
     },
     {
       "path": "package.json",
