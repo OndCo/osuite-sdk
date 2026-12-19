@@ -532,3 +532,28 @@ test('an unsupported mandatory assumption-capture posture is refused rather than
   await assert.rejects(f.tools.run('append-1', params(), f.write), { code: 'CURRENT_AUTHORITY_UNAVAILABLE' });
   assert.equal(f.counts.writes, 0); assert.equal(f.counts.actionPosts, 0);
 });
+
+test('explicit review requires a matching Studio refusal and never consumes the held operation on changed input', async t => {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  await assert.rejects(f.tools.run('review', params(), f.write), { code: 'AWAITING_APPROVAL' });
+  f.approve();
+  const [id] = f.actions.keys();
+  const changed = params();
+  changed.arguments.amount++;
+  const options = { reviewActionId: id };
+  const wrong = { reviewActionId: 'act_' + '0'.repeat(64) };
+  await assert.rejects(f.tools.run('review', changed, f.write, wrong), { code: 'CONFLICT' });
+  await assert.rejects(f.tools.run('review', changed, f.write, options), { code: 'CONFLICT' });
+  f.control.sendGuard = (res, body) => {
+    assert.equal(body.review_action_id, id);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ decision: 'block', code: 'BINDING_MISMATCH', review_action_id: id }));
+  };
+  await assert.rejects(f.tools.run('review', changed, f.write, options), { code: 'BINDING_MISMATCH' });
+  assert.equal(f.counts.actionPosts, 1);
+  assert.equal(f.counts.writes, 0);
+  f.control.sendGuard = null;
+  await f.tools.run('review', params(), f.write, options);
+  assert.equal(f.counts.writes, 1);
+});

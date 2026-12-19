@@ -19,7 +19,7 @@ const terminalCodes = Object.freeze({ denied: 'POLICY_DENIED', expired: 'APPROVA
 function runOptions(options, allowActionReadback = false) {
   if (!options || typeof options !== 'object' || types.isProxy(options)) reject('INVALID_OPTIONS');
   const descriptors = Object.getOwnPropertyDescriptors(options);
-  const allowed = allowActionReadback ? ['waitMs', 'signal', 'requireActionReadback'] : ['waitMs', 'signal'];
+  const allowed = allowActionReadback ? ['waitMs', 'signal', 'requireActionReadback', 'reviewActionId'] : ['waitMs', 'signal'];
   if (Reflect.ownKeys(descriptors).some(key => !allowed.includes(key)
       || !Object.hasOwn(descriptors[key], 'value') || !descriptors[key].enumerable)) reject('INVALID_OPTIONS');
   const waitMs = descriptors.waitMs?.value ?? 0, signal = descriptors.signal?.value;
@@ -30,7 +30,9 @@ function runOptions(options, allowActionReadback = false) {
     try { return Reflect.apply(signalAborted, signal, []); } catch { reject('INVALID_OPTIONS'); }
   };
   aborted();
-  return { waitMs, signal, aborted, requireActionReadback };
+  const reviewActionId = descriptors.reviewActionId?.value;
+  if (descriptors.reviewActionId && (typeof reviewActionId !== 'string' || !/^act_[0-9a-f]{64}$/.test(reviewActionId))) reject('INVALID_OPTIONS');
+  return { waitMs, signal, aborted, requireActionReadback, reviewActionId };
 }
 
 function checkedConfig(input) {
@@ -336,6 +338,16 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         if (typeof execute !== 'function' || types.isProxy(execute)) reject('INVALID_EXECUTOR');
         const settings = runOptions(options, true);
         if (settings.aborted()) reject('ABORTED');
+        if (settings.reviewActionId) {
+          const held = journal.get(invocation.record.scope, operationId);
+          if (!held || held.state !== 'held' || held.actionId !== settings.reviewActionId
+              || held.actionId !== invocation.record.actionId) reject('CONFLICT');
+          if (held.inputDigest !== invocation.record.inputDigest || held.bindingDigest !== invocation.record.bindingDigest) {
+            // A diagnostic Guard read cannot claim the journal, redeem or execute.
+            const mismatch = await authority.checkReview(await bindDelegation(invocation), settings);
+            reject(mismatch ? 'BINDING_MISMATCH' : 'CONFLICT', status(held));
+          }
+        }
         return perform(await bindDelegation(invocation), execute, settings);
       });
     },

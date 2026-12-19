@@ -137,6 +137,15 @@ the mapping, not that the mapping is semantically complete. Studio still owns
 the allow/hold/deny decision. Do not put secrets in `input_summary`: that bounded
 description is sent to Studio even though full native arguments stay local.
 
+### Explicit redemption
+
+Pass `reviewActionId` in the fourth argument of `run` to name a held Studio
+action from the same journal and operation. Changed input or binding triggers
+a signed Guard check only. A live grant for different terms returns
+`BINDING_MISMATCH`. Unconfirmed conflicts remain `CONFLICT`. Neither authorizes
+a callback. The check sends the new mapped description to Studio. Omit this
+option for the original local conflict behavior.
+
 ### Follow one pending action through review
 
 This example uses the saved job above, a configured `tools` instance and an

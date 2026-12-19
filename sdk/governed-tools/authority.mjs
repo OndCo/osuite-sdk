@@ -241,5 +241,17 @@ export function createStudioAuthority(config, journalPath) {
     return response.ok && response.body.action_id === record.actionId ? response.body : null;
   }
 
-  return { admit, read, report, closeOwnerOutcome };
+  async function checkReview({ context, record, marker }, { aborted, signal }) {
+    const { api, effective } = await current(aborted);
+    const evidence = signNativeRuntimeCall(effective, { ...record, operationDigest: sha256(record.operationId),
+      principalTarget: marker.principal_delegation });
+    const response = await api.request('POST', '/api/guard', {
+      ...context, review_action_id: record.actionId, native_runtime_evidence: evidence,
+    }, { timeoutMs: guardTimeoutMs, signal });
+    if (aborted()) reject('ABORTED');
+    return response.ok && response.body?.decision === 'block' && response.body.code === 'BINDING_MISMATCH'
+      && response.body.review_action_id === record.actionId;
+  }
+
+  return { admit, read, report, closeOwnerOutcome, checkReview };
 }
