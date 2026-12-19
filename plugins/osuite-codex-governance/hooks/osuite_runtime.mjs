@@ -1662,6 +1662,9 @@ async function admitAction(context, {
     const observeOnly = Boolean(config.mode === "observe" && !rollout.binding && proposal.hook_observation && requestedDecision === "warn" && guard.body.observe_only === true && guard.body.authorized === false && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === "warn");
     return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
   }
+  if (rememberOperation && requestedDecision === "block" && guard.body.code === "BINDING_MISMATCH" && /^hact_[a-f0-9]{64}$/.test(guard.body.review_action_id || "")) {
+    return closed("BINDING_MISMATCH", { actionId: guard.body.review_action_id, response: guard.body });
+  }
   const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
   if (operationId && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: "v1" } : {};
