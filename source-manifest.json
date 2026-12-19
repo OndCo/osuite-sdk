@@ -207,9 +207,9 @@
     {
       "path": "__tests__/unit/runtime-node-hook-governance.test.js",
       "source": "__tests__/unit/runtime-node-hook-governance.test.js",
-      "size": 7934,
+      "size": 8738,
       "mode": 420,
-      "sha256": "a7a763ef6249c052e2b1f5f88224ca2087bf4d7d437cfb4dd56f388d510deede"
+      "sha256": "c97306c98282ed7ba3170ec8334f0dec22e548781c491d017618be03c748e052"
     },
     {
       "path": "__tests__/unit/runtime-node-hook.test.js",
@@ -445,9 +445,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 145309,
+      "size": 145410,
       "mode": 420,
-      "sha256": "01b0e483d1ebddc07cff85d06eba7a46fe23c32257c00e6ed552ddf1563f0d06"
+      "sha256": "d09cf422e280f14c23ead73d3077f82a2b98a741023b273cfa015cf03b6cd381"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -599,9 +599,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 16479,
+      "size": 16646,
       "mode": 420,
-      "sha256": "c45af9d8fe39515dfc6c49194ebb2c67450fb93b60f714afe372557ebc15f94c"
+      "sha256": "947253889a882e22ae16c85073ef24b8bf2f7a92472dce99da2b954d732fc747"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -1355,9 +1355,9 @@
     {
       "path": "sdk/runtime/context.mjs",
       "source": "sdk/runtime/context.mjs",
-      "size": 10964,
+      "size": 11206,
       "mode": 420,
-      "sha256": "fcecc624e1bcd396882a3c3bace2fa2aa3a239ef2962f2fe70dbe7e04f525be4"
+      "sha256": "6b567c900c5a750ceb7b24721443ed568971b3635e87ee62c1619972f184ed15"
     },
     {
       "path": "sdk/runtime/credentials.mjs",
@@ -1390,9 +1390,9 @@
     {
       "path": "sdk/runtime/hook.mjs",
       "source": "sdk/runtime/hook.mjs",
-      "size": 20561,
+      "size": 20431,
       "mode": 420,
-      "sha256": "3608db6d6c5ab914b40e79386033f02e1b9b9f0e8e19954c1a99858804b4ed88"
+      "sha256": "5f4d2cad6a492cd54cd1bc62f49de32f377e0a899f9e5fb747afe9eb868303be"
     },
     {
       "path": "sdk/runtime/mcp.mjs",

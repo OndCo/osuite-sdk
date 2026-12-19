@@ -1350,10 +1350,13 @@ var contentSummary = (value) => {
 };
 function summarizeToolInput(input, capture = "summary") {
   if (capture === "full") return input;
+  return summarizeFields(input);
+}
+function summarizeFields(input, redactEdits = true) {
   if (!isObject(input)) return contentSummary(input);
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [
     key,
-    key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
+    key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
   ]));
 }
 function deriveToolUseId(data) {
@@ -1479,7 +1482,7 @@ function buildActionContext(data, config) {
     }
   } else {
     mapped = genericContext(tool2, input, config.captureToolInput);
-    goal = `${tool2}: ${canonicalJson(summarizeToolInput(input)).slice(0, 120)}`;
+    goal = `${tool2}: ${canonicalJson(summarizeFields(input, config.captureToolInput !== "full")).slice(0, 120)}`;
   }
   if (goal.length > 2e3) throw new Error("Tool evidence exceeds declared_goal schema; not truncated");
   const { summary, reversible, ...fields } = mapped;
@@ -2057,7 +2060,7 @@ async function runHook(data, localConfig, dependencies = {}) {
   const pre = event === "PreToolUse";
   try {
     if (!isObject(data)) return deny("Invalid hook input. No execution was authorized.");
-    const initialContext = pre ? buildActionContext(data, { ...localConfig, captureToolInput: "summary" }) : null;
+    const initialContext = pre ? buildActionContext(data, localConfig) : null;
     const store = dependencies.store || createStateStore(localConfig);
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;

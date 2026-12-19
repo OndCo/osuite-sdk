@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { describe, expect, it } from 'vitest';
+import { loadRuntimeConfig } from '../../sdk/runtime/config.mjs';
 import { runHook } from '../../sdk/runtime/hook.mjs';
 import { POSTURE_SCHEMA } from '../../sdk/runtime/posture.mjs';
 import { sha256, toolInputDigest } from '../../sdk/runtime/protocol.mjs';
@@ -12,7 +13,7 @@ const matches = ['other', 'builtin:governance_config_change'];
 const ok = body => ({ ok: true, status: 200, body });
 
 async function invoke(input, { state = new Map(), mode = 'enforce', failure = 'allow', guard = { decision: 'allow' },
-  signed = false, held } = {}) {
+  signed = false, held, env = {} } = {}) {
   const now = Date.now();
   const requests = [];
   const store = {
@@ -41,7 +42,7 @@ async function invoke(input, { state = new Map(), mode = 'enforce', failure = 'a
     return ok({ ok: true });
   } };
   const result = await runHook({ session_id: session, tool_use_id: 'tool', ...input }, {
-    ...config, mode, captureToolInput: 'full', privateKeyBase64: signed ? 'fixture' : undefined,
+    ...loadRuntimeConfig({ host: config.host, env }), ...config, mode, privateKeyBase64: signed ? 'fixture' : undefined,
   }, { store, api, now: () => now });
   return { result, state, requests, bodyAt: path => requests.find(r => r.path === path)?.body };
 }
@@ -58,36 +59,55 @@ describe('Node hook governance evidence', () => {
     }
   });
 
-  it('forwards only allowed inputs, retaining false flags and the digest of the original edits even with full capture configured', async () => {
-    const allowed = { command: 'pwd', path: 'a', file_path: 'b', notebook_path: 'c', glob: '*.js', pattern: 'word',
-      run_in_background: false, dangerouslyDisableSandbox: false, working_directory: 'd', workdir: 'e', cwd: 'f' };
-    const tool_input = { ...allowed, content: 'PRIVATE-body', old_string: 'PRIVATE-old', new_string: 'PRIVATE-new',
-      edits: [{ new_string: 'PRIVATE-edit' }], patch: 'PRIVATE-patch', extra: 'unrelated' };
-    const { bodyAt, requests } = await invoke({ tool_name: 'MultiEdit', tool_input, cwd: '/workspace' });
-    for (const path of ['/api/guard', '/api/actions']) {
-      expect(bodyAt(path).tool_input).toEqual(allowed);
-      expect(bodyAt(path).cwd).toBe('/workspace');
-      expect(bodyAt(path).tool_input_digest).toBe(toolInputDigest('MultiEdit', tool_input));
+  describe.each([
+    ['default', {}],
+    ['full', { OSUITE_CAPTURE_TOOL_INPUT: 'full' }],
+  ])('%s input capture', (mode, env) => {
+    async function checkInput(tool_name, tool_input, forwarded) {
+      const { bodyAt, requests } = await invoke({ tool_name, tool_input, cwd: '/workspace' }, { env });
+      for (const path of ['/api/guard', '/api/actions']) {
+        const body = bodyAt(path);
+        expect(body.tool_input).toEqual(forwarded);
+        expect(body.cwd).toBe('/workspace');
+        expect(body.tool_input_digest).toBe(toolInputDigest(tool_name, tool_input));
+        const summary = JSON.parse(body.input_summary).tool_input_summary;
+        if (mode === 'full') expect(summary).toEqual(tool_input);
+        else expect(summary).toBeDefined();
+      }
+      if (mode === 'default') expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
+      return bodyAt('/api/guard');
     }
-    expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
-  });
 
-  it('keeps nested bodies and string edits out of the request', async () => {
-    const { bodyAt, requests } = await invoke({ tool_name: 'Edit',
-      tool_input: { path: 'a', pattern: { content: 'PRIVATE-text' }, edits: 'PRIVATE-edit' } });
-    expect(bodyAt('/api/guard').tool_input).toEqual({ path: 'a' });
-    expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
-  });
+    it('forwards only allowed fields and retains false flags', async () => {
+      const allowed = { command: 'pwd', path: 'a', file_path: 'b', notebook_path: 'c', glob: '*.js', pattern: 'word',
+        run_in_background: false, dangerouslyDisableSandbox: false, working_directory: 'd', workdir: 'e', cwd: 'f' };
+      await checkInput('MultiEdit', { ...allowed, content: 'PRIVATE-body', old_string: 'PRIVATE-old', new_string: 'PRIVATE-new',
+        edits: [{ new_string: 'PRIVATE-edit' }], patch: 'PRIVATE-patch', extra: 'unrelated' }, allowed);
+    });
 
-  it.each(['raw', 'input', 'patch', 'diff', 'command'])('forwards only apply_patch targets from %s', async key => {
-    const lines = ['*** Add File: a', '*** Update File: b', '*** Move to: c', '*** Delete File: d'];
-    const patch = ['*** Begin Patch', lines[0], '+PRIVATE-text', lines[1], lines[2], '@@', '-PRIVATE-old',
-      '+*** Add File: PRIVATE-fake', lines[3], '*** End Patch'].join('\r\n');
-    const tool_input = key === 'raw' ? patch : { [key]: patch, path: 'unrelated' };
-    const { bodyAt, requests } = await invoke({ tool_name: 'apply_patch', tool_input });
-    expect(bodyAt('/api/guard').tool_input).toEqual({ patch: lines.join('\n') });
-    expect(bodyAt('/api/actions').tool_input).toEqual({ patch: lines.join('\n') });
-    expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
+    it('excludes file contents from forwarded Write input', async () => {
+      const body = await checkInput('Write', { file_path: 'a', content: 'PRIVATE-body' }, { file_path: 'a' });
+      if (mode === 'default') expect(JSON.parse(body.input_summary).tool_input_summary).toEqual({
+        file_path: 'a', content: { length: 12, sha256: sha256('PRIVATE-body') },
+      });
+    });
+
+    it('excludes nested bodies and string edits from forwarded input', async () => {
+      await checkInput('Edit', { path: 'a', pattern: { content: 'PRIVATE-text' }, edits: 'PRIVATE-edit' }, { path: 'a' });
+    });
+
+    it('preserves the original generic tool goal in full mode', async () => {
+      const body = await checkInput('custom_tool', { edits: 'PRIVATE-edit' }, {});
+      if (mode === 'full') expect(body.declared_goal).toBe('custom_tool: {"edits":"PRIVATE-edit"}');
+    });
+
+    it.each(['raw', 'input', 'patch', 'diff', 'command'])('forwards only apply_patch targets from %s', async key => {
+      const lines = ['*** Add File: a', '*** Update File: b', '*** Move to: c', '*** Delete File: d'];
+      const patch = ['*** Begin Patch', lines[0], '+PRIVATE-text', lines[1], lines[2], '@@', '-PRIVATE-old',
+        '+*** Add File: PRIVATE-fake', lines[3], '*** End Patch'].join('\r\n');
+      const tool_input = key === 'raw' ? patch : { [key]: patch, path: 'unrelated' };
+      await checkInput('apply_patch', tool_input, { patch: lines.join('\n') });
+    });
   });
 
   it.each(['require_approval', 'block'])('enforces a governance config %s in signed observe mode', async decision => {

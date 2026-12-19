@@ -149,8 +149,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
   try {
     if (!isObject(data)) return deny('Invalid hook input. No execution was authorized.');
     // Validate before networking, including exact digest and schema bounds.
-    // Keep the exact input digest, but never copy file bodies into the hook's input_summary.
-    const initialContext = pre ? buildActionContext(data, { ...localConfig, captureToolInput: 'summary' }) : null;
+    const initialContext = pre ? buildActionContext(data, localConfig) : null;
     const store = dependencies.store || createStateStore(localConfig);
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;

@@ -9,10 +9,14 @@ const contentSummary = value => { const raw = typeof value === 'string' ? value 
 
 export function summarizeToolInput(input, capture = 'summary') {
   if (capture === 'full') return input;
+  return summarizeFields(input);
+}
+
+function summarizeFields(input, redactEdits = true) {
   if (!isObject(input)) return contentSummary(input);
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [key,
     key === 'edits' && Array.isArray(value) ? { count: value.length, ...contentSummary(value) }
-      : contentKeys.has(key) || key === 'edits' ? contentSummary(value)
+      : contentKeys.has(key) || (redactEdits && key === 'edits') ? contentSummary(value)
       : typeof value === 'string' ? value.length <= 500 ? value : { ...contentSummary(value) }
         : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
 }
@@ -110,7 +114,8 @@ export function buildActionContext(data, config) {
     if (tool === 'apply_patch') { mapped.action_type = 'review'; mapped.risk_score = 40; mapped.summary.classification_status = 'incomplete'; }
   } else {
     mapped = genericContext(tool, input, config.captureToolInput);
-    goal = `${tool}: ${canonicalJson(summarizeToolInput(input)).slice(0, 120)}`;
+    // Generic goals always summarize content fields. Keep legacy string edits only for full capture.
+    goal = `${tool}: ${canonicalJson(summarizeFields(input, config.captureToolInput !== 'full')).slice(0, 120)}`;
   }
   if (goal.length > 2000) throw new Error('Tool evidence exceeds declared_goal schema; not truncated');
   const { summary, reversible, ...fields } = mapped;

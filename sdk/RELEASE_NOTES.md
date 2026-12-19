@@ -7,7 +7,7 @@
 
 ## Node hooks
 
-Hooks now report their adapter version and Guard failure mode, and mark the end of each turn with `turn_stopped`. They forward only the tool input Studio needs for governance configuration holds and read-only observation. Patch input includes only target lines. File contents are never sent. Governance configuration changes require human review even in observe mode.
+Hooks now report their adapter version and Guard failure mode, and mark the end of each turn with `turn_stopped`. Guard's `tool_input` includes only the fields Studio needs for governance configuration holds and read-only observation. It never includes file contents and carries only target lines for patches. The separate `input_summary` omits file bodies by default. Setting `OSUITE_CAPTURE_TOOL_INPUT=full` preserves the original input there for auditing. Governance configuration changes require human review even in observe mode.
 
 This release adds no runtime dependencies.
 
