@@ -205,6 +205,13 @@
       "sha256": "0e68529e32dd194eb14809dd6ef06be9b3eec930904a287159a6eea427fca661"
     },
     {
+      "path": "__tests__/unit/runtime-node-hook-governance.test.js",
+      "source": "__tests__/unit/runtime-node-hook-governance.test.js",
+      "size": 7934,
+      "mode": 420,
+      "sha256": "a7a763ef6249c052e2b1f5f88224ca2087bf4d7d437cfb4dd56f388d510deede"
+    },
+    {
       "path": "__tests__/unit/runtime-node-hook.test.js",
       "source": "__tests__/unit/runtime-node-hook.test.js",
       "size": 20832,
@@ -438,9 +445,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 143581,
+      "size": 145309,
       "mode": 420,
-      "sha256": "7cb9a0ee08dbd26b0991cf705224f444ea89f2b168818d43da4a8cd6d37182ce"
+      "sha256": "01b0e483d1ebddc07cff85d06eba7a46fe23c32257c00e6ed552ddf1563f0d06"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -592,9 +599,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 16095,
+      "size": 16479,
       "mode": 420,
-      "sha256": "a2a9c58b57546e62f96aa247117a22c4186dde6318acb8d42dea303ceed8da80"
+      "sha256": "c45af9d8fe39515dfc6c49194ebb2c67450fb93b60f714afe372557ebc15f94c"
     },
     {
       "path": "sdk/action-contract.cjs",
@@ -1327,9 +1334,9 @@
     {
       "path": "sdk/runtime/admission.mjs",
       "source": "sdk/runtime/admission.mjs",
-      "size": 18572,
+      "size": 18719,
       "mode": 420,
-      "sha256": "70e32ebcb1bfe737a3eace96bdf7302fb76736ecab7c323ad939fb5da129901a"
+      "sha256": "3e4600c8349c8aaa932e249c94aae6db025056ca68b743da956a7dcb0bc47b95"
     },
     {
       "path": "sdk/runtime/coding-agent-facts.mjs",
@@ -1348,9 +1355,9 @@
     {
       "path": "sdk/runtime/context.mjs",
       "source": "sdk/runtime/context.mjs",
-      "size": 10799,
+      "size": 10964,
       "mode": 420,
-      "sha256": "1a8d33773a1bca03a77b939090c788a0d7d597732ff8ad6358c44415a2d796a9"
+      "sha256": "fcecc624e1bcd396882a3c3bace2fa2aa3a239ef2962f2fe70dbe7e04f525be4"
     },
     {
       "path": "sdk/runtime/credentials.mjs",
@@ -1383,9 +1390,9 @@
     {
       "path": "sdk/runtime/hook.mjs",
       "source": "sdk/runtime/hook.mjs",
-      "size": 19003,
+      "size": 20561,
       "mode": 420,
-      "sha256": "9135258897122dafceb05806f8d497c7eb1070d67c6f1629ec7f8291dc24947d"
+      "sha256": "3608db6d6c5ab914b40e79386033f02e1b9b9f0e8e19954c1a99858804b4ed88"
     },
     {
       "path": "sdk/runtime/mcp.mjs",

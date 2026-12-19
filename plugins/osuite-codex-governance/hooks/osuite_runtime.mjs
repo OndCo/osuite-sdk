@@ -2,6 +2,7 @@
 
 // sdk/runtime/hook.mjs
 import { randomUUID as randomUUID3 } from "node:crypto";
+import { homedir } from "node:os";
 
 // sdk/runtime/protocol.mjs
 import { createHash, createPrivateKey, sign } from "node:crypto";
@@ -1352,7 +1353,7 @@ function summarizeToolInput(input, capture = "summary") {
   if (!isObject(input)) return contentSummary(input);
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [
     key,
-    contentKeys.has(key) ? contentSummary(value) : key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
+    key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
   ]));
 }
 function deriveToolUseId(data) {
@@ -1469,7 +1470,8 @@ function buildActionContext(data, config) {
     goal = `${tool2}: ${file}`;
     const lower = String(file).toLowerCase();
     const type = /\.env|secret|credential|private_key|id_rsa/.test(lower) ? ["security", 85, true] : /migration|schema|seed/.test(lower) ? ["migrate", 70, false] : /deploy|infra|terraform|kubernetes|k8s/.test(lower) ? ["deploy", 75, true] : /auth|login|oauth|jwt|token|password/.test(lower) ? ["security", 75, true] : ["other", 15, true];
-    mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ["filesystem"], summary: { tool_input_summary: summarizeToolInput(input, config.captureToolInput) } };
+    const toolInputSummary = tool2 === "apply_patch" && config.captureToolInput !== "full" ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
+    mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ["filesystem"], summary: { tool_input_summary: toolInputSummary } };
     if (tool2 === "apply_patch") {
       mapped.action_type = "review";
       mapped.risk_score = 40;
@@ -1650,6 +1652,12 @@ async function admitAction(context, {
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed("rule_rollout_binding_invalid");
+  const mandatoryReview = guard.body.matched_policies?.includes("builtin:governance_config_change");
+  const canObserve = !mandatoryReview && config.mode === "observe" && !rollout.binding;
+  if (mandatoryReview) {
+    context = { ...context };
+    delete context.hook_observation;
+  }
   if ([
     "AGENT_IDENTITY_REVOKED",
     "AGENT_IDENTITY_UNKNOWN",
@@ -1659,7 +1667,7 @@ async function admitAction(context, {
     "SIGNATURE_REQUIRED"
   ].includes(guard.body.code)) {
     const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
-    const observeOnly = Boolean(config.mode === "observe" && !rollout.binding && proposal.hook_observation && requestedDecision === "warn" && guard.body.observe_only === true && guard.body.authorized === false && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === "warn");
+    const observeOnly = Boolean(canObserve && proposal.hook_observation && requestedDecision === "warn" && guard.body.observe_only === true && guard.body.authorized === false && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === "warn");
     return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
   }
   if (rememberOperation && requestedDecision === "block" && guard.body.code === "BINDING_MISMATCH" && /^hact_[a-f0-9]{64}$/.test(guard.body.review_action_id || "")) {
@@ -1675,7 +1683,7 @@ async function admitAction(context, {
   });
   const create = (fields) => api.request("POST", "/api/actions", { ...context, ...binding, ...fields });
   if (context.hook_observation) {
-    if (!operationId || config.mode !== "observe" || rollout.binding) return finish(closed("observation_posture_unconfirmed"));
+    if (!operationId || !canObserve) return finish(closed("observation_posture_unconfirmed"));
     const observed = await create({ status: "running" });
     const action = observed.body?.action;
     if (!observed.ok || action?.status !== "running" || action.timestamp_end != null || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision || !matchesAction(observed.body, context, { actionId: operationId })) {
@@ -1691,7 +1699,7 @@ async function admitAction(context, {
     });
   }
   if (requestedDecision === "block") {
-    const observeOnly = config.mode === "observe" && !rollout.binding;
+    const observeOnly = canObserve;
     let actionId = null;
     if (observeOnly || operationId) {
       const recorded = await create(operationId ? { status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" } : { status: "blocked" });
@@ -1717,7 +1725,7 @@ async function admitAction(context, {
   let result3 = finish(actionAdmission(created.body, requestedDecision, context));
   if (result3.authorized) return await beforeRelease(result3.response) ? result3 : finish(closed("action_evidence_changed", { actionId: result3.actionId }));
   if (result3.decision !== "require_approval") return result3;
-  if (config.mode === "observe" && !rollout.binding) return { ...result3, observeOnly: true };
+  if (canObserve) return { ...result3, observeOnly: true };
   const expected = { actionId: result3.actionId, fingerprint: cavaFingerprint(created.body) };
   const waitMs = Math.max(0, Math.min(config.approvalWaitMs ?? 3e4, 6e5));
   const deadline = now() + waitMs;
@@ -1867,6 +1875,31 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
 }
 
 // sdk/runtime/hook.mjs
+var ADAPTER_VERSION = "1.0.0";
+var TOOL_INPUT_FIELDS = [
+  "command",
+  "path",
+  "file_path",
+  "notebook_path",
+  "glob",
+  "pattern",
+  "run_in_background",
+  "dangerouslyDisableSandbox",
+  "working_directory",
+  "workdir",
+  "cwd"
+];
+function adapterMetadata(config) {
+  return { runtime_adapter_id: config.runtimeId, adapter_version: ADAPTER_VERSION, guard_failure_mode: config.guardFailureMode };
+}
+function guardToolInput({ tool_name, tool_input: input = {} }) {
+  if (tool_name === "apply_patch") {
+    const patch = [input, input?.patch, input?.input, input?.diff, input?.command].find((value) => typeof value === "string") || "";
+    return { patch: patch.split(/\r?\n/).filter((line) => /^\*\*\* (Add File|Update File|Delete File|Move to): /.test(line)).join("\n") };
+  }
+  if (!isObject(input)) return {};
+  return Object.fromEntries(TOOL_INPUT_FIELDS.filter((key) => Object.hasOwn(input, key) && ["string", "boolean"].includes(typeof input[key])).map((key) => [key, input[key]]));
+}
 var note = (message) => ({ exitCode: 0, stdout: message ? { systemMessage: `[OSuite] ${message}` } : {}, stderr: "" });
 var accessChanged = "Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.";
 function deny(message) {
@@ -1921,7 +1954,8 @@ async function openSession(api, config, data, store, now = Date.now()) {
   const sessionId = deriveSessionId(data, config);
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
-  const evidence = JSON.stringify(config.modeEvidence);
+  const metadata2 = { ...config.modeEvidence, implementation: "node", ...adapterMetadata(config) };
+  const evidence = JSON.stringify(metadata2);
   if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 18e5) return sessionId;
   const response = await api.request("POST", "/api/runtime-sessions", {
     runtime_session_id: sessionId,
@@ -1936,7 +1970,7 @@ async function openSession(api, config, data, store, now = Date.now()) {
     settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true,
     status: "active",
-    metadata: { ...config.modeEvidence, implementation: "node", runtime_adapter_id: config.runtimeId }
+    metadata: metadata2
   }, { timeoutMs: 1500 });
   if (response.ok && response.body?.runtime_session?.runtime_session_id === sessionId) {
     store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
@@ -2023,7 +2057,7 @@ async function runHook(data, localConfig, dependencies = {}) {
   const pre = event === "PreToolUse";
   try {
     if (!isObject(data)) return deny("Invalid hook input. No execution was authorized.");
-    const initialContext = pre ? buildActionContext(data, localConfig) : null;
+    const initialContext = pre ? buildActionContext(data, { ...localConfig, captureToolInput: "summary" }) : null;
     const store = dependencies.store || createStateStore(localConfig);
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
@@ -2053,6 +2087,9 @@ async function runHook(data, localConfig, dependencies = {}) {
     api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
     if (event === "Stop") {
       const stopped = await stopHook(data, config, api, store, fenceUnchanged);
+      if (stopped.stdout?.decision !== "block" && fenceUnchanged()) {
+        await emitRuntimeEvent(api, config, { runtime_session_id: deriveSessionId(data, config) }, "turn_stopped");
+      }
       return fenceUnchanged() ? stopped : note(accessChanged);
     }
     if (remote.blocked) return pre ? deny("POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.") : note("Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.");
@@ -2063,7 +2100,14 @@ async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, { runtime_session_id: session }, event === "SessionStart" ? "session_started" : "session_ended");
       return checkedNote(remote.available ? "" : "Observe mode is active without verified remote posture. This is not governance authorization.");
     }
-    const context = { ...initialContext, tool_name: data.tool_name };
+    const context = {
+      ...initialContext,
+      ...adapterMetadata(config),
+      tool_name: data.tool_name,
+      tool_input: guardToolInput(data),
+      cwd: data.cwd || process.cwd(),
+      home_dir: homedir()
+    };
     if (!remote.available) {
       rememberGap(store, "posture_unavailable", now());
       return checkedNote("Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.");

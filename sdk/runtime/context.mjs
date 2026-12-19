@@ -11,7 +11,8 @@ export function summarizeToolInput(input, capture = 'summary') {
   if (capture === 'full') return input;
   if (!isObject(input)) return contentSummary(input);
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [key,
-    contentKeys.has(key) ? contentSummary(value) : key === 'edits' && Array.isArray(value) ? { count: value.length, ...contentSummary(value) }
+    key === 'edits' && Array.isArray(value) ? { count: value.length, ...contentSummary(value) }
+      : contentKeys.has(key) || key === 'edits' ? contentSummary(value)
       : typeof value === 'string' ? value.length <= 500 ? value : { ...contentSummary(value) }
         : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
 }
@@ -103,7 +104,9 @@ export function buildActionContext(data, config) {
       : /migration|schema|seed/.test(lower) ? ['migrate', 70, false]
         : /deploy|infra|terraform|kubernetes|k8s/.test(lower) ? ['deploy', 75, true]
           : /auth|login|oauth|jwt|token|password/.test(lower) ? ['security', 75, true] : ['other', 15, true];
-    mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ['filesystem'], summary: { tool_input_summary: summarizeToolInput(input, config.captureToolInput) } };
+    const toolInputSummary = tool === 'apply_patch' && config.captureToolInput !== 'full'
+      ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
+    mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ['filesystem'], summary: { tool_input_summary: toolInputSummary } };
     if (tool === 'apply_patch') { mapped.action_type = 'review'; mapped.risk_score = 40; mapped.summary.classification_status = 'incomplete'; }
   } else {
     mapped = genericContext(tool, input, config.captureToolInput);

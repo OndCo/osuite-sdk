@@ -5,6 +5,10 @@
 - Governed tools accept `reviewActionId` in the fourth argument of `run` to name a held Studio action from the same journal and operation. If the input or binding changed after that review, the SDK runs a signed Guard check only. A live approval for different terms now returns `BINDING_MISMATCH` and the callback never runs. Unconfirmed conflicts remain `CONFLICT`. Omit the option to keep the original local conflict behaviour.
 - Runtime admission and the bundled Codex plugin runtime pass a confirmed `BINDING_MISMATCH` from Studio through with the review ID instead of reporting a generic block.
 
+## Node hooks
+
+Hooks now report their adapter version and Guard failure mode, and mark the end of each turn with `turn_stopped`. They forward only the tool input Studio needs for governance configuration holds and read-only observation. Patch input includes only target lines. File contents are never sent. Governance configuration changes require human review even in observe mode.
+
 This release adds no runtime dependencies.
 
 # SDK 2.26.0 release candidate

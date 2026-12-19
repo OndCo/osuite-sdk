@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { createApiClient, isObject, safeId } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 import { loadRuntimeConfig } from './config.mjs';
@@ -7,6 +8,26 @@ import { buildActionContext, deriveSessionId } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { recordOutcome } from './outcome.mjs';
 import { validateGitPublication } from './git.mjs';
+
+const ADAPTER_VERSION = '1.0.0';
+const TOOL_INPUT_FIELDS = ['command', 'path', 'file_path', 'notebook_path', 'glob', 'pattern',
+  'run_in_background', 'dangerouslyDisableSandbox', 'working_directory', 'workdir', 'cwd'];
+
+function adapterMetadata(config) {
+  return { runtime_adapter_id: config.runtimeId, adapter_version: ADAPTER_VERSION, guard_failure_mode: config.guardFailureMode };
+}
+
+function guardToolInput({ tool_name, tool_input: input = {} }) {
+  if (tool_name === 'apply_patch') {
+    // Match the patch forms recognized by extractCodingAgentFacts, without sending edit bodies.
+    const patch = [input, input?.patch, input?.input, input?.diff, input?.command].find(value => typeof value === 'string') || '';
+    return { patch: patch.split(/\r?\n/).filter(line => /^\*\*\* (Add File|Update File|Delete File|Move to): /.test(line)).join('\n') };
+  }
+  if (!isObject(input)) return {};
+  return Object.fromEntries(TOOL_INPUT_FIELDS
+    .filter(key => Object.hasOwn(input, key) && ['string', 'boolean'].includes(typeof input[key]))
+    .map(key => [key, input[key]]));
+}
 
 const note = message => ({ exitCode: 0, stdout: message ? { systemMessage: `[OSuite] ${message}` } : {}, stderr: '' });
 const accessChanged = 'Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.';
@@ -48,7 +69,8 @@ export async function openSession(api, config, data, store, now = Date.now()) {
   const sessionId = deriveSessionId(data, config);
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
-  const evidence = JSON.stringify(config.modeEvidence);
+  const metadata = { ...config.modeEvidence, implementation: 'node', ...adapterMetadata(config) };
+  const evidence = JSON.stringify(metadata);
   if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 1800000) return sessionId;
   const response = await api.request('POST', '/api/runtime-sessions', {
     runtime_session_id: sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
@@ -56,7 +78,7 @@ export async function openSession(api, config, data, store, now = Date.now()) {
     governance_posture: config.mode, signature_mode: config.signatureMode,
     install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, status: 'active',
-    metadata: { ...config.modeEvidence, implementation: 'node', runtime_adapter_id: config.runtimeId },
+    metadata,
   }, { timeoutMs: 1500 });
   if (response.ok && response.body?.runtime_session?.runtime_session_id === sessionId) {
     store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
@@ -127,7 +149,8 @@ export async function runHook(data, localConfig, dependencies = {}) {
   try {
     if (!isObject(data)) return deny('Invalid hook input. No execution was authorized.');
     // Validate before networking, including exact digest and schema bounds.
-    const initialContext = pre ? buildActionContext(data, localConfig) : null;
+    // Keep the exact input digest, but never copy file bodies into the hook's input_summary.
+    const initialContext = pre ? buildActionContext(data, { ...localConfig, captureToolInput: 'summary' }) : null;
     const store = dependencies.store || createStateStore(localConfig);
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
@@ -152,6 +175,9 @@ export async function runHook(data, localConfig, dependencies = {}) {
     api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
     if (event === 'Stop') {
       const stopped = await stopHook(data, config, api, store, fenceUnchanged);
+      if (stopped.stdout?.decision !== 'block' && fenceUnchanged()) {
+        await emitRuntimeEvent(api, config, { runtime_session_id: deriveSessionId(data, config) }, 'turn_stopped');
+      }
       return fenceUnchanged() ? stopped : note(accessChanged);
     }
     if (remote.blocked) return pre ? deny('POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.')
@@ -163,7 +189,8 @@ export async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, { runtime_session_id: session }, event === 'SessionStart' ? 'session_started' : 'session_ended');
       return checkedNote(remote.available ? '' : 'Observe mode is active without verified remote posture. This is not governance authorization.');
     }
-    const context = { ...initialContext, tool_name: data.tool_name };
+    const context = { ...initialContext, ...adapterMetadata(config), tool_name: data.tool_name,
+      tool_input: guardToolInput(data), cwd: data.cwd || process.cwd(), home_dir: homedir() };
     if (!remote.available) {
       rememberGap(store, 'posture_unavailable', now());
       return checkedNote('Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.');

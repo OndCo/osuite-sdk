@@ -158,12 +158,18 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed('rule_rollout_binding_invalid');
+  const mandatoryReview = guard.body.matched_policies?.includes('builtin:governance_config_change');
+  const canObserve = !mandatoryReview && config.mode === 'observe' && !rollout.binding;
+  if (mandatoryReview) {
+    context = { ...context };
+    delete context.hook_observation;
+  }
   // A failed identity has no dispatch capability. Only a fresh server-confirmed
   // observation may warn the host, and it never grants execution authority.
   if (['AGENT_IDENTITY_REVOKED', 'AGENT_IDENTITY_UNKNOWN', 'AGENT_IDENTITY_KEY_INVALID',
     'AGENT_IDENTITY_UNAVAILABLE', 'INVALID_AGENT_SIGNATURE', 'SIGNATURE_REQUIRED'].includes(guard.body.code)) {
     const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
-    const observeOnly = Boolean(config.mode === 'observe' && !rollout.binding && proposal.hook_observation
+    const observeOnly = Boolean(canObserve && proposal.hook_observation
       && requestedDecision === 'warn' && guard.body.observe_only === true && guard.body.authorized === false
       && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === 'warn');
     return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
@@ -182,7 +188,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   });
   const create = fields => api.request('POST', '/api/actions', { ...context, ...binding, ...fields });
   if (context.hook_observation) {
-    if (!operationId || config.mode !== 'observe' || rollout.binding) return finish(closed('observation_posture_unconfirmed'));
+    if (!operationId || !canObserve) return finish(closed('observation_posture_unconfirmed'));
     const observed = await create({ status: 'running' });
     const action = observed.body?.action;
     if (!observed.ok || action?.status !== 'running' || action.timestamp_end != null
@@ -195,7 +201,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   }
   if (requestedDecision === 'block') {
     // Observation still persists the would-block result, but never calls it authority.
-    const observeOnly = config.mode === 'observe' && !rollout.binding;
+    const observeOnly = canObserve;
     let actionId = null;
     if (observeOnly || operationId) {
       const recorded = await create(operationId
@@ -218,7 +224,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   let result = finish(actionAdmission(created.body, requestedDecision, context));
   if (result.authorized) return await beforeRelease(result.response) ? result : finish(closed('action_evidence_changed', { actionId: result.actionId }));
   if (result.decision !== 'require_approval') return result;
-  if (config.mode === 'observe' && !rollout.binding) return { ...result, observeOnly: true };
+  if (canObserve) return { ...result, observeOnly: true };
 
   const expected = { actionId: result.actionId, fingerprint: cavaFingerprint(created.body) };
   const waitMs = Math.max(0, Math.min(config.approvalWaitMs ?? 30000, 600000));
