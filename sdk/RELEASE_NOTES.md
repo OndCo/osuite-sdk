@@ -1,3 +1,12 @@
+# SDK 2.27.0 release candidate
+
+## Explicit approval redemption
+
+- Governed tools accept `reviewActionId` in the fourth argument of `run` to name a held Studio action from the same journal and operation. If the input or binding changed after that review, the SDK runs a signed Guard check only. A live approval for different terms now returns `BINDING_MISMATCH` and the callback never runs. Unconfirmed conflicts remain `CONFLICT`. Omit the option to keep the original local conflict behaviour.
+- Runtime admission and the bundled Codex plugin runtime pass a confirmed `BINDING_MISMATCH` from Studio through with the review ID instead of reporting a generic block.
+
+This release adds no runtime dependencies.
+
 # SDK 2.26.0 release candidate
 
 ## Studio confirmations
