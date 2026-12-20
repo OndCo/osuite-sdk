@@ -1886,6 +1886,14 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'completion') return io.data(completion(sub[0]));
   if (command === 'codex') return managedCodexExec([...sub, ...raw]);
   if (command === 'version') return io.data({ version: pkg.version }, pkg.version);
+  if (entry.path === 'adapters check') {
+    const config = readConfig();
+    if (!config.baseUrl || !config.apiKey) throw disconnected();
+    const { checkRevocationCoverage } = await import('./governed-tools/coverage.mjs');
+    const report = await checkRevocationCoverage(config);
+    if (!report.ok) process.exitCode = 1;
+    return io.data(report);
+  }
   if (command === 'receipts' || command === 'checkpoint') {
     const run = command === 'receipts' ? (await import('./receiptCli.mjs')).runReceiptCommand
       : (await import('./checkpointCli.mjs')).runCheckpointCommand;

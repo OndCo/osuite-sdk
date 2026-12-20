@@ -60,7 +60,11 @@ async function poll(client, path, inspect, expired, { deadline = Infinity, retry
   let interval = 2000;
   let delay = deadline === Infinity ? 0 : Math.max(interval, retryDelay(retryAfter));
   while (Date.now() < deadline) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, Math.min(delay, deadline - Date.now())));
+    // A timer can fire early. Honor both the next poll time and the expiry.
+    const wakeAt = Math.min(deadline, Date.now() + delay);
+    for (let wait = wakeAt - Date.now(); wait > 0; wait = wakeAt - Date.now()) {
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     let result;

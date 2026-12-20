@@ -145,6 +145,7 @@ export const management = new Set([
 ]);
 
 function identity(path, handler) {
+  if (path === 'adapters check') return 'project credentials';
   if (path === 'approvals approve') return 'none';
   if (['auth', 'workspace', 'confirmations'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
       || management.has(path)) return 'personal';
@@ -253,7 +254,8 @@ add('keys revoke', 'Revoke one API key.', '<id>');
 add('keys create', 'Propose an API key. The secret is shown once in the confirming browser only.', '[--label TEXT] [--role ROLE] | --body JSON');
 add('keys list', 'List key metadata without secrets.');
 add('api', 'Read a Studio API path. Only GET and HEAD are available.', '<path> [--method GET|HEAD] [--query k=v]');
-add('adapters', 'Inspect runtime coverage.', '[status|coverage]', ['coverage']);
+add('adapters', 'Inspect runtime coverage. Use osuite coverage check for live revocation coverage.', '[status|coverage|check]', ['coverage']);
+add('adapters check', 'Check live revocation coverage in Studio and print JSON. Gaps return exit code 1.', '', ['coverage check']);
 add('adapters status', 'List runtime coverage tiers.', '', ['coverage status']);
 add('adapters coverage', 'Show workspace coverage links.', '', ['coverage coverage']);
 add('adapter', 'Work with enterprise adapter mappings.', '<command>');

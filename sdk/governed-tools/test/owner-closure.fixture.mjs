@@ -1,3 +1,4 @@
+import { signDocumentRegistration } from '../document-claim.mjs';
 import { fork } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
@@ -67,6 +68,7 @@ export async function ownerFixture(orgId, resourceId) {
     method: 'POST', headers: { authorization: `Bearer ${key}` }, body: JSON.stringify(body), signal,
   });
   return {
+    authorizeDocument: registration => signDocumentRegistration(registration, privateKey),
     origin, writeKey, publicKey: spki.toString('base64'), keyId, control, submissions, lookups, effects,
     async query({ signal, ...request }) {
       const response = await send('/lookup', readKey, request, signal);

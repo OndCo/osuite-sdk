@@ -401,6 +401,19 @@ describe('confirmation polling clock', () => {
   afterEach(() => { vi.useRealTimers(); });
   const pending = { id: example, state: 'pending', expires_at: new Date(600000).toISOString() };
 
+  it('does not poll when the expiry timer wakes one millisecond early', async () => {
+    const schedule = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementationOnce((fn, ms) => schedule(fn, ms - 1));
+    const client = { workspace: 'org_mock', http: vi.fn(async () => Response.json(pending)) };
+    try {
+      const result = expect(waitForConfirmation(client, example, {}, vi.fn(), { deadline: 1000 }))
+        .rejects.toMatchObject({ code: 'CONFIRMATION_EXPIRED' });
+      await vi.advanceTimersByTimeAsync(1000);
+      await result;
+      expect(client.http).not.toHaveBeenCalled();
+    } finally { timer.mockRestore(); }
+  });
+
   it('starts at two seconds, backs off to ten and honors both forms of Retry-After', async () => {
     const times = [];
     const client = { workspace: 'org_mock', async http(path) {

@@ -96,6 +96,10 @@ export async function studioFixture({ ownerPublicKey } = {}) {
       const resource = action.action_envelope.native_resource;
       const context = resource?.receipt_schema ? closureContext(action) : null;
       if (req.method === 'POST' && endpoint === 'resource-confirmation') {
+        if (body.target_verification && body.action_id === id) {
+          action.target_verification = { state: body.target_verification };
+          return send(res, 200, { action_id: id, target_verification: action.target_verification });
+        }
         const receipt = body.native_owner_receipt;
         const expected = { ...resource, action_id: action.action_id, org_id: action.org_id,
           ...(context ? { ...context, schema_version: resource.receipt_schema } : {}) };
@@ -111,6 +115,7 @@ export async function studioFixture({ ownerPublicKey } = {}) {
         counts.reads++;
         const response = { action_id: action.action_id, action: structuredClone(action),
           ...(context ? { owner_closure_context: context } : {}),
+          ...(action.target_verification ? { target_verification: action.target_verification } : {}),
           ...confirmations.get(action.action_id),
           approval: { state: action.approved_by ? 'approved' : 'pending' } };
         if (control.mutate) control.mutate(response);

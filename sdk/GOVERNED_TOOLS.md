@@ -379,7 +379,7 @@ dispatch fence. Reconcile again to read the persisted closure. A new call to
 `run` with that ID cannot execute the callback. The write-capable `recover`
 API is unavailable for this binding.
 
-Omitting `schemaVersion` keeps the earlier v1 receipt contract. V1 receipts
+Without a connector, omitting `schemaVersion` keeps the earlier v1 receipt contract. V1 receipts
 remain readable. The v2 contract applies to actions created with the v2 binding.
 
 Download the ordinary proof export with
@@ -388,6 +388,36 @@ Download the ordinary proof export with
 offline. It accepts the export or its `proof_bundle` member. The Studio
 record is tamper-evident. The owner's signature authenticates the scoped
 resource finding and binds it to the earlier proof and the runtime observation.
+
+### Target verification queue
+
+Add `connector: 'vendor_master'` or `connector: 'release'` and the assigned
+workspace `reviewerId` to `ownerReceipt` to opt into v2 target verification.
+The exported `targetConnectors` describes lookup fields, visibility defaults,
+final states and signers. Supply `supplier` and `changeRequest` for supplier
+changes, or `service`, `environment` and `version` for releases, as nonblank
+strings in the native arguments. Optional `visibilityMs` and `timeoutMs`
+configure the visibility window and read deadline.
+
+The read-only `query` also receives `lookupKey`. Return
+`{ complete: true, records, state, receipt }`. One final row must contain the
+lookup fields, `action_id`, `input_digest`, `reference` and `state` of `applied`
+or `deployed`, respectively. Include the signed v2 receipt above. Absence
+requires an empty set, `state: 'not_written'` and a signed final absence after
+the visibility window. Several rows require the named reviewer in Studio’s
+Inbox and a subsequent matching signed lookup.
+
+```js
+const queue = await tools.listUnresolved();
+const results = await tools.verifyUnresolved(({ operationId }) =>
+  applicationStore.originalToolParams(operationId));
+```
+
+The local list includes operation and action IDs, connector, state, dispatch
+time (`since`), `ageMs`, `manual` and `mustAct`. Schedule one pass at a time.
+Each pass reuses `reconcile` with unchanged inputs, accepts an optional second
+argument `{ signal }`, and returns one result per queued operation. A missing
+input leaves the operation unknown. No verification path resends a write.
 
 ### Native proof packages and independent checkpoints
 
@@ -842,3 +872,104 @@ or tool invocation. A persistent cache lock is not removed automatically.
 Production gateway deployment requires separate resource IAM, credentials,
 network fencing, availability and recovery qualification. This release does not
 enable Hook, modify the existing ZeroGate/Matoi algorithms or deploy that gateway.
+
+## Document claims
+
+Use this opt-in binding on connected tool paths where two agents might
+release the same change order. Each agent keeps its own journal. Both
+connect to the same Studio workspace and pinned v2 resource owner.
+
+```js
+import { signDocumentRegistration } from 'osuite/governed-tools';
+import { OWNER_CLOSURE_RECEIPT_SCHEMA } from 'osuite/native-proof';
+
+const bindings = {
+  release: {
+    revision: 'release-mapping-v1',
+    describe: args => ({ action_type: 'api', declared_goal: 'Release a change order',
+      input_summary: { change: args.change, revision: args.revision } }),
+    documentClaim: { numberPath: ['change'], revisionPath: ['revision'] },
+    ownerReceipt: { resourceId: 'release-service', schemaVersion: OWNER_CLOSURE_RECEIPT_SCHEMA,
+      publicKey: ownerPublicKey, query: lookupByAction },
+  },
+};
+const params = { name: 'release', arguments: { change: 'CO-19', revision: 2 } };
+
+// In the owner service, after checking the proposed input digest and rule.
+await ownerTools.registerDocument(params, 'new_revision',
+  registration => signDocumentRegistration(registration, ownerSigner));
+
+// On the executor taking over the release.
+const claim = await tools.lookupDocument(operationId, params);
+if (claim.state === 'committed') {
+  displayReference(claim.reference);
+} else if (claim.state === 'pending') {
+  displayOutcome(await tools.reconcileDocument(operationId, params));
+} else if (claim.state === 'open' && releaseStillNeeded) {
+  await tools.run(operationId, params, sendRelease);
+}
+```
+
+Create both tool instances with `createGovernedTools` and the binding above.
+Use a workspace operator with resource management privileges for registration.
+Keep the Ed25519 signing object in the resource owner service. Each executor
+uses its own normal agent configuration. The query adapter receives the
+winning action scope even when a different agent asks for reconciliation.
+
+Use `once` to prohibit later revisions. With `new_revision`, register a higher
+revision only after signed closure and request fresh authorization.
+`absent` closes this revision without a target reference. Keep the same
+operation ID and input when resuming a held review. A concurrent winner
+can cause `DOCUMENT_CLAIMED`. Look up the claim again. After
+`OUTCOME_UNKNOWN`, reconcile without resending. Missing registration,
+conflicting bindings and unavailable Studio all stop dispatch.
+
+## Cross-entry revocation coverage
+
+Use the Node 24 ESM entry point `osuite/governed-tools`. Each entry represents one tool path in a hook, agent or workflow. Inventory an expected path even before its connector is ready. Register the controlled path using a workspace administrator connection in deployment tooling. Use the ordinary executor connection in the application.
+
+```js
+import { registerRevocationEntry, checkRevocationCoverage, createGovernedTools } from 'osuite/governed-tools';
+
+const path = { entryId: 'invoice-review', kind: 'workflow', tool: 'ledger.append' };
+const control = { approvalSource: 'finance-review', agentId: 'ledger-writer', resourceId: 'ledger', version: 1 };
+
+// Initial inventory, before enabling control
+await registerRevocationEntry(managerConfig, path);
+// Repeat this step with a higher version for each connector deployment.
+await registerRevocationEntry(managerConfig, { ...path, control });
+
+const tools = createGovernedTools({
+  ...executorOptions,
+  bindings: {
+    [path.tool]: {
+      ...ledgerBinding,
+      principalDelegation: { resourceId: control.resourceId, objectPath: ['invoice'], authorize },
+      coverage: { entryId: path.entryId, approvalSource: control.approvalSource, version: control.version },
+    },
+  },
+});
+const local = await tools.checkCoverage();
+const workspace = await checkRevocationCoverage(readerConfig, [path]);
+```
+
+Use the same principal delegation setup, stable journal, operation ID, arguments and signed chain described above. The approval source is a stable label for the review system. It conveys no authority. A binding with `coverage` requires `principalDelegation`. Connector versions are positive, increasing integers independent of the tool mapping revision. Changing the mapping revision changes the approval binding. Changing only the connector version preserves it.
+
+Registration returns the workspace report. Check `entries[].checks` before deployment. Freshly registered versions report `sync_unavailable` until Studio checks a live delegation on that path. A mismatch or failed qualification stops admission with `PRINCIPAL_DELEGATION_COVERAGE_MISMATCH`. A revoked link returns `PRINCIPAL_DELEGATION_REVOKED`. An unavailable authority blocks the call. Keep the original journal and follow the SDK recovery guidance.
+
+`checkRevocationCoverage(config, expected)` compares optional inventory triples against Studio. `tools.checkCoverage()` also compares installed bindings, including tools without coverage. Both return `{ schema, ok, entries, alarms }` and reject on transport or protocol failure. `osuite coverage check` uses the CLI's configured Studio connection, prints the workspace report as JSON and exits nonzero on gaps or read failure. No check executes a tool or grants permission.
+
+### Revocation and outstanding releases
+
+With both `coverage` and `documentClaim`, the SDK checks the delegation again
+after Studio acknowledges the winning action. If the chain was revoked or
+the entry cannot be checked, dispatch stops. Keep the claim pending and use
+`reconcileDocument` to query the owner by the winning action. Before a winner
+exists, another executor may seek its own approval.
+
+For a dispatch already in the unresolved queue, `verifyUnresolved` and
+`reconcile` can still read the original outcome and record signed evidence.
+They require read access and never invoke the write callback. A revoked chain
+cannot authorize another operation or a higher revision. The final live
+check and the external write occur separately. A later revocation cannot
+recall a call already sent.

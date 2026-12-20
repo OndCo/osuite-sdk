@@ -6,7 +6,7 @@ const grantType = 'application/vnd.osuite.principal-grant.v1+json';
 const hopType = 'application/vnd.osuite.principal-hop.v1+json';
 const prefix = 'PRINCIPAL_DELEGATION_';
 const codes = new Set(['MISSING', 'INVALID', 'INVALID_SIGNATURE', 'EXPIRED', 'NOT_YET_VALID', 'CROSS_WORKSPACE',
-  'OBJECT_MISMATCH', 'PERMISSION_MISSING', 'BROKEN_CHAIN', 'REVOKED', 'RUNTIME_MISMATCH'].map(code => prefix + code));
+  'OBJECT_MISMATCH', 'PERMISSION_MISSING', 'BROKEN_CHAIN', 'REVOKED', 'COVERAGE_MISMATCH', 'RUNTIME_MISMATCH'].map(code => prefix + code));
 const fail = reason => ({ verified: false, code: prefix + reason });
 export const isPrincipalDelegationCode = code => codes.has(code);
 const id = value => safeId(value) && value.length <= 128;

@@ -1,8 +1,10 @@
+import { targetLookupKey } from './target-verification.mjs';
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, reservedSummaryField } from '../action-contract.cjs';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
 import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, displaysAmount, nativeAmountIssue, previewArguments, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
 import { isPrincipalDelegationCode } from './principal-delegation.mjs';
+import { validDocument } from './document-claim.mjs';
 
 export const CALL_SCHEMA = 'osuite.native_tool_call.v1';
 export const COVERAGE = 'wrapped-call-only';
@@ -11,6 +13,7 @@ const unsafeKeys = new Set(['__proto__', 'prototype', 'constructor']);
 const id = value => safeId(value) && value.length <= 128;
 
 const recoveryMessages = Object.freeze({
+  lookup_document: 'Read the shared document claim and its resource reference before requesting authorization. An unresolved claim must be reconciled without resending.',
   review_same_operation: 'Open the existing review URL. Resume with the same operation ID and unchanged arguments only after review; current authority is checked again. Status reads never execute the tool.',
   read_business_result: 'This operation already completed. Read the original result from your application store; OSuite retains its digest, not the full output. Do not send the tool call again.',
   reconcile_without_resend: 'Keep the operation ID and journal. Read the existing action and resource evidence with an authorized operator; an unknown or mismatched result is not proof that nothing executed. Do not resend.',
@@ -37,6 +40,9 @@ function recoveryGuidance(code, state, details) {
   if (amountIssue) {
     return Object.freeze({ nextStep: code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? 'retry_same_operation' : 'inspect_configuration',
       preserveOperationId: true, message: `${amountIssue.reason} ${amountIssue.configuration_hint}` });
+  }
+  if (code === 'DOCUMENT_CLAIMED' || (code === 'OUTCOME_UNKNOWN' && details && Object.hasOwn(details, 'document'))) {
+    return Object.freeze({ nextStep: 'lookup_document', preserveOperationId: true, message: recoveryMessages.lookup_document });
   }
   if (code === 'OUTCOME_UNKNOWN') return Object.freeze({ nextStep: 'reconcile_without_resend',
     preserveOperationId: true, message: unknownOutcomeMessage(details?.phase) });
@@ -310,13 +316,26 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   const binding = bindings[native.name];
   if (!binding || !id(binding.revision) || typeof binding.describe !== 'function') reject('INVALID_MAPPING');
   const description = describe(binding, native.arguments);
+  const target = binding.ownerReceipt?.target;
+  if (target && !targetLookupKey(target.connector, native.arguments)) reject('INVALID_INPUT');
   // The historical Hook helper normalizes null to {}. Native calls must retain
   // every JSON value exactly, including that distinction.
   const { inputDigest, amount, issue } = mappedAmount(binding, native, description);
+  const mapping = binding.documentClaim;
+  const document = mapping && { number: readOwnPath(native.arguments, mapping.numberPath),
+    revision: readOwnPath(native.arguments, mapping.revisionPath) };
+  if (mapping && !validDocument(document)) reject('DOCUMENT_INVALID');
+  // A connector upgrade must still find the original approval. The stable entry
+  // and source belong to its binding, the live version travels on signed POSTs.
+  const entry = binding.coverage && { entryId: binding.coverage.entryId,
+    approvalSource: binding.coverage.approvalSource, tool: native.name };
   const bindingDigest = sha256(canonicalJson({ name: native.name, revision: binding.revision, description,
+    ...(entry ? { entry } : {}),
+    ...(mapping ? { documentClaim: mapping, document } : {}),
     ...(binding.amount === undefined ? {} : { amountMapping: binding.amount }),
     ...(binding.businessKey === undefined ? {} : { businessKey: binding.businessKey }),
     ...(binding.ownerReceipt ? { nativeResource: binding.ownerReceipt.resource } : {}),
+    ...(target ? { target } : {}),
     ...(binding.delegation ? { delegationRequired: true } : {}),
     ...(binding.principalDelegation ? { principalDelegation: { resourceId: binding.principalDelegation.resourceId,
       objectPath: binding.principalDelegation.objectPath } } : {}),
@@ -324,7 +343,10 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
       resourceId: binding.recovery.resourceId, contract: binding.recovery.contract } } : {}) }));
   const identity = sha256(canonicalJson([scope, operationId]));
   const actionId = `act_${identity}`, sessionId = `sess_${identity}`, toolUseId = `tool_${identity}`;
-  const marker = { schema_version: CALL_SCHEMA, operation_digest: sha256(operationId), input_digest: inputDigest, binding_digest: bindingDigest };
+  const marker = { schema_version: CALL_SCHEMA, operation_digest: sha256(operationId), input_digest: inputDigest, binding_digest: bindingDigest,
+    ...(entry ? { revocation_entry: entry } : {}),
+    ...(target ? { target } : {}),
+    ...(document ? { document } : {}) };
   const inputSummary = JSON.stringify({ ...description.input_summary, osuite_native_call: marker });
   if (inputSummary.length > INPUT_SUMMARY_LIMIT) reject('INVALID_MAPPING');
   const context = jsonSnapshot({ ...description, input_summary: inputSummary, action_id: actionId,
@@ -343,6 +365,9 @@ function matchesStoredSummary(value, record) {
   const marker = summary?.osuite_native_call;
   return marker?.schema_version === CALL_SCHEMA && marker.operation_digest === sha256(record.operationId)
     && marker.input_digest === record.inputDigest && marker.binding_digest === record.bindingDigest
+    && (!record.target || canonicalJson(marker.target) === canonicalJson(record.target))
+    && (!record.document || canonicalJson(marker.document) === canonicalJson(record.document))
+    && (!record.revocationEntry || canonicalJson(marker.revocation_entry) === canonicalJson(record.revocationEntry))
     && (!record.principalTarget || canonicalJson(marker.principal_delegation) === canonicalJson(record.principalTarget))
     && (!record.recovery || canonicalJson(summary.osuite_native_recovery) === canonicalJson(record.recovery));
 }

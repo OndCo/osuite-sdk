@@ -1,3 +1,14 @@
+# SDK 2.28.0 release candidate
+
+## Verify outcomes on connected tool paths
+
+- After a lost reply, use `tools.listUnresolved()` to find supplier changes and releases that still need verification. `tools.verifyUnresolved()` checks the target without resending the write. Conflicting records stay in the queue for the assigned reviewer.
+- Register a document number and revision with `tools.registerDocument()`. Agents sharing a workspace and resource owner can look up the winning claim and reconcile its signed outcome before deciding whether a new revision needs approval.
+- Use `osuite/buyer-signing` to sign an approval with a buyer-held key and export a tamper-evident evidence bundle for independent offline verification. The bundle links the reviewed input to the workspace proof, resource owner's receipt and audit witness checkpoint. Missing evidence is reported separately.
+- Run `osuite coverage check` to find gaps in revocation coverage across hooks, agents and workflows. The command prints JSON and exits nonzero on gaps or read failures. For a covered document claim, the SDK rechecks delegation before dispatch. Revocation stops new calls while authorized readers can still reconcile earlier outcomes.
+
+These features require Node 24 and add no runtime dependencies.
+
 # SDK 2.27.0 release candidate
 
 ## Explicit approval redemption

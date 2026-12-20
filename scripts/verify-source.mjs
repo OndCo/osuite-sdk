@@ -27,9 +27,23 @@ for (const file of manifest.files) {
   const bytes = fs.readFileSync(location);
   if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Changed source: ${file.path}`);
 }
+// Finder recreates ignored directory metadata while a checkout is open.
+// Never exempt a link, executable, or arbitrary file with the same name.
+function finderMetadata(directory, entry) {
+  if (process.platform !== 'darwin' || entry.name !== '.DS_Store' || !entry.isFile()) return false;
+  const fd = fs.openSync(path.join(directory, entry.name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    const header = Buffer.alloc(8);
+    return stat.isFile() && stat.nlink === 1 && !(stat.mode & 0o111)
+      && fs.readSync(fd, header) === header.length && header.toString('hex') === '0000000142756431';
+  } finally { fs.closeSync(fd); }
+}
+
 function walk(directory, prefix = '') {
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     if (!prefix && ['.git', 'node_modules', 'output'].includes(entry.name)) continue;
+    if (finderMetadata(directory, entry)) continue;
     const name = `${prefix}${entry.name}`;
     if (entry.isDirectory()) walk(path.join(directory, entry.name), `${name}/`);
     else if (name !== 'source-manifest.json' && !expected.has(name)) throw new Error(`Unreviewed file: ${name}`);

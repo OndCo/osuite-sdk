@@ -395,6 +395,35 @@ export class OperationJournal {
     });
   }
 
+  pendingTargets(scope) {
+    return this.#run(() => {
+      if (!isDigest(scope)) fail('JOURNAL_RECORD');
+      return this.#db.prepare(`SELECT * FROM operations WHERE scope=? AND (
+        (state IN ('dispatching','uncertain') AND error_code GLOB 'target.*') OR
+        (state IN ('dispatching','uncertain','completed') AND error_code GLOB 'claim.*'))
+        ORDER BY created_at,operation_id`).all(scope).map(row => this.#row(row));
+    });
+  }
+
+  // Verification updates queue metadata only. Never release a dispatch fence.
+  updateTarget(scope, operationId, expected, next) {
+    return this.#run(() => {
+      identity(scope, operationId);
+      const prefix = expected?.startsWith('claim.') ? 'claim.' : 'target.';
+      if (!isId(next) || !next.startsWith(prefix) || !expected?.startsWith(prefix)) fail('JOURNAL_PATCH');
+      return this.#transaction(() => {
+        const before = this.#read(scope, operationId);
+        if (!before || before.error_code !== expected || (!['dispatching', 'uncertain'].includes(before.state)
+            && !(prefix === 'claim.' && before.state === 'completed'))) return false;
+        if (expected === next) return true;
+        this.#db.prepare(`UPDATE operations SET error_code=?,updated_at=? WHERE scope=? AND operation_id=?`)
+          .run(next, Math.max(Date.now(), before.updated_at), scope, operationId);
+        this.#event('settle', before, this.#read(scope, operationId));
+        return true;
+      });
+    });
+  }
+
   getBound(record) {
     return this.#run(() => this.#row(this.#boundRow(validateRecord(record))));
   }

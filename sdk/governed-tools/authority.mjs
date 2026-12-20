@@ -98,6 +98,9 @@ export function createStudioAuthority(config, journalPath) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
       nativeAmount: invocation.context.native_amount,
       nativeResource: invocation.context.native_resource,
+      document: invocation.marker.document,
+      revocationEntry: invocation.marker.revocation_entry,
+      target: invocation.marker.target,
       principalTarget: invocation.marker.principal_delegation,
       delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
       ...(invocation.recovery ? { recovery: invocation.recovery } : {}) };
@@ -134,7 +137,8 @@ export function createStudioAuthority(config, journalPath) {
             claim();
             dispatchDeadline = performance.now() + actionWindow.timeoutMs;
           }
-          if (guardRequest || registering) body = { ...body, native_runtime_evidence: runtimeEvidence };
+          if (guardRequest || registering) body = { ...body, native_runtime_evidence: runtimeEvidence,
+            ...(invocation.revocationVersion ? { revocation_version: invocation.revocationVersion } : {}) };
           if (guardRequest && phase === 'requesting' && !record.principalTarget) body.native_guard_replay = 'v1';
           const window = registering ? actionWindow : guardRequest ? { timeoutMs: guardTimeoutMs, signal } : options;
           const response = await api.request(method, endpoint, body, {
@@ -157,9 +161,15 @@ export function createStudioAuthority(config, journalPath) {
             if (record.principalTarget && response.body?.principal_delegation_digest !== record.principalTarget.chain_digest) {
               reject('PRINCIPAL_DELEGATION_MISSING', null, failureDetails('guard', response));
             }
+            if (invocation.revocationVersion && response.body?.revocation_version !== invocation.revocationVersion) {
+              reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('guard', response));
+            }
             actionWindow = registrationWindow(response.body);
           }
           if (registering) {
+            if (record.document && response.status === 403 && response.body?.code === 'DOCUMENT_CLAIMED') {
+              if (settle('denied')) reject('DOCUMENT_CLAIMED');
+            }
             if (response.status === 403 && isPrincipalDelegationCode(response.body?.code)) {
               if (settle('denied')) reject(response.body.code, null, { ...failureDetails('action_registration', response), cause: response.body.code });
             }
@@ -179,6 +189,7 @@ export function createStudioAuthority(config, journalPath) {
         } },
         beforeRelease: async payload => {
           if (aborted() || !matchesStoredAction(payload, record, config)) return false;
+          if (record.document && payload.document_dispatch !== record.actionId) return false;
           // A held operation must redeem its original one-use grant, even when
           // a current guard decision has become less restrictive meanwhile.
           return phase !== 'redeeming' || (Boolean(record.fingerprint) && actionAdmission(payload, 'require_approval', invocation.context,
@@ -196,6 +207,21 @@ export function createStudioAuthority(config, journalPath) {
             reject('OUTCOME_UNKNOWN', null, failureDetails('action_readback', observed, true));
           }
           confirmedActionId = observed.action.action_id;
+        }
+        if (record.document && record.revocationEntry) {
+          // The claim may already be durable when revocation lands in transit.
+          // Check the same signed chain again without redeeming or claiming twice.
+          const check = await api.request('POST', '/api/guard', { ...invocation.context,
+            document_delegation_check: true, native_runtime_evidence: runtimeEvidence,
+            revocation_version: invocation.revocationVersion }, { ...receiptWindow, signal, readForbiddenBody: true });
+          if (check.status === 403 && isPrincipalDelegationCode(check.body?.code)) {
+            reject(check.body.code, null, failureDetails('document_delegation', check, true));
+          }
+          if (!check.ok || check.body?.document_delegation_checked !== record.actionId
+              || check.body.principal_delegation_digest !== record.principalTarget.chain_digest
+              || check.body.revocation_version !== invocation.revocationVersion) {
+            reject('CURRENT_AUTHORITY_UNAVAILABLE', null, failureDetails('document_delegation', check, true));
+          }
         }
         return { phase, dispatchDeadline, confirmedActionId, response: result.response,
           ruleExpiresAt: result.ruleRolloutBinding?.expires_at ?? null };
@@ -241,17 +267,33 @@ export function createStudioAuthority(config, journalPath) {
     return response.ok && response.body.action_id === record.actionId ? response.body : null;
   }
 
-  async function checkReview({ context, record, marker }, { aborted, signal }) {
+  async function checkReview({ context, record, marker, revocationVersion }, { aborted, signal }) {
     const { api, effective } = await current(aborted);
     const evidence = signNativeRuntimeCall(effective, { ...record, operationDigest: sha256(record.operationId),
-      principalTarget: marker.principal_delegation });
+      document: marker.document, revocationEntry: marker.revocation_entry, principalTarget: marker.principal_delegation });
     const response = await api.request('POST', '/api/guard', {
       ...context, review_action_id: record.actionId, native_runtime_evidence: evidence,
+      ...(revocationVersion ? { revocation_version: revocationVersion } : {}),
     }, { timeoutMs: guardTimeoutMs, signal });
     if (aborted()) reject('ABORTED');
     return response.ok && response.body?.decision === 'block' && response.body.code === 'BINDING_MISMATCH'
       && response.body.review_action_id === record.actionId;
   }
 
-  return { admit, read, report, closeOwnerOutcome, checkReview };
+  async function reportVerification(actionId, state) {
+    const response = await baseApi.request('POST', `/api/actions/${encodeURIComponent(actionId)}/resource-confirmation`,
+      { agent_id: config.agentId, action_id: actionId, target_verification: state }, receiptWindow);
+    return response.ok;
+  }
+
+  async function documentRequest(payload, signal) {
+    const response = await baseApi.request('POST', '/api/document-claims', payload, { ...receiptWindow, signal });
+    if (response.status === 403) reject(payload.intent === 'register' ? 'DOCUMENT_OWNER_REQUIRED' : 'DOCUMENT_ACCESS_DENIED');
+    if (response.status === 404) reject('DOCUMENT_NOT_REGISTERED');
+    if (response.status === 409) reject('DOCUMENT_CONFLICT');
+    if (!response.ok) reject('DOCUMENT_UNAVAILABLE');
+    return response.body;
+  }
+
+  return { admit, read, report, closeOwnerOutcome, reportVerification, documentRequest, checkReview };
 }

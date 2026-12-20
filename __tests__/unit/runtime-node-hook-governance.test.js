@@ -149,3 +149,50 @@ describe('Node hook governance evidence', () => {
     expect(requests.some(r => r.body?.event_type === 'turn_stopped')).toBe(false);
   });
 });
+
+// Mandatory reviews remove the observation from registration. Both requests
+// must still filter tool_input, independently of the chosen audit mode.
+function signedReview(env = {}) {
+  return input => invoke(input, { mode: 'observe', signed: true, env,
+    guard: { decision: 'require_approval', matched_policies: matches, hook_action_id: operation } });
+}
+
+describe('Signed observe-mode input filtering on mandatory reviews', () => {
+  it('forwards only allowed inputs, retaining false flags and the digest of the original edits even with full capture configured', async () => {
+    const invoke = signedReview({ OSUITE_CAPTURE_TOOL_INPUT: 'full' });
+    const allowed = { command: 'pwd', path: 'a', file_path: 'b', notebook_path: 'c', glob: '*.js', pattern: 'word',
+      run_in_background: false, dangerouslyDisableSandbox: false, working_directory: 'd', workdir: 'e', cwd: 'f' };
+    const tool_input = { ...allowed, content: 'PRIVATE-body', old_string: 'PRIVATE-old', new_string: 'PRIVATE-new',
+      edits: [{ new_string: 'PRIVATE-edit' }], patch: 'PRIVATE-patch', extra: 'unrelated' };
+    const { bodyAt, requests } = await invoke({ tool_name: 'MultiEdit', tool_input, cwd: '/workspace' });
+    for (const path of ['/api/guard', '/api/actions']) {
+      expect(bodyAt(path).tool_input).toEqual(allowed);
+      expect(bodyAt(path).cwd).toBe('/workspace');
+      expect(bodyAt(path).tool_input_digest).toBe(toolInputDigest('MultiEdit', tool_input));
+      expect(JSON.parse(bodyAt(path).input_summary).tool_input_summary).toEqual(tool_input);
+    }
+    expect(requests.some(r => r.path.endsWith('/dispatch'))).toBe(false);
+  });
+
+  it('keeps nested bodies and string edits out of the request', async () => {
+    const invoke = signedReview();
+    const { bodyAt, requests } = await invoke({ tool_name: 'Edit',
+      tool_input: { path: 'a', pattern: { content: 'PRIVATE-text' }, edits: 'PRIVATE-edit' } });
+    expect(bodyAt('/api/guard').hook_observation).toBeDefined();
+    expect(bodyAt('/api/actions')).not.toHaveProperty('hook_observation');
+    expect(bodyAt('/api/guard').tool_input).toEqual({ path: 'a' });
+    expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
+  });
+
+  it.each(['raw', 'input', 'patch', 'diff', 'command'])('forwards only apply_patch targets from %s', async key => {
+    const lines = ['*** Add File: a', '*** Update File: b', '*** Move to: c', '*** Delete File: d'];
+    const patch = ['*** Begin Patch', lines[0], '+PRIVATE-text', lines[1], lines[2], '@@', '-PRIVATE-old',
+      '+*** Add File: PRIVATE-fake', lines[3], '*** End Patch'].join('\r\n');
+    const tool_input = key === 'raw' ? patch : { [key]: patch, path: 'unrelated' };
+    const invoke = signedReview();
+    const { bodyAt, requests } = await invoke({ tool_name: 'apply_patch', tool_input });
+    expect(bodyAt('/api/guard').tool_input).toEqual({ patch: lines.join('\n') });
+    expect(bodyAt('/api/actions').tool_input).toEqual({ patch: lines.join('\n') });
+    expect(JSON.stringify(requests)).not.toContain('PRIVATE-');
+  });
+});

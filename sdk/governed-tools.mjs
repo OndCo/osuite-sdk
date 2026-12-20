@@ -12,3 +12,6 @@ export { buildOperationId, validateOperationId, validateInvocation, previewAmoun
 export { principalDelegationDigest, signPrincipalGrant, signPrincipalHop,
   verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
 export { explainOperation } from './approvalStatus.mjs';
+export { targetConnectors } from './governed-tools/target-verification.mjs';
+export { signDocumentRegistration } from './governed-tools/document-claim.mjs';
+export { checkRevocationCoverage, registerRevocationEntry } from './governed-tools/coverage.mjs';

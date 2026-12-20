@@ -1,6 +1,6 @@
 {
   "name": "osuite",
-  "version": "2.27.0",
+  "version": "2.28.0",
   "description": "OSuite governed action SDK for AI agents. Approve, replay, prove, and verify runtime decisions.",
   "type": "module",
   "publishConfig": {
@@ -27,6 +27,9 @@
     "./receipt": {
       "import": "./receipt.mjs"
     },
+    "./buyer-signing": {
+      "import": "./buyer-signing.mjs"
+    },
     "./native-proof": {
       "import": "./native-proof.mjs"
     },
@@ -52,6 +55,7 @@
     "governed-tools.mjs",
     "native-proof.mjs",
     "ambit-receipt.mjs",
+    "buyer-signing.mjs",
     "receipt.mjs",
     "receipt-crypto.mjs",
     "receiptCli.mjs",
