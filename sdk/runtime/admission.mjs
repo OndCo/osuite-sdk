@@ -1,7 +1,10 @@
+import { approvalRolloutReport } from './mcp-destination-format.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson, isObject, isTransientFailure, safeId, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
+import { actionConflict, canonicalJson, sha256, isObject, isTransientFailure, safeId, unconfirmedReason, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
 
-export const REVIEW_DECISIONS = new Set(['require_approval', 'require_dual_approval']);
+export const IDENTITY_REFUSALS = new Set(['AGENT_IDENTITY_REVOKED', 'AGENT_IDENTITY_UNKNOWN', 'AGENT_IDENTITY_KEY_INVALID',
+  'AGENT_IDENTITY_UNAVAILABLE', 'INVALID_AGENT_SIGNATURE', 'SIGNATURE_REQUIRED']);
+const REVIEW_DECISIONS = new Set(['require_approval', 'require_dual_approval']);
 const DECISIONS = new Set(['allow', 'warn', 'block', ...REVIEW_DECISIONS]);
 const closed = (reason, extra = {}) => ({ authorized: false, decision: 'block', reason, retryAutomatically: false, ...extra });
 
@@ -9,6 +12,42 @@ function rolloutSnapshots(payload) {
   const current = isObject(payload?.decision) ? payload.decision : payload;
   return [current?.policy_snapshot, payload?.contracts?.policy_snapshot, payload?.action?.policy_snapshot,
     payload?.action?.proof_bundle?.policy_snapshot, payload?.contracts?.proof_bundle?.policy_snapshot].filter(isObject);
+}
+
+function sameDestination(observation, binding) {
+  return observation?.schema_version === binding.schema_version && observation.evidence_state === 'observed'
+    && observation.server_name === binding.server_name && ['transport', 'source', 'pin_strength', 'definition_sha256']
+      .every(key => observation[key] === binding.actual[key]);
+}
+
+function validDestinationBinding(payload, context, negotiated, current, binding, report, digest) {
+  const dest = binding?.mcp_destination;
+  const rules = Array.isArray(report?.rules) ? report.rules.filter(r => r?.policy_type === 'mcp_destination' && r.mode === 'enforce') : [];
+  const required = negotiated?.mcp_destination_enforced && context.tool_name?.startsWith('mcp__');
+  if (!rules.length && !dest && !required && !current?.mcp_preflight_id && !current?.binding_sha256) return true;
+  if (current.decision === 'block') return true;
+  if (!isObject(dest) || rules.length !== 1 || dest.mode !== 'enforce' || dest.evidence_state !== 'observed'
+      || !digest(dest.actual?.definition_sha256) || !digest(dest.policy_revision) || !digest(dest.policy_context_fingerprint)
+      || !Array.isArray(dest.expected?.definition_sha256) || !dest.expected.definition_sha256.length
+      || !dest.expected.definition_sha256.every(digest) || !Array.isArray(dest.expected.scopes) || !dest.expected.scopes.length
+      || !Array.isArray(dest.expected.allowed_sources) || !dest.expected.allowed_sources.includes(dest.actual.source)
+      || dest.expected.transport !== dest.actual.transport || dest.schema_version !== 'osuite.mcp_destination.v1'
+      || !dest.server_name || dest.tool_use_id !== context.tool_use_id || dest.tool_name !== context.tool_name
+      || dest.mcp_preflight_id !== current.mcp_preflight_id || !/^act_gd_[a-f0-9]{16}$/.test(current.mcp_preflight_id)
+      || current.binding_sha256 !== dest.binding_sha256
+      || ['policy_id', 'policy_version', 'policy_revision', 'reason_code', 'evidence_state'].some(k => rules[0][k] !== dest[k])
+      || (dest.expected.definition_sha256.includes(dest.actual.definition_sha256)
+        ? dest.reason_code !== 'mcp_match' || rules[0].applied_action !== 'allow'
+        : dest.reason_code !== 'mcp_digest_mismatch' || rules[0].applied_action !== 'require_approval'
+          || !REVIEW_DECISIONS.has(current.decision))) return false;
+  if (current === payload) {
+    if (current.action_id !== dest.mcp_preflight_id || dest.policy_context_fingerprint !== binding.policy_context_fingerprint) return false;
+  } else if (!isObject(payload.action?.policy_snapshot) || !isObject(payload.contracts?.policy_snapshot)
+      || payload.action_id !== 'act_mcp_' + sha256(canonicalJson([binding.scope.org_id, dest.mcp_preflight_id]))) return false;
+  const { binding_sha256, ...fields } = dest;
+  return binding_sha256 === sha256('osuite.mcp_destination_binding.v1\n' + canonicalJson({
+    ...binding, policy_context_fingerprint: dest.policy_context_fingerprint, mcp_destination: fields,
+  }));
 }
 
 function rolloutAuthority(payload, context, config, expected) {
@@ -45,7 +84,8 @@ function rolloutAuthority(payload, context, config, expected) {
       || !isObject(current.policy_snapshot) || !snapshots.length
       || current.policy_snapshot.effective_decision !== ({ block: 'deny', warn: 'allow_with_evidence' }[current.decision] || current.decision)
       || snapshots.some(snapshot => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(binding)
-        || canonicalJson(snapshot.rule_rollout) !== canonicalJson(report))
+        || canonicalJson(approvalRolloutReport(snapshot.rule_rollout)) !== canonicalJson(approvalRolloutReport(report)))
+      || !validDestinationBinding(payload, context, negotiated, current, binding, report, digest)
       || (expected && canonicalJson(binding) !== canonicalJson(expected))) return { valid: false, binding: null };
   return { valid: true, binding };
 }
@@ -139,11 +179,55 @@ function installCheck(payload, context) {
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: 'approval_not_requested', response: payload };
 }
 
+// A stored action can outlive its original invocation. Require positive binding
+// evidence on a read, even where older POST replies may omit an echo.
+function matchesRegistration(payload, context, operationId, status, config) {
+  const action = payload?.action;
+  const blocked = payload?.decision?.decision === 'block' && action?.status === 'blocked';
+  const pending = action?.status === 'pending_approval';
+  // Registration may impose review even if preflight allowed the call.
+  if (payload?.action_id !== operationId || !isObject(action) || (!blocked && !pending && action.status !== status)
+      || (!blocked && action.timestamp_end != null) || action.hook_dispatch_at != null || action.approval_redeemed_at != null
+      || action.approval_decision != null || action.approved_at != null || action.approved_by != null
+      || action.action_envelope?.hook_observation
+      || !matchesAction(payload, context, { actionId: operationId })) return false;
+  if (REVIEW_DECISIONS.has(payload.decision?.decision) !== pending
+      || (payload.approval != null && (!pending || payload.approval.state !== 'pending'))) return false;
+
+  const envelope = action.action_envelope;
+  const operation = envelope?.hook_operation;
+  const echoes = [payload, action, envelope, payload.action_envelope, payload.contracts?.action_envelope].filter(isObject);
+  if (echoes.some(value => (value.action_id != null && value.action_id !== operationId)
+      || (config.orgId && value.org_id != null && value.org_id !== config.orgId))) return false;
+  if (action.verified && (!operation || operation.protocol !== 'v1' || !operation.credential_id)) return false;
+  for (const { hook_operation: binding } of echoes) {
+    if (binding != null && (binding.action_id !== operationId || binding.input_digest !== context.tool_input_digest
+        || (config.credentialId && binding.credential_id !== config.credentialId))) return false;
+  }
+  for (const field of ['agent_id', 'runtime_session_id', 'tool_input_digest', 'tool_use_id']) {
+    const values = [action[field], envelope?.[field]];
+    if (field === 'tool_input_digest') values.push(operation?.input_digest);
+    if (!context[field] || !values.includes(context[field])
+        || echoes.some(value => value[field] != null && value[field] !== context[field])) return false;
+  }
+  return true;
+}
+
 export async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(),
-  beforeRelease = async () => true, rememberOperation } = {}) {
+  beforeRelease = async () => true, rememberOperation, destination, recollectDestination, explicitServerName = false } = {}) {
   // MCP and unsigned observations carry scope only on Guard, never on registration.
   const proposal = config.guardObservation ? { ...context, hook_observation: config.guardObservation } : context;
-  const guard = await api.request('POST', '/api/guard', rememberOperation ? { ...proposal, hook_dispatch: 'v1' } : proposal);
+  let preflight = rememberOperation ? { ...proposal, hook_dispatch: 'v1' } : proposal;
+  let observation;
+  if (config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY && config.ruleRollout?.enabled === true
+      && ['claude', 'codex'].includes(config.host) && context.tool_name?.startsWith('mcp__')) {
+    const evidence = await destination;
+    if (evidence !== undefined) {
+      observation = { mcp_destination: evidence, mcp_server_name_explicit: config.host === 'claude' && explicitServerName };
+      preflight = { ...preflight, ...observation };
+    }
+  }
+  const guard = await api.request('POST', '/api/guard', preflight);
   if (!guard.ok) {
     // Rejection, bad evidence and unknown errors are not availability failures.
     if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status,
@@ -153,6 +237,18 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       && config.guardFailureMode === 'allow';
     return { ...closed('guard_unavailable'), decision: failOpen ? 'allow' : 'block', degraded: true,
       phase: 'guard', retrySameOperation: !failOpen, retryAfterSeconds: guard.retryAfterSeconds };
+  }
+  // A refused identity explains itself. It must not read as an unsupported long command.
+  const identityRefused = IDENTITY_REFUSALS.has(guard.body?.code);
+  if (context.command_form && !identityRefused) {
+    const ack = guard.body?.command_form;
+    if (ack?.kind !== 'shell_long_v1' || ack.judged !== 'full' || ack.command_sha256 !== context.command_form.command_sha256) {
+      const rollout = rolloutAuthority(guard.body, context, config);
+      const observeOnly = config.mode === 'observe' && rollout.valid && !rollout.binding
+        && !guard.body?.matched_policies?.includes('builtin:governance_config_change');
+      return closed('long_command_unsupported', { commandLength: context.command_form.command_length,
+        ...(observeOnly ? { observeOnly } : {}) });
+    }
   }
   const requestedDecision = guard.body?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
@@ -166,8 +262,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   }
   // A failed identity has no dispatch capability. Only a fresh server-confirmed
   // observation may warn the host, and it never grants execution authority.
-  if (['AGENT_IDENTITY_REVOKED', 'AGENT_IDENTITY_UNKNOWN', 'AGENT_IDENTITY_KEY_INVALID',
-    'AGENT_IDENTITY_UNAVAILABLE', 'INVALID_AGENT_SIGNATURE', 'SIGNATURE_REQUIRED'].includes(guard.body.code)) {
+  if (identityRefused) {
     const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
     const observeOnly = Boolean(canObserve && proposal.hook_observation
       && requestedDecision === 'warn' && guard.body.observe_only === true && guard.body.authorized === false
@@ -178,7 +273,17 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       && /^hact_[a-f0-9]{64}$/.test(guard.body.review_action_id || '')) {
     return closed('BINDING_MISMATCH', { actionId: guard.body.review_action_id, response: guard.body });
   }
-  const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
+  const dest = rollout.binding?.mcp_destination;
+  if (dest && requestedDecision !== 'block' && (typeof recollectDestination !== 'function'
+      || !sameDestination(observation?.mcp_destination, dest))) return closed('rule_rollout_binding_invalid');
+  const release = async result => {
+    if (!await beforeRelease(result.response)) return finish(closed('action_evidence_changed', { actionId: result.actionId }));
+    if (dest && (!sameDestination(await recollectDestination(), dest) || approvalTime(rollout.binding.expires_at) <= Date.now())) {
+      return finish(closed('mcp_binding_changed', { actionId: result.actionId, phase: 'release' }));
+    }
+    return result;
+  };
+  const operationId = !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
   if (operationId && !rememberOperation(operationId)) return closed('hook_operation_binding_changed', { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: 'v1' } : {};
   const finish = result => ({
@@ -186,7 +291,36 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     ...(operationId ? { hookOperationId: operationId } : {}),
     ...(rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}),
   });
-  const create = fields => api.request('POST', '/api/actions', { ...context, ...binding, ...fields });
+  const create = async (fields, reviewId) => {
+    let fieldsForDestination = observation;
+    if (dest) {
+      fieldsForDestination = { ...observation, mcp_destination: await recollectDestination(),
+        mcp_preflight_id: dest.mcp_preflight_id, binding_sha256: dest.binding_sha256,
+        ...(reviewId ? { mcp_review_action_id: reviewId } : {}) };
+    }
+    if (!fieldsForDestination) {
+      const evidence = await destination;
+      if (evidence !== undefined) fieldsForDestination = { mcp_destination: evidence };
+    }
+    const response = await api.request('POST', '/api/actions', {
+      ...context, ...binding, ...fields, ...fieldsForDestination,
+    }, { readActionConflict: true });
+    // Send a changed sample so the server can retire the original reference.
+    if (dest && !sameDestination(fieldsForDestination.mcp_destination, dest)) {
+      return { ok: false, status: 409, body: { code: 'mcp_binding_changed' } };
+    }
+    return response;
+  };
+  function effectRejection(response, expectedId = operationId) {
+    if (response.ok || response.status !== 409) return null;
+    if (dest && response.body?.code === 'mcp_binding_changed') return finish(closed('mcp_binding_changed',
+      { actionId: expectedId, rejectedStatus: 409 }));
+    const conflict = actionConflict(response.body);
+    if (!conflict || (expectedId && conflict.action_id !== expectedId)) return null;
+    const reason = conflict.code === 'EFFECT_UNRESOLVED' ? 'effect_unresolved' : 'effect_already_committed';
+    return finish(closed(reason, { actionId: conflict.action_id, previousActionId: conflict.previous_action_id,
+      rejectedStatus: 409, phase: 'action_registration', retrySameOperation: false }));
+  }
   if (context.hook_observation) {
     if (!operationId || !canObserve) return finish(closed('observation_posture_unconfirmed'));
     const observed = await create({ status: 'running' });
@@ -194,7 +328,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     if (!observed.ok || action?.status !== 'running' || action.timestamp_end != null
         || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision
         || !matchesAction(observed.body, context, { actionId: operationId })) {
-      return finish(closed('observation_registration_unconfirmed', { actionId: operationId, rejectedStatus: observed.status }));
+      return effectRejection(observed) || finish(closed('observation_registration_unconfirmed', { actionId: operationId, rejectedStatus: observed.status }));
     }
     return finish({ authorized: false, observeOnly: true, observeRecorded: true, actionId: operationId,
       decision: observed.body.decision?.decision, response: observed.body });
@@ -207,59 +341,110 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       const recorded = await create(operationId
         ? { status: 'cancelled', timestamp_end: new Date().toISOString(), error_message: 'CLIENT_BLOCKED' }
         : { status: 'blocked' });
-      if (safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
+      const rejected = effectRejection(recorded);
+      if (rejected) return rejected;
+      if (recorded.ok && safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
       if (!actionId && observeOnly && !recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== 'allow')) {
         return finish(closed('admission_unconfirmed', { rejectedStatus: recorded.status, actionId: operationId }));
       }
     }
     return finish({ ...closed('policy_block'), observeOnly, response: guard.body, actionId });
   }
-  const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running' });
-  if (!created.ok) return finish(closed('admission_unconfirmed', { rejectedStatus: created.status, actionId: operationId,
-    phase: 'action_registration', retrySameOperation: false, retryAfterSeconds: created.retryAfterSeconds }));
+  const status = REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running';
+  const registration = await create({ status });
+  const unconfirmed = () => finish(closed('admission_unconfirmed', { rejectedStatus: registration.status, actionId: operationId,
+    registrationFailure: unconfirmedReason(registration),
+    phase: 'action_registration', retrySameOperation: false, retryAfterSeconds: registration.retryAfterSeconds }));
+  let created = registration;
+  if (!registration.ok) {
+    if (!operationId || !isTransientFailure(registration)) return effectRejection(registration) || unconfirmed();
+    // Read once within the hook budget. Never reconstruct the registration
+    // decision from Guard, a policy snapshot or the stored status.
+    const started = now();
+    const timeoutMs = Math.min(1000, Math.floor((config.registrationReadDeadlineMs ?? Infinity) - started));
+    if (timeoutMs < 1) return unconfirmed();
+    try {
+      created = await api.request('GET', `/api/actions/${encodeURIComponent(operationId)}`, undefined, { timeoutMs, confirmRegistration: true });
+    } catch { return unconfirmed(); }
+    if (now() - started >= timeoutMs) return unconfirmed();
+    if (created?.ok === false && created.status === 404 && (created.error === undefined || created.error === 'http_error')) {
+      return finish(closed('action_not_registered', { actionId: operationId, phase: 'action_registration',
+        rejectedStatus: 404, retrySameOperation: true }));
+    }
+    if (created?.ok !== true || !matchesRegistration(created.body, context, operationId, status, config)) return unconfirmed();
+  }
   if (operationId && created.body?.action_id !== operationId) return finish(closed('hook_operation_binding_changed', { actionId: operationId }));
-  if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed('rule_rollout_binding_invalid');
+  // A stricter result, or the preserved preflight floor, can open a new
+  // review. From then on require the exact registration context as well.
+  const reviewBinding = dest && created.body?.action?.status === 'pending_approval'
+    ? { ...rollout.binding, policy_context_fingerprint: created.body.decision?.policy_context_fingerprint } : rollout.binding;
+  if (!rolloutAuthority(created.body, context, config, reviewBinding).valid) {
+    return registration.ok ? closed('rule_rollout_binding_invalid') : unconfirmed();
+  }
+  if (dest && created.body.action?.approval_redeemed_at != null) return closed('approval_not_confirmed');
   const diagnostic = installCheck(created.body, context);
-  if (diagnostic) return finish(diagnostic);
+  if (diagnostic) return registration.ok ? finish(diagnostic) : unconfirmed();
   let result = finish(actionAdmission(created.body, requestedDecision, context));
-  if (result.authorized) return await beforeRelease(result.response) ? result : finish(closed('action_evidence_changed', { actionId: result.actionId }));
-  if (result.decision !== 'require_approval') return result;
+  if (result.authorized) {
+    if (dest) return release(result);
+    if (await beforeRelease(result.response)) return result;
+    return registration.ok ? finish(closed('action_evidence_changed', { actionId: result.actionId })) : unconfirmed();
+  }
+  if (!registration.ok && created.body.action.status === 'blocked' && created.body.decision?.decision === 'block') {
+    return finish(closed('policy_block', { actionId: operationId }));
+  }
+  if (result.decision !== 'require_approval') return registration.ok ? result : unconfirmed();
   if (canObserve) return { ...result, observeOnly: true };
 
   const expected = { actionId: result.actionId, fingerprint: cavaFingerprint(created.body) };
   const waitMs = Math.max(0, Math.min(config.approvalWaitMs ?? 30000, 600000));
-  const deadline = now() + waitMs;
-  while (now() < deadline) {
-    await sleep(Math.min(3000, Math.max(0, deadline - now())));
-    if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed('rule_rollout_expired', { actionId: expected.actionId });
-    const polled = await api.request('GET', `/api/actions/${encodeURIComponent(expected.actionId)}`, undefined, {
-      timeoutMs: Math.max(1, Math.min(2500, deadline - now())),
-    });
-    if (!polled.ok) {
-      if ([401, 403, 409].includes(polled.status)) return closed('approval_access_rejected', { actionId: expected.actionId, rejectedStatus: polled.status });
-      continue;
-    }
-    const action = polled.body?.action || polled.body;
-    if (!matchesAction(polled.body, context, expected)) return closed('approval_binding_mismatch', { actionId: expected.actionId });
-    if (rollout.binding) {
-      const snapshots = rolloutSnapshots(polled.body);
-      if (!snapshots.length || snapshots.some(snapshot => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(rollout.binding))) {
-        return closed('rule_rollout_binding_invalid', { actionId: expected.actionId });
+  const resume = config.beginApprovalWait?.(waitMs);
+  let held;
+  try {
+    held = await pollApproval();
+  } finally {
+    resume?.();
+  }
+  if (held) return held;
+
+  // GET observes a grant. Only this fresh POST may redeem it. Never retry a lost reply.
+  const current = await create({ status: 'running' }, expected.actionId);
+  if (!current.ok) return effectRejection(current, expected.actionId)
+    || closed('admission_unconfirmed', { actionId: expected.actionId, rejectedStatus: current.status });
+  if (!rolloutAuthority(current.body, context, config, reviewBinding).valid) return closed('rule_rollout_binding_invalid', { actionId: expected.actionId });
+  result = finish(actionAdmission(current.body, dest ? 'require_approval' : 'allow', context, expected));
+  if (result.authorized && dest) return release(result);
+  if (result.authorized && !await beforeRelease(result.response)) return finish(closed('action_evidence_changed', { actionId: result.actionId }));
+  return result;
+
+  async function pollApproval() {
+    const deadline = now() + waitMs;
+    while (now() < deadline) {
+      await sleep(Math.min(3000, Math.max(0, deadline - now())));
+      if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed('rule_rollout_expired', { actionId: expected.actionId });
+      const polled = await api.request('GET', `/api/actions/${encodeURIComponent(expected.actionId)}`, undefined, {
+        timeoutMs: Math.max(1, Math.min(2500, deadline - now())),
+      });
+      if (!polled.ok) {
+        if ([401, 403, 409].includes(polled.status)) return closed('approval_access_rejected', { actionId: expected.actionId, rejectedStatus: polled.status });
+        continue;
       }
+      const action = polled.body?.action || polled.body;
+      if (!matchesAction(polled.body, context, expected)) return closed('approval_binding_mismatch', { actionId: expected.actionId });
+      if (rollout.binding) {
+        const snapshots = rolloutSnapshots(polled.body);
+        if (!snapshots.length || snapshots.some(snapshot => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(reviewBinding))) {
+          return closed('rule_rollout_binding_invalid', { actionId: expected.actionId });
+        }
+      }
+      if (action.status === 'pending_approval') continue;
+      if (action.status !== 'running') return closed('approval_closed', { actionId: expected.actionId });
+      if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed('execution_outcome_unknown', { actionId: expected.actionId });
+      if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === 'denied') {
+        return closed('approval_not_confirmed', { actionId: expected.actionId });
+      }
+      return null;
     }
-    if (action.status === 'pending_approval') continue;
-    if (action.status !== 'running') return closed('approval_closed', { actionId: expected.actionId });
-    if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed('execution_outcome_unknown', { actionId: expected.actionId });
-    if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === 'denied') {
-      return closed('approval_not_confirmed', { actionId: expected.actionId });
-    }
-    // GET observes a grant. Only this fresh POST may redeem it. Never retry a lost reply.
-    const current = await create({ status: 'running' });
-    if (!current.ok) return closed('admission_unconfirmed', { actionId: expected.actionId, rejectedStatus: current.status });
-    if (!rolloutAuthority(current.body, context, config, rollout.binding).valid) return closed('rule_rollout_binding_invalid', { actionId: expected.actionId });
-    result = finish(actionAdmission(current.body, 'allow', context, expected));
-    if (result.authorized && !await beforeRelease(result.response)) return finish(closed('action_evidence_changed', { actionId: result.actionId }));
     return result;
   }
-  return result;
 }

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { OBSERVE_WARNING } from '../runtime/posture.mjs';
 
-const labels = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', sdk: 'SDK', mcp: 'MCP' };
+const labels = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor (now Grok Build)', sdk: 'SDK', mcp: 'MCP' };
 const clean = text => String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
 export const next = 'Next  osuite status · osuite decisions list · osuite help agents';
 

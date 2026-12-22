@@ -22,7 +22,7 @@ export class ControlledTransferError extends Error {
   constructor(code, details = {}) {
     const unknown = code === 'OUTCOME_UNKNOWN';
     const message = unknown
-      ? 'Matoi could not confirm the outcome. The mutation may have reached the resource. Retry only status(operationId) with the original ID. Verify the resource owner’s signed receipt or reconcile with the resource owner. Never resend the mutation or replace the operation ID.'
+      ? 'Matoi could not confirm the outcome. The mutation may have reached the resource. Retry only status(operationId) with the original ID. Verify the resource owner\'s signed receipt or reconcile with the resource owner. Never resend the mutation or replace the operation ID.'
       : 'Inspect configuration or current authority. No automatic retry is permitted.';
     super(unknown ? `Matoi ${code}: ${message}` : `Matoi ${code}`);
     this.name = 'ControlledTransferError';

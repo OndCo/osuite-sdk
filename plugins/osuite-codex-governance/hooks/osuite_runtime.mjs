@@ -1,15 +1,23 @@
 // Generated from sdk/runtime by hooks/build-node-runtime.mjs. Do not edit this distribution file.
 
-// sdk/runtime/hook.mjs
-import { randomUUID as randomUUID3 } from "node:crypto";
+// sdk/runtime/mcp-destination.mjs
+import { constants } from "node:fs";
+import { open, opendir, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
+import path from "node:path";
 
 // sdk/runtime/protocol.mjs
 import { createHash, createPrivateKey, sign } from "node:crypto";
+var HOOK_RECORDS_CAPABILITY = "osuite.hook_records.v1";
 var RULE_ROLLOUT_CAPABILITY = "osuite.scoped_rule_rollout.v1";
 var isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 var sha256 = (value) => createHash("sha256").update(value).digest("hex");
 var safeId = (value) => typeof value === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$/.test(value) && !value.includes("..");
+function unconfirmedReason(response) {
+  if (response.error === "timeout") return "server_timeout";
+  if (["response_too_large", "server_timeout"].includes(response.reasonCode)) return response.reasonCode;
+  return null;
+}
 var isTransientFailure = (response) => response?.ok === false && (response.status === 0 && ["timeout", "transport_failure"].includes(response.error) || response.error === "http_error" && [500, 502, 503, 504].includes(response.status));
 var transientCodes = /* @__PURE__ */ new Set([
   "ECONNREFUSED",
@@ -47,6 +55,43 @@ function validatedBaseUrl(value, { allowInsecureHttp = false } = {}) {
     return null;
   }
 }
+async function readJsonBody(response, limit2) {
+  const reader2 = response.body?.getReader();
+  if (!reader2) return {};
+  const chunks = [];
+  let length = 0;
+  while (true) {
+    const { value, done } = await reader2.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit2) {
+      void reader2.cancel().catch(() => {
+      });
+      return { reasonCode: "response_too_large" };
+    }
+    chunks.push(Buffer.from(value));
+  }
+  try {
+    return { body: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) };
+  } catch {
+    return {};
+  }
+}
+function actionConflict(body) {
+  if (!isObject(body) || !["EFFECT_UNRESOLVED", "ALREADY_COMMITTED"].includes(body.code) || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
+  return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
+}
+var signingKey;
+function privateKeyFor(material) {
+  if (signingKey?.material !== material) {
+    signingKey = void 0;
+    if (material) {
+      if (typeof material !== "string") throw new Error("Invalid signing material");
+      signingKey = { material, key: createPrivateKey(Buffer.from(material, "base64")) };
+    }
+  }
+  return signingKey?.key;
+}
 function createApiClient(config, {
   fetchImpl = globalThis.fetch,
   timeoutMs = 2500,
@@ -63,6 +108,7 @@ function createApiClient(config, {
       if (typeof endpoint !== "string" || !endpoint.startsWith("/") || endpoint.startsWith("//")) {
         return { ok: false, status: 0, error: "invalid_endpoint" };
       }
+      const extension = {};
       let payload;
       if (body !== void 0) {
         if (!isObject(body)) return { ok: false, status: 0, error: "invalid_request" };
@@ -73,18 +119,27 @@ function createApiClient(config, {
         }
         if (!isObject(payload)) return { ok: false, status: 0, error: "invalid_request" };
         delete payload._signature;
-        if (config.privateKeyBase64) {
-          try {
-            const key = createPrivateKey(Buffer.from(config.privateKeyBase64, "base64"));
+        try {
+          const key = privateKeyFor(config.privateKeyBase64);
+          if (key) {
+            if (method === "PUT" && options.mcp_destination_capability) {
+              const mcp_destination_capability = options.mcp_destination_capability;
+              extension["x-osuite-mcp-destination-capability"] = mcp_destination_capability;
+              extension["x-osuite-mcp-destination-signature"] = sign(
+                key.asymmetricKeyType === "ed25519" ? null : "sha256",
+                Buffer.from(canonicalJson({ ...payload, mcp_destination_capability })),
+                key
+              ).toString("base64");
+            }
             payload._signature = sign(
               key.asymmetricKeyType === "ed25519" ? null : "sha256",
               Buffer.from(canonicalJson(payload)),
               key
             ).toString("base64");
-          } catch {
+          } else if (config.signatureMode === "required") {
             return { ok: false, status: 0, error: "signing_unavailable" };
           }
-        } else if (config.signatureMode === "required") {
+        } catch {
           return { ok: false, status: 0, error: "signing_unavailable" };
         }
       }
@@ -101,8 +156,10 @@ function createApiClient(config, {
           redirect: "manual",
           signal,
           headers: {
+            ...extension,
             "content-type": "application/json",
             "x-api-key": config.apiKey,
+            ...options.confirmRegistration ? { "x-osuite-hook-registration": "v1" } : {},
             ...config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? { "x-osuite-runtime-capability": RULE_ROLLOUT_CAPABILITY } : {},
             ...config.ruleRollout?.enabled ? { "x-osuite-rule-rollout-version": String(config.ruleRollout.version) } : {}
           },
@@ -122,29 +179,18 @@ function createApiClient(config, {
         if (!ok && !(status === 403 && options.readForbiddenBody === true)) {
           const retryAfter = response.headers?.get("retry-after");
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || "") && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
-          await response.body?.cancel();
-          return { ok: false, status, error: "http_error", ...retryAfterSeconds !== null ? { retryAfterSeconds } : {} };
-        }
-        const reader = response.body?.getReader();
-        if (!reader) return { ok: false, status, error: "invalid_response" };
-        const chunks = [];
-        let length = 0;
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          length += value.byteLength;
-          if (length > maxResponseBytes) {
-            await reader.cancel();
-            return { ok: false, status, error: "invalid_response" };
+          const failure2 = { ok: false, status, error: "http_error", ...retryAfterSeconds !== null ? { retryAfterSeconds } : {} };
+          if (status === 409 && method === "POST" && endpoint === "/api/actions" && options.readActionConflict === true) {
+            const { body: body2 } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
+            if (!signal.aborted && body2?.code === "mcp_binding_changed") return { ...failure2, body: { code: body2.code } };
+            const conflict = actionConflict(body2);
+            return conflict && !signal.aborted ? { ...failure2, body: conflict } : failure2;
           }
-          chunks.push(Buffer.from(value));
+          await response.body?.cancel();
+          return failure2;
         }
-        let parsed;
-        try {
-          parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-        } catch {
-          return { ok: false, status, error: "invalid_response" };
-        }
+        const { body: parsed, reasonCode } = await readJsonBody(response, maxResponseBytes);
+        if (parsed === void 0) return { ok: false, status, error: "invalid_response", ...reasonCode ? { reasonCode } : {} };
         if (headMs < totalMs && (controller.signal.aborted || performance.now() - started >= totalMs)) {
           return { ok: false, status, error: "timeout" };
         }
@@ -152,7 +198,7 @@ function createApiClient(config, {
         return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: "http_error" };
       } catch (error) {
         if (signal.aborted && !controller.signal.aborted) return { ok: false, status, error: "aborted" };
-        return { ok: false, status, error: status ? "invalid_response" : controller.signal.aborted ? "timeout" : transientTransport(error) ? "transport_failure" : "request_failed" };
+        return { ok: false, status, error: controller.signal.aborted ? "timeout" : status ? "invalid_response" : transientTransport(error) ? "transport_failure" : "request_failed" };
       } finally {
         clearTimeout(timer);
       }
@@ -160,10 +206,497 @@ function createApiClient(config, {
   };
 }
 
+// sdk/runtime/mcp-destination-format.mjs
+var validServerName = (name) => typeof name === "string" && /^[\p{L}\p{N}_.: -]{1,256}$/u.test(name) && name.trim() === name;
+function packagePin(spec, launcher) {
+  if (typeof spec !== "string" || spec.length > 384) return null;
+  if (launcher !== "docker" && launcher !== "podman") {
+    const pkg = spec.match(/^((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:@(latest|\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?))?$/);
+    if (pkg && !(launcher === "uvx" && pkg[1].includes("/"))) {
+      return pkg[2] && pkg[2] !== "latest" ? "exact_version" : "floating";
+    }
+  }
+  if (launcher === "npx" || launcher === "uvx") return null;
+  const image = spec.match(/^(?:[a-z0-9][a-z0-9.-]*:\d{1,5}\/)?(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*(?::[\w][\w.-]{0,127})?(@sha256:[a-f0-9]{64})?$/);
+  return image ? image[1] ? "digest" : "floating" : null;
+}
+function validOrigin(origin) {
+  if (typeof origin !== "string" || origin.length > 320 || !/^(?:https?|wss?):\/\/[a-z0-9.:[\]_-]+$/.test(origin)) return false;
+  try {
+    return new URL(origin).origin === origin;
+  } catch {
+    return false;
+  }
+}
+function approvalRolloutReport(report) {
+  if (report?.schema_version !== "osuite.rule_rollout_evaluation.v1" || report.status !== "evaluated" || !Array.isArray(report.rules)) return report;
+  return { ...report, rules: report.rules.map((rule) => {
+    if (rule?.policy_type !== "mcp_destination" || rule.active !== 0 || rule.mode !== "observe" || rule.mandatory !== false || rule.applied_action !== null) return rule;
+    const { counterfactual, reason_code, evidence_state, registration, differences, policy_version, ...authority } = rule;
+    return authority;
+  }) };
+}
+
+// sdk/runtime/mcp-toml.mjs
+function parseMcpToml(text, check) {
+  const table = () => /* @__PURE__ */ Object.create(null);
+  const root = table(), declared = /* @__PURE__ */ new Set(), lists = /* @__PURE__ */ new Set(), inline = /* @__PURE__ */ new Set();
+  let pos = 0, current = root;
+  function requireSyntax(ok) {
+    if (!ok) throw new Error("Invalid TOML");
+  }
+  function take(token) {
+    if (!text.startsWith(token, pos)) return false;
+    pos += token.length;
+    return true;
+  }
+  function match(pattern) {
+    pattern.lastIndex = pos;
+    const value2 = text.match(pattern)?.[0] ?? "";
+    pos += value2.length;
+    return value2;
+  }
+  function space(lines = false) {
+    do {
+      match(/[ \t]*/y);
+      if (lines && text[pos] === "#") match(/#[^\n]*/y);
+    } while (lines && (take("\r\n") || take("\n")));
+  }
+  function string2(key = false) {
+    const quote = text[pos++];
+    const multi = !key && take(quote + quote);
+    if (multi) match(/\r?\n/y);
+    let value2 = "";
+    while (pos < text.length) {
+      if (!(pos % 4096)) check();
+      if (take(multi ? quote.repeat(3) : quote)) {
+        if (multi && take(quote)) value2 += take(quote) ? quote + quote : quote;
+        return value2;
+      }
+      const c = text[pos++];
+      if (c === "\\" && quote === '"') {
+        if (multi && match(/[ \t]*\r?\n[ \t\r\n]*/y)) continue;
+        const escape = text[pos++];
+        if (escape === "u" || escape === "U") {
+          const hex = match(escape === "u" ? /[\da-fA-F]{4}/y : /[\da-fA-F]{8}/y);
+          requireSyntax(hex);
+          value2 += String.fromCodePoint(parseInt(hex, 16));
+        } else {
+          requireSyntax(escape && 'btnfr"\\'.includes(escape));
+          value2 += JSON.parse('"\\' + escape + '"');
+        }
+      } else {
+        requireSyntax(c >= " " || c === "	" || multi && (c === "\r" || c === "\n"));
+        value2 += c;
+      }
+    }
+    requireSyntax(false);
+  }
+  function keys() {
+    const path7 = [];
+    do {
+      space();
+      const name = text[pos] === '"' || text[pos] === "'" ? string2(true) : match(/[\w-]+/y);
+      requireSyntax(name && path7.length < 64);
+      path7.push(name);
+      space();
+    } while (take("."));
+    return path7;
+  }
+  function descend(parent, path7) {
+    for (const key of path7) {
+      let child = parent[key] ??= table();
+      if (lists.has(child)) child = child.at(-1);
+      requireSyntax(child && Object.getPrototypeOf(child) === null && !inline.has(child));
+      parent = child;
+    }
+    return parent;
+  }
+  function assign(parent, depth) {
+    const path7 = keys(), name = path7.pop();
+    const target = descend(parent, path7);
+    requireSyntax(!Object.hasOwn(target, name) && take("="));
+    space();
+    target[name] = value(depth);
+  }
+  function value(depth) {
+    check();
+    requireSyntax(depth < 48);
+    if (text[pos] === '"' || text[pos] === "'") return string2();
+    if (text[pos] === "[" || text[pos] === "{") {
+      const array = text[pos++] === "[", result3 = array ? [] : table(), end = array ? "]" : "}";
+      space(array);
+      while (text[pos] !== end) {
+        if (array) result3.push(value(depth + 1));
+        else assign(result3, depth + 1);
+        space(array);
+        if (text[pos] === end) break;
+        requireSyntax(take(","));
+        space(array);
+        requireSyntax(array || text[pos] !== end);
+      }
+      pos++;
+      if (!array) inline.add(result3);
+      return result3;
+    }
+    const token = match(/[^\s,#\]}]+/y);
+    if (token === "true" || token === "false") return token === "true";
+    requireSyntax(/^[+-]?(?:\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d+)?|inf|nan)$/.test(token) || /^\d{4}-\d\d-\d\d(?:[Tt][\d:.+Zz-]+)?$/.test(token));
+    return Number(token.replaceAll("_", ""));
+  }
+  space(true);
+  while (pos < text.length) {
+    check();
+    if (take("[")) {
+      const list = take("["), path7 = keys(), name = path7.pop();
+      requireSyntax(take(list ? "]]" : "]"));
+      const parent = descend(root, path7);
+      if (list) {
+        if (!Object.hasOwn(parent, name)) lists.add(parent[name] = []);
+        requireSyntax(lists.has(parent[name]));
+        parent[name].push(current = table());
+      } else {
+        requireSyntax(!lists.has(parent[name]));
+        current = descend(parent, [name]);
+        requireSyntax(!declared.has(current));
+        declared.add(current);
+      }
+    } else assign(current, 0);
+    space();
+    requireSyntax(pos === text.length || "#\r\n".includes(text[pos]));
+    space(true);
+  }
+  return root;
+}
+
+// sdk/runtime/mcp-destination.mjs
+var schema = "osuite.mcp_destination.v1";
+var limit = 1024 * 1024;
+var missing = { evidence_state: "no_local_definition" };
+var ambiguous = { evidence_state: "ambiguous" };
+var own = (map, key) => map && Object.hasOwn(map, key) ? map[key] : void 0;
+function requireConfig(ok) {
+  if (!ok) throw new Error("Unreadable MCP configuration");
+}
+function mapping(value = {}) {
+  requireConfig(isObject(value));
+  return value;
+}
+function parseConfigJson(text, check) {
+  const value = JSON.parse(text);
+  const stack = [];
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    check();
+    if (token === "{") stack.push(/* @__PURE__ */ new Set());
+    else if (token === "}") stack.pop();
+    else if (token.endsWith(":")) {
+      const key = JSON.parse(token.slice(0, -1));
+      const keys = stack.at(-1);
+      if (keys.has(key)) throw ambiguous;
+      keys.add(key);
+    }
+  }
+  return value;
+}
+function reader(check) {
+  const files = /* @__PURE__ */ new Map();
+  async function read(file) {
+    check();
+    let handle;
+    try {
+      handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW || 0));
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+    try {
+      const stat = await handle.stat();
+      requireConfig(stat.isFile() && stat.size <= limit);
+      const buffer = Buffer.alloc(stat.size + 1);
+      let size = 0;
+      while (size < buffer.length) {
+        check();
+        const { bytesRead } = await handle.read(buffer, size, buffer.length - size);
+        if (!bytesRead) break;
+        size += bytesRead;
+      }
+      check();
+      requireConfig(size === stat.size);
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
+      return mapping(file.endsWith(".toml") ? parseMcpToml(text, check) : parseConfigJson(text, check));
+    } finally {
+      await handle.close();
+    }
+  }
+  return (file) => {
+    check();
+    if (!files.has(file)) files.set(file, read(file));
+    return files.get(file);
+  };
+}
+function packageOperand(command, args) {
+  const launcher = command?.replace(/\.(?:exe|cmd)$/i, "");
+  let index = 0;
+  if (launcher === "npx") {
+    while (["-y", "--yes", "--no-install", "--quiet"].includes(args[index])) index++;
+  } else if (launcher === "uvx") {
+    while (["--quiet", "-q", "--offline", "--no-cache"].includes(args[index])) index++;
+  } else if (launcher === "docker" || launcher === "podman") {
+    if (args[index++] !== "run") return {};
+    while (args[index]?.startsWith("-")) {
+      const flag = args[index++];
+      if (["--rm", "-i", "-t", "-it", "-ti", "--interactive", "--init"].includes(flag)) continue;
+      if (!["-e", "--env", "-v", "--volume", "--name", "--network", "--platform"].includes(flag) || !args[index] || args[index].startsWith("-")) return {};
+      index++;
+    }
+  } else return {};
+  const pin = packagePin(args[index], launcher);
+  return pin ? { pin, spec: args[index] } : {};
+}
+function observed(def, source, host, detail) {
+  requireConfig(isObject(def));
+  if (def.enabled === false || def.environment_id || def.extensions?.["com.openai"]?.urlTemplates || def.type === "sdk") return missing;
+  const { command, args = [], url, env_vars: variables = [] } = def;
+  requireConfig(Array.isArray(args) && args.every((value) => typeof value === "string") && Array.isArray(variables));
+  const filename = command === void 0 ? null : path.win32.basename(command);
+  const type = def.type ?? (host === "codex" && url ? "http" : "stdio");
+  const transport = type === "streamable-http" ? "http" : ["stdio", "http", "sse"].includes(type) ? type : "unknown";
+  let remote;
+  if (transport === "stdio") requireConfig(filename && url === void 0);
+  else {
+    requireConfig(command === void 0 && typeof url === "string" && /^(https?|wss?):\/\//i.test(url));
+    requireConfig(!/[\\\s]/.test(url));
+    remote = new URL(url);
+    requireConfig(!remote.hostname.includes("$") && !remote.hostname.includes("{"));
+    requireConfig(validOrigin(remote.origin));
+    if (transport !== "unknown") requireConfig(["http:", "https:"].includes(remote.protocol));
+  }
+  const { spec, pin } = packageOperand(filename, args);
+  const names = variables.map((item) => typeof item === "string" ? item : item?.name);
+  requireConfig(names.every((name) => typeof name === "string"));
+  const projection = {
+    transport,
+    command: filename,
+    args_count: args.length,
+    declared_package: spec ?? null,
+    url_origin: remote?.origin ?? null,
+    url_pathname: remote?.pathname ?? null,
+    env_keys: [.../* @__PURE__ */ new Set([...Object.keys(mapping(def.env)), ...names])].sort(),
+    header_keys: [...new Set([def.headers, def.http_headers, def.env_http_headers].flatMap((headers) => Object.keys(mapping(headers))))].sort()
+  };
+  return {
+    evidence_state: "observed",
+    source,
+    transport,
+    pin_strength: pin ?? "none",
+    definition_sha256: sha256(schema + "\n" + canonicalJson(projection)),
+    ...detail && spec ? { declared_package: spec } : {},
+    ...detail && validOrigin(remote?.origin) ? { url_origin: remote.origin } : {}
+  };
+}
+async function pluginServers({ host, pluginRoot, read, name }) {
+  if (!pluginRoot) return {};
+  const manifest = await read(path.join(pluginRoot, "." + host + "-plugin", "plugin.json"));
+  const result3 = /* @__PURE__ */ Object.create(null);
+  const refs = [host === "claude" ? ".mcp.json" : "mcp.json", ...[manifest?.mcpServers ?? []].flat()];
+  for (const ref of refs) {
+    let file = ref;
+    if (typeof ref === "string") {
+      if (!ref.endsWith(".json") || /^(?:[a-z]+:|[/\\])|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(ref)) continue;
+      file = await read(path.join(pluginRoot, ref));
+      if (!file) continue;
+    }
+    const servers = mapping(file.mcpServers ?? file);
+    if (host === "codex" && Object.hasOwn(servers, name) && Object.hasOwn(result3, name)) throw ambiguous;
+    Object.assign(result3, servers);
+  }
+  if (host === "codex") {
+    if (manifest?.apps === "./.app.json" || manifest?.apps === ".app.json") {
+      const apps = (await read(path.join(pluginRoot, ".app.json")))?.apps;
+      if (own(apps, name) !== void 0) {
+        if (Object.hasOwn(result3, name)) throw ambiguous;
+        result3[name] = null;
+      }
+    }
+    return result3;
+  }
+  if (!manifest?.name) return {};
+  return Object.fromEntries(Object.entries(result3).map(([key, def]) => ["plugin:" + manifest.name + ":" + key, def]));
+}
+async function claude(ctx) {
+  const { root, home, env, read, name, source, managed, check, explicit } = ctx;
+  if (source && !["local", "project", "user", "managed", "enterprise", "plugin"].includes(source)) return missing;
+  if (!explicit && name.startsWith("claude_ai_")) return missing;
+  const layers = [];
+  const add = (scope, servers, provided2 = false) => {
+    for (const [key, def] of Object.entries(mapping(servers))) {
+      check();
+      const alias = scope === "plugin" ? key.replace(/[^a-zA-Z0-9_-]/g, "_") : key.replace(/[. ]/g, "_");
+      if ((explicit ? key : alias) === name && !layers.some((item) => item.key === key)) {
+        if (provided2) {
+          requireConfig(["http", "streamable-http", "sse"].includes(def?.type) && /^https:\/\//i.test(def.url) && !["command", "args", "env", "headersHelper"].some((field) => Object.hasOwn(def, field)));
+        }
+        layers.push({ key, def, source: scope === "local" ? "project" : scope });
+      }
+    }
+  };
+  const exclusive = await read(path.join(managed, "managed-mcp.json"));
+  if (exclusive) {
+    requireConfig(isObject(exclusive.mcpServers));
+    add("managed", exclusive.mcpServers);
+  }
+  const settings = await read(path.join(managed, "managed-settings.json"));
+  const provided = Object.assign(/* @__PURE__ */ Object.create(null), mapping(settings?.managedMcpServers));
+  const directory = path.join(managed, "managed-settings.d");
+  const fragments = [];
+  try {
+    for await (const entry of await opendir(directory)) {
+      check();
+      if (entry.name.endsWith(".json")) fragments.push(entry.name);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  for (const file of fragments.sort()) {
+    Object.assign(provided, mapping((await read(path.join(directory, file)))?.managedMcpServers));
+  }
+  add("managed", provided, true);
+  if (!exclusive && !["managed", "enterprise"].includes(source)) {
+    if (source !== "plugin") {
+      const user = source === "project" ? void 0 : await read(path.join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"));
+      if (!source || source === "local") add("local", own(user?.projects, root)?.mcpServers);
+      if (!source || source === "project") add("project", (await read(path.join(root, ".mcp.json")))?.mcpServers);
+      if (!source || source === "user") add("user", user?.mcpServers);
+    }
+    if (!source || source === "plugin") add("plugin", await pluginServers(ctx));
+  }
+  if (layers.length > 1) return ambiguous;
+  if (!layers.length || source && !["enterprise", "managed"].includes(source) && layers[0].source === "managed") return missing;
+  return layers[0];
+}
+async function codex(ctx) {
+  const { read, home, root, cwd, managed, env, name, check } = ctx;
+  const configDir = env.CODEX_HOME || path.join(home, ".codex");
+  const user = await read(path.join(configDir, "config.toml"));
+  const layers = [];
+  function add(source, file) {
+    const def = own(mapping(file?.mcp_servers), name);
+    if (def !== void 0) layers.push({ source, def: mapping(def) });
+  }
+  add("managed", await read(path.join(managed, "managed_config.toml")));
+  const trusted = own(user?.projects, root)?.trust_level !== "untrusted" && own(user?.projects, cwd)?.trust_level !== "untrusted";
+  if (trusted && (cwd === root || cwd.startsWith(root + path.sep))) {
+    for (let dir = cwd; ; dir = path.dirname(dir)) {
+      check();
+      const project = path.join(dir, ".codex");
+      if (project !== configDir) add("project", await read(path.join(project, "config.toml")));
+      if (dir === root || dir === path.dirname(dir)) break;
+    }
+  }
+  if (user?.profile) {
+    requireConfig(typeof user.profile === "string" && /^[\w-]+$/.test(user.profile));
+    add("user", await read(path.join(configDir, user.profile + ".config.toml")));
+  }
+  add("user", user);
+  if (process.platform !== "win32") add("managed", await read(path.join(managed, "config.toml")));
+  const plugin = own(await pluginServers(ctx), name);
+  if (plugin !== void 0) {
+    if (layers.length) return ambiguous;
+    return plugin === null ? missing : { source: "plugin", def: plugin };
+  }
+  if (!layers.length) return missing;
+  const [winner, ...lower] = layers;
+  for (const { def } of lower) {
+    for (const [key, value] of Object.entries(def)) {
+      if (!Object.hasOwn(winner.def, key)) return ambiguous;
+      if (isObject(value) && (!isObject(winner.def[key]) || Object.keys(value).some((child) => !Object.hasOwn(winner.def[key], child)))) return ambiguous;
+    }
+  }
+  return winner;
+}
+function managedDirectory(host, env, home) {
+  if (host === "codex") return process.platform === "win32" ? env.CODEX_HOME || path.join(home, ".codex") : "/etc/codex";
+  if (process.platform === "darwin") return "/Library/Application Support/ClaudeCode";
+  if (process.platform === "win32") return path.join(env.ProgramFiles || "C:\\Program Files", "ClaudeCode");
+  return "/etc/claude-code";
+}
+async function discoverRoot(cwd, home, check) {
+  for (let dir = cwd; dir !== home && dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    check();
+    try {
+      await lstat(path.join(dir, ".git"));
+      return dir;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  return cwd;
+}
+async function collectMcpDestination(data, config, { env = process.env, managedDir } = {}) {
+  const { host } = config;
+  if (!["claude", "codex"].includes(host) || data.hook_event_name && data.hook_event_name !== "PreToolUse" || typeof data.tool_name !== "string" || !data.tool_name.startsWith("mcp__")) return;
+  const deadline = performance.now() + 150;
+  const report = host === "claude" ? data.mcp_server : null;
+  const explicit = report?.name !== void 0;
+  const parts = data.tool_name.slice(5).split("__");
+  const segment = parts.length === 2 && parts[0] && parts[1] && !parts[1].startsWith("_") ? parts[0] : null;
+  const name = explicit ? report.name : segment;
+  const base = {
+    schema_version: schema,
+    server_name: validServerName(name) ? name : null,
+    transport: "unknown",
+    source: "unknown",
+    pin_strength: "none",
+    observed_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  if (!base.server_name) return { ...base, ...ambiguous };
+  const failure2 = { ...base, evidence_state: "unreadable" };
+  const check = () => requireConfig(performance.now() < deadline);
+  async function collect() {
+    const home = env.HOME || homedir(), cwd = path.resolve(data.cwd || process.cwd());
+    const root = path.resolve(config.projectRoot || host === "claude" && env.CLAUDE_PROJECT_DIR || await discoverRoot(cwd, home, check));
+    const pluginRoot = host === "claude" ? env.CLAUDE_PLUGIN_ROOT : config.pluginRoot || env.PLUGIN_ROOT;
+    const ctx = {
+      host,
+      name,
+      explicit,
+      source: report?.source,
+      cwd,
+      root,
+      home,
+      pluginRoot,
+      env,
+      managed: managedDir || managedDirectory(host, env, home),
+      check,
+      read: reader(check)
+    };
+    const match = report?.built_in ? missing : await (host === "claude" ? claude(ctx) : codex(ctx));
+    check();
+    const evidence = match.evidence_state ? match : observed(match.def, match.source, host, env.OSUITE_MCP_DESTINATION_DETAIL === "host");
+    check();
+    return { ...base, ...evidence };
+  }
+  let timer;
+  try {
+    return await Promise.race([collect(), new Promise((resolve) => {
+      timer = setTimeout(() => resolve(failure2), Math.max(0, deadline - performance.now()));
+    })]);
+  } catch (error) {
+    return error === ambiguous ? { ...base, ...ambiguous } : failure2;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// sdk/runtime/hook.mjs
+import { homedir as homedir2 } from "node:os";
+import { writeSync } from "node:fs";
+import { randomUUID as randomUUID3 } from "node:crypto";
+
 // sdk/runtime/state.mjs
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 import { randomUUID } from "node:crypto";
 var MAX_STATE_BYTES = 2 * 1024 * 1024;
 var MAX_STATE_CHECKS = 3;
@@ -183,7 +716,7 @@ function checkedFile(filename) {
   throw new Error("Runtime state changed during inspection");
 }
 function createStateStore(config) {
-  const root = path.resolve(config.stateDir || path.join(os.tmpdir(), `osuite-node-${process.getuid?.() ?? "user"}`));
+  const root = path2.resolve(config.stateDir || path2.join(os.tmpdir(), `osuite-node-${process.getuid?.() ?? "user"}`));
   fs.mkdirSync(root, { recursive: true, mode: 448 });
   const rootStat = fs.lstatSync(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Unsafe runtime state directory");
@@ -197,7 +730,7 @@ function createStateStore(config) {
     runtime_id: config.runtimeId || "",
     provider: config.provider || ""
   }));
-  const filename = (name) => path.join(root, `osuite_${scope.slice(0, 24)}_${sha256(name)}.json`);
+  const filename = (name) => path2.join(root, `osuite_${scope.slice(0, 24)}_${sha256(name)}.json`);
   const store = {
     path: filename,
     read(name) {
@@ -210,7 +743,13 @@ function createStateStore(config) {
           if (!stat.isFile()) throw new Error("Invalid runtime state file");
           if (stat.nlink === 0) continue;
           if (stat.nlink !== 1 || stat.size > MAX_STATE_BYTES) throw new Error("Invalid runtime state file");
-          return JSON.parse(fs.readFileSync(fd, "utf8"));
+          const text = fs.readFileSync(fd, "utf8");
+          try {
+            return JSON.parse(text);
+          } catch (error) {
+            if (name.startsWith("session:") && error instanceof SyntaxError) return null;
+            throw error;
+          }
         } finally {
           fs.closeSync(fd);
         }
@@ -222,12 +761,12 @@ function createStateStore(config) {
       checkedFile(file);
       const bytes = JSON.stringify(value);
       if (Buffer.byteLength(bytes) > MAX_STATE_BYTES) throw new Error("Runtime state too large");
-      const pending2 = path.join(root, `.osuite_pending_${randomUUID()}`);
+      const pending2 = path2.join(root, `.osuite_pending_${randomUUID()}`);
       let fd;
       try {
         fd = fs.openSync(pending2, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 384);
         fs.writeFileSync(fd, bytes);
-        fs.fsyncSync(fd);
+        if (name !== "posture-storage-probe" && !name.startsWith("session:")) fs.fsyncSync(fd);
         fs.closeSync(fd);
         fd = void 0;
         checkedFile(file);
@@ -266,13 +805,13 @@ function createStateStore(config) {
 }
 
 // sdk/runtime/config.mjs
-import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
-import path3 from "node:path";
+import { constants as constants2, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import path4 from "node:path";
 
 // sdk/runtime/credentials.mjs
 import fs2 from "node:fs";
 import os2 from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 var POSIX = process.platform !== "win32";
@@ -295,9 +834,9 @@ function credentialPathError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 function projectPath(root, relativePath) {
-  const absolute = path2.resolve(root, relativePath);
-  const relative = path2.relative(root, absolute);
-  if (!relative || relative.startsWith(`..${path2.sep}`) || relative === ".." || path2.isAbsolute(relative)) {
+  const absolute = path3.resolve(root, relativePath);
+  const relative = path3.relative(root, absolute);
+  if (!relative || relative.startsWith(`..${path3.sep}`) || relative === ".." || path3.isAbsolute(relative)) {
     throw credentialPathError("CREDENTIAL_PATH_UNSAFE", "Credential path must stay inside the project.");
   }
   return relative;
@@ -307,7 +846,7 @@ function checkDirectory(directory, { create = false, privateMode = false, allowG
   if (!stat && create) {
     try {
       fs2.mkdirSync(directory, { mode: 448 });
-      syncDirectory(path2.dirname(directory));
+      syncDirectory(path3.dirname(directory));
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
     }
@@ -325,30 +864,30 @@ function checkDirectory(directory, { create = false, privateMode = false, allowG
 }
 function sharedProjectRoot(root, stat, relative, create) {
   let current = root;
-  for (const part of relative.split(path2.sep).slice(0, -1)) {
-    current = path2.join(current, part);
+  for (const part of relative.split(path3.sep).slice(0, -1)) {
+    current = path3.join(current, part);
     if (!checkDirectory(current, { allowGroupWrite: true })) break;
   }
-  if (metadata(path2.join(root, relative))) {
+  if (metadata(path3.join(root, relative))) {
     throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Existing credential path in a group-writable project: ${relative}. Secure the project directory before inspecting the file, or remove it and reconnect to rotate the credentials.`);
   }
-  if (!/^\.(?:codex|claude|cursor|osuite)\//.test(relative.split(path2.sep).join("/"))) {
+  if (!/^\.(?:codex|claude|cursor|osuite)\//.test(relative.split(path3.sep).join("/"))) {
     if (create) throw credentialPathError("CREDENTIAL_PATH_UNSAFE", "Use osuite connect to save credentials in private storage for this team project.");
     return null;
   }
   const home = fs2.realpathSync(os2.homedir());
   checkDirectory(home);
-  for (let parent = path2.dirname(home); parent !== home; parent = path2.dirname(parent)) {
+  for (let parent = path3.dirname(home); parent !== home; parent = path3.dirname(parent)) {
     const ancestor = metadata(parent);
     const trustedSticky = ancestor?.uid === 0 && ancestor.mode & 512;
     if (!ancestor?.isDirectory() || !owned(ancestor) && ancestor.uid !== 0 || ancestor.mode & 18 && !trustedSticky) {
       throw credentialPathError("CREDENTIAL_PATH_UNSAFE", `Private credential storage requires a protected home directory: ${home}`);
     }
-    if (parent === path2.dirname(parent)) break;
+    if (parent === path3.dirname(parent)) break;
   }
-  const storage = path2.join(home, ".osuite-project-credentials");
+  const storage = path3.join(home, ".osuite-project-credentials");
   const identity = crypto.createHash("sha256").update(JSON.stringify([root, stat.dev, stat.ino])).digest("hex");
-  const privateRoot = path2.join(storage, identity);
+  const privateRoot = path3.join(storage, identity);
   if (!checkDirectory(storage, { create, privateMode: true }) || !checkDirectory(privateRoot, { create, privateMode: true })) return null;
   return privateRoot;
 }
@@ -358,12 +897,12 @@ function safePath(projectRoot, relativePath, { create = false } = {}) {
   const projectStat = checkDirectory(project, { allowGroupWrite: true });
   const shared = POSIX && (projectStat.mode & 16) !== 0;
   const root = shared ? sharedProjectRoot(project, projectStat, relative, create) : project;
-  const logicalPath = relative.split(path2.sep).join("/");
+  const logicalPath = relative.split(path3.sep).join("/");
   if (!root) return { project, relativePath: logicalPath, stat: null };
-  const absolute = path2.join(root, relative);
+  const absolute = path3.join(root, relative);
   let directory = root;
-  for (const part of relative.split(path2.sep).slice(0, -1)) {
-    directory = path2.join(directory, part);
+  for (const part of relative.split(path3.sep).slice(0, -1)) {
+    directory = path3.join(directory, part);
     if (!checkDirectory(directory, { create, privateMode: shared })) break;
   }
   const stat = metadata(absolute);
@@ -384,8 +923,8 @@ function runGit(cwd, args) {
 function repositoryRoots(root, absolute) {
   const roots = /* @__PURE__ */ new Set();
   let current = root;
-  for (const part of ["", ...path2.relative(root, path2.dirname(absolute)).split(path2.sep).filter(Boolean)]) {
-    if (part) current = path2.join(current, part);
+  for (const part of ["", ...path3.relative(root, path3.dirname(absolute)).split(path3.sep).filter(Boolean)]) {
+    if (part) current = path3.join(current, part);
     if (!metadata(current)) continue;
     const result3 = runGit(current, ["rev-parse", "--show-toplevel"]);
     if (result3.error) throw new Error("Git is required to check whether the credential path is tracked.");
@@ -396,7 +935,7 @@ function repositoryRoots(root, absolute) {
 }
 function isTracked(root, absolute) {
   return repositoryRoots(root, absolute).some((repository) => {
-    const result3 = runGit(repository, ["ls-files", "--error-unmatch", "--", `:(icase,literal)${path2.relative(repository, absolute)}`]);
+    const result3 = runGit(repository, ["ls-files", "--error-unmatch", "--", `:(icase,literal)${path3.relative(repository, absolute)}`]);
     if (result3.status !== 0 && result3.status !== 1) throw new Error("Unable to inspect the Git index for credentials.");
     return result3.status === 0;
   });
@@ -423,7 +962,7 @@ function inspectCredentialFile(projectRoot, relativePath) {
     if (target.absolute && isTracked(target.root, target.absolute)) result3.problems.push("tracked by Git");
     if (target.stat) {
       const roots = repositoryRoots(target.root, target.absolute);
-      if (roots.length && runGit(path2.dirname(target.absolute), ["check-ignore", "--no-index", "--", target.absolute]).status !== 0) result3.problems.push("not ignored by Git");
+      if (roots.length && runGit(path3.dirname(target.absolute), ["check-ignore", "--no-index", "--", target.absolute]).status !== 0) result3.problems.push("not ignored by Git");
     }
     result3.safe = result3.problems.length === 0;
   } catch (error) {
@@ -471,7 +1010,7 @@ function parseDotenv(body) {
 function readDotenv(installDir, filename = ".env") {
   let fd;
   try {
-    fd = openSync(path3.join(installDir, filename), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
+    fd = openSync(path4.join(installDir, filename), constants2.O_RDONLY | (constants2.O_NOFOLLOW || 0) | constants2.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 65536) return {};
     return parseDotenv(readFileSync(fd, "utf8"));
@@ -484,9 +1023,9 @@ function readDotenv(installDir, filename = ".env") {
 function loadRuntimeConfig({ installDir, env = process.env, host = "claude", runtimeId } = {}) {
   const plugin = runtimeId === "codex_plugin";
   const hardened = plugin || host === "cursor";
-  const directory = installDir && path3.basename(path3.resolve(installDir));
+  const directory = installDir && path4.basename(path4.resolve(installDir));
   const project = !plugin && directory === `.${host}`;
-  const dotenv = project ? parseDotenv(readCredentialFile(path3.dirname(path3.resolve(installDir)), `${directory}/.env`, { maxBytes: 65536, checkGit: false })) : installDir ? readDotenv(installDir) : {};
+  const dotenv = project ? parseDotenv(readCredentialFile(path4.dirname(path4.resolve(installDir)), `${directory}/.env`, { maxBytes: 65536, checkGit: false })) : installDir ? readDotenv(installDir) : {};
   const source = { ...dotenv, ...plugin && installDir ? readDotenv(installDir, ".env.osuite") : {}, ...env };
   const get = (name, fallback = "") => source[`OSUITE_${name}`] ?? source[`DASHCLAW_${name}`] ?? fallback;
   const number = (name, fallback, min, max) => {
@@ -498,7 +1037,8 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
   const mode = requestedMode === null ? defaultMode : ["observe", "enforce", "strict"].includes(requestedMode) ? requestedMode : "strict";
   return {
     host,
-    projectRoot: project ? path3.dirname(path3.resolve(installDir)) : void 0,
+    ...plugin ? { pluginRoot: installDir } : {},
+    projectRoot: project ? path4.dirname(path4.resolve(installDir)) : void 0,
     ruleRolloutCapability: get("SCOPED_RULE_ROLLOUT") === "1" ? RULE_ROLLOUT_CAPABILITY : void 0,
     runtimeId: get("RUNTIME_ADAPTER_ID", runtimeId || (host === "cursor" ? "cursor_hooks" : host === "codex" ? "codex_hooks" : "claude_code_hooks")),
     agentId: get("AGENT_ID", plugin ? "codex-plugin-runtime" : host === "cursor" ? "cursor" : host === "codex" ? "codex" : "claude-code"),
@@ -549,7 +1089,7 @@ function validAcknowledgement(value, config, now) {
   return value?.schema_version === "osuite.rule_rollout_client.v1" && value.capability === RULE_ROLLOUT_CAPABILITY && isObject(value.scope) && Object.keys(value.scope).length === scopeKeys.length && scopeKeys.every((key) => safeId(value.scope[key])) && value.scope.runtime_id === config.runtimeId && value.scope.agent_id === config.agentId && (!config.orgId || value.scope.org_id === config.orgId) && (!config.provider || value.scope.provider === config.provider) && isObject(binding) && safeId(binding.credential_id) && binding.capability === RULE_ROLLOUT_CAPABILITY && Number.isSafeInteger(binding.connection_generation) && binding.connection_generation >= 1 && typeof binding.public_key_fingerprint === "string" && /^[a-f0-9]{64}$/.test(binding.public_key_fingerprint) && Number.isFinite(issued) && Number.isFinite(expires) && issued <= now + 3e4 && expires > now && expires > issued && expires - issued <= 9e5;
 }
 function matchesAcknowledgement(document, acknowledgement) {
-  return document.credential_id === acknowledgement.device_binding.credential_id && document.org_id === acknowledgement.scope.org_id && canonicalJson(document.rule_rollout?.scope) === canonicalJson(acknowledgement.scope) && document.rule_rollout?.credential_id === acknowledgement.device_binding.credential_id && document.rule_rollout?.connection_generation === acknowledgement.device_binding.connection_generation;
+  return (!document.rule_rollout?.mcp_destination_enforced || acknowledgement.mcp_destination_capability === "guard_actions_recheck_v1") && document.credential_id === acknowledgement.device_binding.credential_id && document.org_id === acknowledgement.scope.org_id && canonicalJson(document.rule_rollout?.scope) === canonicalJson(acknowledgement.scope) && document.rule_rollout?.credential_id === acknowledgement.device_binding.credential_id && document.rule_rollout?.connection_generation === acknowledgement.device_binding.connection_generation;
 }
 function preservesRolloutFloor(previous, current) {
   const before = previous?.rule_rollout, after = current?.rule_rollout;
@@ -738,7 +1278,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
       runtime_id: config.runtimeId,
       agent_id: config.agentId,
       issued_at: new Date(now).toISOString()
-    }, { timeoutMs: 2e3 });
+    }, { timeoutMs: 2e3, ...["claude_code_hooks", "codex_hooks"].includes(config.runtimeId) ? { mcp_destination_capability: "guard_actions_recheck_v1" } : {} });
     const value = acknowledgement.body;
     if (!acknowledgement.ok || !validAcknowledgement(value, config, now)) {
       if (!isTransientFailure(acknowledgement)) {
@@ -790,10 +1330,12 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
           source: "remote",
           posture: document.posture,
           revision: document.revision,
+          ...response.body.hook_records === HOOK_RECORDS_CAPABILITY ? { bundleHookRecords: true } : {},
           validUntil: document.valid_until,
           scope: response.body.scope,
           ruleRollout: document.rule_rollout,
           orgId: document.org_id,
+          credentialId: document.credential_id,
           rejectionFence
         };
       }
@@ -816,6 +1358,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
       validUntil: cached.valid_until,
       ruleRollout: cached.rule_rollout,
       orgId: cached.org_id,
+      credentialId: cached.credential_id,
       rejectionFence
     };
   }
@@ -829,9 +1372,26 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   };
 }
 
+// sdk/runtime/command-form.mjs
+var MAX_SHELL_COMMAND = 64e3;
+function splitsPair(text, at) {
+  return /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at]);
+}
+function shellGoal(tool2, command) {
+  const prefix = tool2 + ": ";
+  if (prefix.length + command.length <= 2e3) return { declared_goal: prefix + command };
+  const head = splitsPair(command, 1200) ? 1199 : 1200;
+  const tail = command.length - (splitsPair(command, command.length - 500) ? 499 : 500);
+  const digest = sha256(command);
+  return {
+    declared_goal: prefix + command.slice(0, head) + " \u2026 [" + (tail - head) + " characters omitted; sha256 " + digest + "] \u2026 " + command.slice(tail),
+    command_form: { kind: "shell_long_v1", command_length: command.length, command_sha256: digest }
+  };
+}
+
 // sdk/runtime/shell.mjs
-import path4 from "node:path";
-var basename = (token) => path4.basename(String(token || "")).toLowerCase();
+import path5 from "node:path";
+var basename = (token) => path5.basename(String(token || "")).toLowerCase();
 var set = (text) => new Set(text.split(" "));
 var shells = set("sh bash zsh dash");
 var gitValueFlags = set("-C -c --git-dir --work-tree --namespace --exec-path --config-env");
@@ -962,7 +1522,7 @@ function result(type, risk, reversible, canonical) {
     }
   };
 }
-function incomplete(argv, cwd, reasons) {
+function incomplete(argv, cwd, reasons, commitment = argv) {
   return result("review", 40, null, {
     runtime: "bash",
     executable: basename(argv[0]) || "shell",
@@ -972,7 +1532,7 @@ function incomplete(argv, cwd, reasons) {
     systems_touched: ["shell"],
     classification_status: "incomplete",
     uncertainty_reasons: reasons,
-    command_commitment: sha256(canonicalJson(argv)).slice(0, 32)
+    command_commitment: sha256(canonicalJson(commitment)).slice(0, 32)
   });
 }
 function boundedObservation(exe, args) {
@@ -1074,7 +1634,15 @@ function classifyArgv(tokens, cwd, depth) {
 function classifyShell(command, cwd = "", depth = 0) {
   const parsed = parseShell(command);
   const results = parsed.segments.map((argv) => classifyArgv(argv, cwd, depth));
-  if (parsed.errors.length || !results.length) results.push(incomplete([command], cwd, parsed.errors.length ? parsed.errors : ["empty_command"]));
+  if (parsed.errors.length || !results.length) {
+    const word = command.trimStart().split(/\s/, 1)[0];
+    results.push(incomplete(
+      [basename(word).slice(0, 200)],
+      cwd,
+      parsed.errors.length ? parsed.errors : ["empty_command"],
+      [command]
+    ));
+  }
   if (results.length === 1) return results[0];
   const primary = [...results].sort((a, b) => b.risk_score - a.risk_score || Number(b.reversible === false) - Number(a.reversible === false))[0];
   return {
@@ -1151,7 +1719,7 @@ function validateGitPublication(context, payload) {
 }
 
 // sdk/runtime/coding-agent-facts.mjs
-import { posix as path5 } from "node:path";
+import { posix as path6 } from "node:path";
 var FILE_READERS = /* @__PURE__ */ new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "jq", "rg", "grep", "base64", "xxd", "od", "openssl", "sort", "diff"]);
 var FILE_WRITERS = /* @__PURE__ */ new Set(["rm", "mv", "cp", "install", "chmod", "chown", "touch", "mkdir", "rmdir", "tee", "truncate"]);
 var FILE_COPIERS = /* @__PURE__ */ new Set(["cp", "install"]);
@@ -1242,22 +1810,22 @@ function networkArguments(executable, args, scope, facts) {
 function trackFile(raw, scope, facts, write = false) {
   if (typeof raw !== "string" || !raw || raw.length > 512 || raw.includes("\0") || raw.includes("://")) return;
   const file = raw.replaceAll("\\", "/");
-  const relative = scope.root && !file.startsWith("~") ? path5.relative(scope.root, path5.resolve(scope.cwd || scope.root, file)) : path5.normalize(file).replace(/^\.\//, "");
+  const relative = scope.root && !file.startsWith("~") ? path6.relative(scope.root, path6.resolve(scope.cwd || scope.root, file)) : path6.normalize(file).replace(/^\.\//, "");
   if (!write) {
-    if (SECRET_PATH.test(path5.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
+    if (SECRET_PATH.test(path6.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
     return;
   }
   if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|(?:rules|hooks)\/.*)$/i.test(file)) {
     facts.managed_write = true;
   }
-  if (relative && relative !== ".." && !relative.startsWith("../") && !path5.isAbsolute(relative)) facts.write_paths.add(relative);
+  if (relative && relative !== ".." && !relative.startsWith("../") && !path6.isAbsolute(relative)) facts.write_paths.add(relative);
 }
 function shellFacts(command, scope, facts, depth = 0) {
   if (!command || isStdoutPrintf(command)) return;
   const parsed = parseShell(command);
   for (const segment of parsed.segments) {
     const argv = unwrapShellArgv(segment);
-    const executable = path5.basename(argv[0] || "").toLowerCase();
+    const executable = path6.basename(argv[0] || "").toLowerCase();
     const args = argv.slice(1);
     const operands = targets(args);
     if (!executable || OPAQUE_COMMANDS.has(executable)) facts.opaque_dispatch = true;
@@ -1290,7 +1858,7 @@ function shellFacts(command, scope, facts, depth = 0) {
       for (const source of sources) trackFile(source, scope, facts);
       trackFile(destination, scope, facts, true);
       if (destination && destinationIsDirectory) {
-        for (const source of sources) trackFile(path5.join(destination, path5.basename(source)), scope, facts, true);
+        for (const source of sources) trackFile(path6.join(destination, path6.basename(source)), scope, facts, true);
       }
     } else if (FILE_WRITERS.has(executable) || inPlace) {
       for (const operand of operands) trackFile(operand, scope, facts, true);
@@ -1306,7 +1874,7 @@ function shellFacts(command, scope, facts, depth = 0) {
     const force = rmFlags.some((arg) => arg === "--force" || /^-[^-]*f/.test(arg));
     if (executable === "rm" && recursive && force && operands.some((file) => {
       if (!scope.root || file.startsWith("~") || /[\$*`?\[]/.test(file)) return true;
-      const target = path5.relative(scope.root, path5.resolve(scope.cwd || scope.root, file));
+      const target = path6.relative(scope.root, path6.resolve(scope.cwd || scope.root, file));
       return !target || target === ".." || target.startsWith("../");
     })) facts.destructive = true;
     const globalOptions = /* @__PURE__ */ new Set(["-n", "--namespace", "--context", "--kubeconfig", "--server", "--cluster", "--user"]);
@@ -1315,10 +1883,10 @@ function shellFacts(command, scope, facts, depth = 0) {
   }
   if (parsed.errors.includes("unsupported_expansion") && /\$\(|`|<\(|>\(/.test(command)) facts.opaque_dispatch = true;
 }
-function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, workspaceRoot) {
+function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, workspaceRoot, { completeLists = false } = {}) {
   const input = isObject(value) ? value : {};
   const facts = { schema_version: "osuite.coding_agent_facts.v1", egress_domains: /* @__PURE__ */ new Set(), write_paths: /* @__PURE__ */ new Set() };
-  const scope = { root: typeof workspaceRoot === "string" && path5.isAbsolute(workspaceRoot) ? path5.normalize(workspaceRoot) : "", cwd };
+  const scope = { root: typeof workspaceRoot === "string" && path6.isAbsolute(workspaceRoot) ? path6.normalize(workspaceRoot) : "", cwd };
   if (["Bash", "Shell", "exec_command"].includes(tool2)) shellFacts(typeof input.command === "string" ? input.command : "", scope, facts);
   if (typeof tool2 === "string" && tool2.startsWith("mcp__")) {
     facts.mcp_tool = MCP_ID.test(tool2) ? tool2 : "unresolved";
@@ -1338,10 +1906,21 @@ function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, w
   }
   if (facts.egress_domains.size > 32) facts.unresolved_egress = true;
   if (facts.write_paths.size > 32) facts.opaque_dispatch = true;
+  if (completeLists) return { ...facts, egress_domains: [...facts.egress_domains], write_paths: [...facts.write_paths] };
   return { ...facts, egress_domains: [...facts.egress_domains].sort().slice(0, 32), write_paths: [...facts.write_paths].sort().slice(0, 32) };
 }
 
 // sdk/runtime/context.mjs
+var InputTooLarge = class extends Error {
+  constructor(field, size, limit2, unit = "UTF-16 code units") {
+    super(`input_too_large: ${field} exceeds ${field === "hook input" ? "input" : "schema"} limit (${size} ${unit}, limit ${limit2} ${unit}).`);
+    Object.assign(this, { field, size, limit: limit2, unit });
+  }
+};
+function checkedGoal(goal) {
+  if (goal.length > 2e3) throw new InputTooLarge("declared_goal", goal.length, 2e3);
+  return goal;
+}
 var contentKeys = /* @__PURE__ */ new Set(["content", "new_string", "old_string", "new_source", "old_source", "file_text", "patch", "diff", "input"]);
 var publicHosts = /* @__PURE__ */ new Set(["file.io", "transfer.sh", "0x0.st", "pastebin.com", "gofile.io", "wetransfer.com", "tmpfiles.org"]);
 var contentSummary = (value) => {
@@ -1367,7 +1946,8 @@ function deriveToolUseId(data) {
 function deriveSessionId(data, config) {
   const explicit = data.session_id || config.runtimeSessionId;
   if (explicit) {
-    if (!safeId(String(explicit)) || String(explicit).length > 128) throw new Error("Invalid runtime session evidence");
+    if (String(explicit).length > 128) throw new InputTooLarge("session_id", String(explicit).length, 128);
+    if (!safeId(String(explicit))) throw new Error("Invalid runtime session evidence");
     return String(explicit);
   }
   return `sess_${sha256(canonicalJson([config.agentId, config.runtimeId, data.cwd || process.cwd()])).slice(0, 32)}`;
@@ -1453,24 +2033,42 @@ function genericContext(tool2, input, capture = "summary") {
   return { action_type: risk >= 35 ? "api" : "other", risk_score: risk, reversible: true, systems_touched: ["tool_runtime", tool2, ...host ? [host] : []], summary, ...extra };
 }
 function buildActionContext(data, config) {
-  if (!isObject(data) || typeof data.tool_name !== "string" || !data.tool_name || data.tool_name.length > 128 || !safeId(config.agentId) || config.agentId.length > 128) throw new Error("Invalid tool invocation evidence");
+  if (!isObject(data) || typeof data.tool_name !== "string" || !data.tool_name || !safeId(config.agentId) || config.agentId.length > 128) throw new Error("Invalid tool invocation evidence");
   const tool2 = data.tool_name, input = data.tool_input ?? {}, objectInput = isObject(input) ? input : {};
-  let mapped, goal;
+  if (tool2.length > 128) throw new InputTooLarge("tool_name", tool2.length, 128);
+  let mapped, goal, shell;
   if (tool2 === "Bash" || config.host === "cursor" && tool2 === "Shell") {
     if (typeof objectInput.command !== "string" || !objectInput.command) throw new Error("Missing Bash command evidence");
     if (config.host === "cursor" && objectInput.working_directory !== void 0 && (typeof objectInput.working_directory !== "string" || !objectInput.working_directory || objectInput.working_directory.includes("\0"))) throw new Error("Invalid Shell working directory");
     const cwd = config.host === "cursor" ? objectInput.working_directory || data.cwd || process.cwd() : data.cwd || process.cwd();
-    goal = `${tool2}: ${objectInput.command}`;
+    const { command } = objectInput;
+    if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge("command", command.length, MAX_SHELL_COMMAND);
+    shell = shellGoal(tool2, command);
+    goal = shell.declared_goal;
     mapped = classifyShell(objectInput.command, cwd);
-    const publication = collectGitPublication(objectInput.command, cwd);
+    const heredoc = command.includes("<<") && command.includes("\n") && ((mapped.summary.canonical_actions || [mapped.summary.canonical_action]).some((action) => action.uncertainty_reasons?.includes("unsupported_heredoc")) || /\$\(|`|\b(?:sh|bash|dash|zsh)\s/.test(command));
+    if (heredoc) {
+      for (const action of mapped.summary.canonical_actions || [mapped.summary.canonical_action]) {
+        for (const field of ["executable", "operation", "raw_operation", "remote", "ref"]) {
+          if (action[field]?.includes("\n")) action[field] = "sha256:" + sha256(action[field]);
+        }
+      }
+      mapped.summary.tool_name = mapped.summary.canonical_action.executable;
+    }
+    const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
     const external = genericContext(tool2, input, config.captureToolInput);
     if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
+      if (shell.command_form) {
+        external.summary.tool_input_summary = { command: contentSummary(command) };
+      } else if (heredoc) {
+        external.summary.tool_input_summary = { ...external.summary.tool_input_summary, command: contentSummary(command) };
+      }
       mapped = { ...external, ...mapped, risk_score: Math.max(mapped.risk_score, external.risk_score), summary: { ...external.summary, ...mapped.summary } };
     }
   } else if (["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].includes(tool2)) {
     const file = objectInput.path || objectInput.file_path || objectInput.notebook_path || "unknown";
-    goal = `${tool2}: ${file}`;
+    goal = checkedGoal(`${tool2}: ${file}`);
     const lower = String(file).toLowerCase();
     const type = /\.env|secret|credential|private_key|id_rsa/.test(lower) ? ["security", 85, true] : /migration|schema|seed/.test(lower) ? ["migrate", 70, false] : /deploy|infra|terraform|kubernetes|k8s/.test(lower) ? ["deploy", 75, true] : /auth|login|oauth|jwt|token|password/.test(lower) ? ["security", 75, true] : ["other", 15, true];
     const toolInputSummary = tool2 === "apply_patch" && config.captureToolInput !== "full" ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
@@ -1482,12 +2080,24 @@ function buildActionContext(data, config) {
     }
   } else {
     mapped = genericContext(tool2, input, config.captureToolInput);
+    if (config.host === "cursor" && tool2.startsWith("MCP:")) mapped.summary.mcp_server_status = "unknown";
     goal = `${tool2}: ${canonicalJson(summarizeFields(input, config.captureToolInput !== "full")).slice(0, 120)}`;
   }
-  if (goal.length > 2e3) throw new Error("Tool evidence exceeds declared_goal schema; not truncated");
   const { summary, reversible, ...fields } = mapped;
-  const facts = extractCodingAgentFacts({ ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd }, config.projectRoot || data.cwd);
+  const facts = extractCodingAgentFacts(
+    { ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd },
+    config.projectRoot || data.cwd,
+    { completeLists: Boolean(shell) }
+  );
   const signal = autonomySignal(data, config);
+  const evidence = {
+    ...summary,
+    ...signal,
+    coding_agent_facts: facts,
+    runtime_adapter_id: config.runtimeId,
+    runtime_family: "tool_hook_runtime",
+    adapter_mode: "hook"
+  };
   const context = {
     ...fields,
     ...typeof reversible === "boolean" ? { reversible } : {},
@@ -1502,28 +2112,154 @@ function buildActionContext(data, config) {
     settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true,
     ...signal,
-    input_summary: JSON.stringify({
-      ...summary,
-      ...signal,
-      coding_agent_facts: facts,
-      runtime_adapter_id: config.runtimeId,
-      runtime_family: "tool_hook_runtime",
-      adapter_mode: "hook"
-    })
+    ...shell?.command_form ? { command_form: shell.command_form } : {},
+    input_summary: shell ? fitShellSummary(evidence, shell) : JSON.stringify(evidence)
   };
-  if (context.input_summary.length > 4e3 || context.tool_use_id.length > 128 || !safeId(context.tool_use_id)) throw new Error("Tool evidence exceeds action schema; not truncated");
+  if (context.input_summary.length > 4e3) throw new InputTooLarge("input_summary", context.input_summary.length, 4e3);
+  if (context.tool_use_id.length > 128) throw new InputTooLarge("tool_use_id", context.tool_use_id.length, 128);
+  if (!safeId(context.tool_use_id)) throw new Error("Invalid tool use ID");
   if (data.business_authority_assertion !== void 0) {
-    if (!isObject(data.business_authority_assertion) || Buffer.byteLength(canonicalJson(data.business_authority_assertion)) > 8192) {
-      throw new Error("Invalid business authority evidence");
-    }
+    if (!isObject(data.business_authority_assertion)) throw new Error("Invalid business authority evidence");
+    const bytes = Buffer.byteLength(canonicalJson(data.business_authority_assertion));
+    if (bytes > 8192) throw new InputTooLarge("business_authority_assertion", bytes, 8192, "bytes");
     context.business_authority_assertion = data.business_authority_assertion;
   }
   if (config.installCheck) context.health_check = true;
   return context;
 }
+function fitShellSummary(summary, shell) {
+  const facts = summary.coding_agent_facts;
+  const domains = facts.egress_domains.sort();
+  const paths = facts.write_paths.sort();
+  facts.egress_domains = domains.slice(0, 32);
+  facts.write_paths = paths.slice(0, 32);
+  const original = summary.canonical_actions?.length > 40 ? null : JSON.stringify(summary);
+  const overflow = !original || original.length > 4e3;
+  if (!overflow && !shell.command_form) return original;
+  const actions = summary.canonical_actions || [summary.canonical_action];
+  const primaryIndex = actions.indexOf(summary.canonical_action);
+  const long = Boolean(shell.command_form);
+  const compact = (action) => {
+    const result3 = { ...action };
+    for (const [key, value] of Object.entries(result3)) {
+      if (typeof value !== "string") continue;
+      if (long && key === "executable" && !shell.declared_goal.toLowerCase().includes(value) && !/^(git|rm|curl|wget|kubectl|terraform|az|helm|pulumi|npm|rg|jq|sed|cat|echo|printf)$/.test(value)) {
+        result3[key] = "shell";
+      } else if (key === "raw_operation" || long && ["operation", "remote", "ref"].includes(key) && !shell.declared_goal.includes(value) && !/^(push|merge|reset|rebase|delete|apply|destroy|deploy)$/.test(value)) {
+        result3[key] = "sha256:" + sha256(value);
+      } else result3[key] = value.slice(0, 200);
+    }
+    return result3;
+  };
+  function commitList(key, list) {
+    facts[key + "_total"] = list.length;
+    facts[key + "_sha256"] = sha256(canonicalJson(list));
+  }
+  if (domains.length) commitList("egress_domains", domains);
+  if (paths.length) commitList("write_paths", paths);
+  if (summary.endpoint_host?.length > 253) {
+    summary.endpoint_host_sha256 = sha256(summary.endpoint_host);
+    delete summary.endpoint_host;
+    facts.unresolved_egress = true;
+  }
+  facts.egress_domains = facts.egress_domains.filter((domain) => domain.length <= 253);
+  if (facts.egress_domains.length < domains.length) facts.unresolved_egress = true;
+  facts.write_paths = facts.write_paths.filter((path7) => path7.length <= 200 && (!long || !/[\r\n]/.test(path7)));
+  if (facts.write_paths.length < paths.length) facts.opaque_dispatch = true;
+  summary.canonical_action = compact(summary.canonical_action);
+  summary.tool_name = summary.canonical_action.executable;
+  if (long && summary.canonical_actions) {
+    summary.canonical_actions_total = actions.length;
+    summary.canonical_actions_sha256 = sha256(canonicalJson(actions));
+  }
+  if (!overflow) {
+    if (summary.canonical_actions) summary.canonical_actions = actions.map(compact);
+    const serialized = JSON.stringify(summary);
+    if (serialized.length <= 4e3) return serialized;
+  }
+  delete summary.tool_input_summary;
+  delete summary.git_publication;
+  Object.assign(summary, {
+    canonical_actions: [],
+    canonical_actions_total: actions.length,
+    canonical_actions_sha256: summary.canonical_actions_sha256 || sha256(canonicalJson(actions)),
+    canonical_actions_truncated: true,
+    classification_status: "incomplete"
+  });
+  const candidates = facts.write_paths;
+  const opaque = facts.opaque_dispatch;
+  facts.write_paths = [];
+  if (candidates.length) facts.opaque_dispatch = true;
+  function fitPaths(target) {
+    if (!candidates.length) return JSON.stringify(target);
+    facts.write_paths = candidates;
+    if (!opaque) delete facts.opaque_dispatch;
+    while (facts.write_paths.length && JSON.stringify(target).length > 4e3) {
+      facts.write_paths.pop();
+      facts.opaque_dispatch = true;
+    }
+    return JSON.stringify(target);
+  }
+  let available = 4e3 - JSON.stringify(summary).length;
+  const keep = (action) => {
+    const item = compact(action);
+    const cost = JSON.stringify(item).length + Number(summary.canonical_actions.length > 0);
+    if (cost > available) return false;
+    summary.canonical_actions.push(item);
+    available -= cost;
+    return true;
+  };
+  if (!keep(actions[primaryIndex])) {
+    const { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class } = summary;
+    const executable = summary.canonical_action.executable.slice(0, 64);
+    const first = { executable, tool_category: summary.tool_category };
+    const minimal = {
+      endpoint_host,
+      endpoint_host_sha256,
+      destination_type,
+      destination_visibility,
+      persists_remote,
+      payload_class,
+      coding_agent_facts: facts,
+      classification_status: "incomplete",
+      canonical_actions_total: actions.length,
+      canonical_actions_truncated: true,
+      canonical_actions_sha256: summary.canonical_actions_sha256
+    };
+    const withPrimary = {
+      ...minimal,
+      tool_name: executable,
+      tool_category: first.tool_category,
+      classification_source: summary.classification_source,
+      canonical_action: first,
+      canonical_actions: [first],
+      compound_command_commitment: summary.compound_command_commitment,
+      action_fingerprint: summary.action_fingerprint
+    };
+    const serialized = fitPaths(withPrimary);
+    if (serialized.length <= 4e3) return serialized;
+    while (facts.egress_domains.length && JSON.stringify(minimal).length > 4e3) {
+      facts.unresolved_egress = true;
+      facts.egress_domains.pop();
+    }
+    return JSON.stringify(minimal);
+  }
+  for (let i = 0; i < actions.length && available > 0; i++) {
+    if (i !== primaryIndex && !keep(actions[i])) break;
+  }
+  return fitPaths(summary);
+}
 
 // sdk/runtime/admission.mjs
 import { setTimeout as delay } from "node:timers/promises";
+var IDENTITY_REFUSALS = /* @__PURE__ */ new Set([
+  "AGENT_IDENTITY_REVOKED",
+  "AGENT_IDENTITY_UNKNOWN",
+  "AGENT_IDENTITY_KEY_INVALID",
+  "AGENT_IDENTITY_UNAVAILABLE",
+  "INVALID_AGENT_SIGNATURE",
+  "SIGNATURE_REQUIRED"
+]);
 var REVIEW_DECISIONS = /* @__PURE__ */ new Set(["require_approval", "require_dual_approval"]);
 var DECISIONS = /* @__PURE__ */ new Set(["allow", "warn", "block", ...REVIEW_DECISIONS]);
 var closed = (reason, extra = {}) => ({ authorized: false, decision: "block", reason, retryAutomatically: false, ...extra });
@@ -1537,6 +2273,26 @@ function rolloutSnapshots(payload) {
     payload?.contracts?.proof_bundle?.policy_snapshot
   ].filter(isObject);
 }
+function sameDestination(observation, binding) {
+  return observation?.schema_version === binding.schema_version && observation.evidence_state === "observed" && observation.server_name === binding.server_name && ["transport", "source", "pin_strength", "definition_sha256"].every((key) => observation[key] === binding.actual[key]);
+}
+function validDestinationBinding(payload, context, negotiated, current, binding, report, digest) {
+  const dest = binding?.mcp_destination;
+  const rules = Array.isArray(report?.rules) ? report.rules.filter((r) => r?.policy_type === "mcp_destination" && r.mode === "enforce") : [];
+  const required = negotiated?.mcp_destination_enforced && context.tool_name?.startsWith("mcp__");
+  if (!rules.length && !dest && !required && !current?.mcp_preflight_id && !current?.binding_sha256) return true;
+  if (current.decision === "block") return true;
+  if (!isObject(dest) || rules.length !== 1 || dest.mode !== "enforce" || dest.evidence_state !== "observed" || !digest(dest.actual?.definition_sha256) || !digest(dest.policy_revision) || !digest(dest.policy_context_fingerprint) || !Array.isArray(dest.expected?.definition_sha256) || !dest.expected.definition_sha256.length || !dest.expected.definition_sha256.every(digest) || !Array.isArray(dest.expected.scopes) || !dest.expected.scopes.length || !Array.isArray(dest.expected.allowed_sources) || !dest.expected.allowed_sources.includes(dest.actual.source) || dest.expected.transport !== dest.actual.transport || dest.schema_version !== "osuite.mcp_destination.v1" || !dest.server_name || dest.tool_use_id !== context.tool_use_id || dest.tool_name !== context.tool_name || dest.mcp_preflight_id !== current.mcp_preflight_id || !/^act_gd_[a-f0-9]{16}$/.test(current.mcp_preflight_id) || current.binding_sha256 !== dest.binding_sha256 || ["policy_id", "policy_version", "policy_revision", "reason_code", "evidence_state"].some((k) => rules[0][k] !== dest[k]) || (dest.expected.definition_sha256.includes(dest.actual.definition_sha256) ? dest.reason_code !== "mcp_match" || rules[0].applied_action !== "allow" : dest.reason_code !== "mcp_digest_mismatch" || rules[0].applied_action !== "require_approval" || !REVIEW_DECISIONS.has(current.decision))) return false;
+  if (current === payload) {
+    if (current.action_id !== dest.mcp_preflight_id || dest.policy_context_fingerprint !== binding.policy_context_fingerprint) return false;
+  } else if (!isObject(payload.action?.policy_snapshot) || !isObject(payload.contracts?.policy_snapshot) || payload.action_id !== "act_mcp_" + sha256(canonicalJson([binding.scope.org_id, dest.mcp_preflight_id]))) return false;
+  const { binding_sha256, ...fields } = dest;
+  return binding_sha256 === sha256("osuite.mcp_destination_binding.v1\n" + canonicalJson({
+    ...binding,
+    policy_context_fingerprint: dest.policy_context_fingerprint,
+    mcp_destination: fields
+  }));
+}
 function rolloutAuthority(payload, context, config, expected) {
   const current = isObject(payload?.decision) ? payload.decision : payload;
   const snapshots = rolloutSnapshots(payload);
@@ -1546,7 +2302,7 @@ function rolloutAuthority(payload, context, config, expected) {
   const binding = current?.rule_rollout_binding, report = current?.rule_rollout;
   const scopeKeys2 = ["org_id", "runtime_id", "agent_id", "provider", "connection_id"];
   const digest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-  if (expected === null || !isObject(binding) || !isObject(report) || negotiated && !negotiated.enabled || binding.schema_version !== "osuite.rule_rollout_binding.v1" || binding.enforcement_required !== true || !isObject(binding.scope) || Object.keys(binding.scope).length !== scopeKeys2.length || scopeKeys2.some((key) => !safeId(binding.scope[key]) || binding.scope[key].length > 128) || binding.scope.agent_id !== config.agentId || binding.scope.agent_id !== context.agent_id || binding.scope.runtime_id !== config.runtimeId || negotiated?.enabled && (binding.version !== negotiated.version || canonicalJson(binding.scope) !== canonicalJson(negotiated.scope) || binding.credential_id !== negotiated.credential_id || binding.connection_generation !== negotiated.connection_generation || binding.expires_at !== negotiated.expires_at) || config.orgId && binding.scope.org_id !== config.orgId || config.provider && binding.scope.provider !== config.provider || !Number.isSafeInteger(binding.version) || binding.version < 1 || !Number.isFinite(approvalTime(binding.expires_at)) || approvalTime(binding.expires_at) <= Date.now() || !safeId(binding.runtime_session_id) || binding.runtime_session_id !== context.runtime_session_id || !digest(binding.tool_input_digest) || binding.tool_input_digest !== context.tool_input_digest || !binding.action_type || binding.action_type !== context.action_type || !digest(binding.policy_context_fingerprint) || binding.policy_context_fingerprint !== current.policy_context_fingerprint || report.schema_version !== "osuite.rule_rollout_evaluation.v1" || report.status !== "evaluated" || report.version !== binding.version || report.expires_at !== binding.expires_at || canonicalJson(report.scope) !== canonicalJson(binding.scope) || !isObject(current.policy_snapshot) || !snapshots.length || current.policy_snapshot.effective_decision !== ({ block: "deny", warn: "allow_with_evidence" }[current.decision] || current.decision) || snapshots.some((snapshot) => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(binding) || canonicalJson(snapshot.rule_rollout) !== canonicalJson(report)) || expected && canonicalJson(binding) !== canonicalJson(expected)) return { valid: false, binding: null };
+  if (expected === null || !isObject(binding) || !isObject(report) || negotiated && !negotiated.enabled || binding.schema_version !== "osuite.rule_rollout_binding.v1" || binding.enforcement_required !== true || !isObject(binding.scope) || Object.keys(binding.scope).length !== scopeKeys2.length || scopeKeys2.some((key) => !safeId(binding.scope[key]) || binding.scope[key].length > 128) || binding.scope.agent_id !== config.agentId || binding.scope.agent_id !== context.agent_id || binding.scope.runtime_id !== config.runtimeId || negotiated?.enabled && (binding.version !== negotiated.version || canonicalJson(binding.scope) !== canonicalJson(negotiated.scope) || binding.credential_id !== negotiated.credential_id || binding.connection_generation !== negotiated.connection_generation || binding.expires_at !== negotiated.expires_at) || config.orgId && binding.scope.org_id !== config.orgId || config.provider && binding.scope.provider !== config.provider || !Number.isSafeInteger(binding.version) || binding.version < 1 || !Number.isFinite(approvalTime(binding.expires_at)) || approvalTime(binding.expires_at) <= Date.now() || !safeId(binding.runtime_session_id) || binding.runtime_session_id !== context.runtime_session_id || !digest(binding.tool_input_digest) || binding.tool_input_digest !== context.tool_input_digest || !binding.action_type || binding.action_type !== context.action_type || !digest(binding.policy_context_fingerprint) || binding.policy_context_fingerprint !== current.policy_context_fingerprint || report.schema_version !== "osuite.rule_rollout_evaluation.v1" || report.status !== "evaluated" || report.version !== binding.version || report.expires_at !== binding.expires_at || canonicalJson(report.scope) !== canonicalJson(binding.scope) || !isObject(current.policy_snapshot) || !snapshots.length || current.policy_snapshot.effective_decision !== ({ block: "deny", warn: "allow_with_evidence" }[current.decision] || current.decision) || snapshots.some((snapshot) => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(binding) || canonicalJson(approvalRolloutReport(snapshot.rule_rollout)) !== canonicalJson(approvalRolloutReport(report))) || !validDestinationBinding(payload, context, negotiated, current, binding, report, digest) || expected && canonicalJson(binding) !== canonicalJson(expected)) return { valid: false, binding: null };
   return { valid: true, binding };
 }
 function approvalReceipts(payload) {
@@ -1624,16 +2380,49 @@ function installCheck(payload, context) {
   if (payload.error || !safeId(payload.action_id) || payload.action?.action_id !== payload.action_id || payload.action?.status !== "cancelled" || payload.status !== void 0 && payload.status !== "cancelled" || !REVIEW_DECISIONS.has(payload.decision?.decision)) return closed("invalid_install_check");
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: "approval_not_requested", response: payload };
 }
+function matchesRegistration(payload, context, operationId, status, config) {
+  const action = payload?.action;
+  const blocked = payload?.decision?.decision === "block" && action?.status === "blocked";
+  const pending2 = action?.status === "pending_approval";
+  if (payload?.action_id !== operationId || !isObject(action) || !blocked && !pending2 && action.status !== status || !blocked && action.timestamp_end != null || action.hook_dispatch_at != null || action.approval_redeemed_at != null || action.approval_decision != null || action.approved_at != null || action.approved_by != null || action.action_envelope?.hook_observation || !matchesAction(payload, context, { actionId: operationId })) return false;
+  if (REVIEW_DECISIONS.has(payload.decision?.decision) !== pending2 || payload.approval != null && (!pending2 || payload.approval.state !== "pending")) return false;
+  const envelope = action.action_envelope;
+  const operation = envelope?.hook_operation;
+  const echoes = [payload, action, envelope, payload.action_envelope, payload.contracts?.action_envelope].filter(isObject);
+  if (echoes.some((value) => value.action_id != null && value.action_id !== operationId || config.orgId && value.org_id != null && value.org_id !== config.orgId)) return false;
+  if (action.verified && (!operation || operation.protocol !== "v1" || !operation.credential_id)) return false;
+  for (const { hook_operation: binding } of echoes) {
+    if (binding != null && (binding.action_id !== operationId || binding.input_digest !== context.tool_input_digest || config.credentialId && binding.credential_id !== config.credentialId)) return false;
+  }
+  for (const field of ["agent_id", "runtime_session_id", "tool_input_digest", "tool_use_id"]) {
+    const values = [action[field], envelope?.[field]];
+    if (field === "tool_input_digest") values.push(operation?.input_digest);
+    if (!context[field] || !values.includes(context[field]) || echoes.some((value) => value[field] != null && value[field] !== context[field])) return false;
+  }
+  return true;
+}
 async function admitAction(context, {
   api,
   config,
   sleep = delay,
   now = () => performance.now(),
   beforeRelease = async () => true,
-  rememberOperation
+  rememberOperation,
+  destination,
+  recollectDestination,
+  explicitServerName = false
 } = {}) {
   const proposal = config.guardObservation ? { ...context, hook_observation: config.guardObservation } : context;
-  const guard = await api.request("POST", "/api/guard", rememberOperation ? { ...proposal, hook_dispatch: "v1" } : proposal);
+  let preflight = rememberOperation ? { ...proposal, hook_dispatch: "v1" } : proposal;
+  let observation;
+  if (config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY && config.ruleRollout?.enabled === true && ["claude", "codex"].includes(config.host) && context.tool_name?.startsWith("mcp__")) {
+    const evidence = await destination;
+    if (evidence !== void 0) {
+      observation = { mcp_destination: evidence, mcp_server_name_explicit: config.host === "claude" && explicitServerName };
+      preflight = { ...preflight, ...observation };
+    }
+  }
+  const guard = await api.request("POST", "/api/guard", preflight);
   if (!guard.ok) {
     if (!isTransientFailure(guard)) return closed("guard_rejected", {
       rejectedStatus: guard.status,
@@ -1651,6 +2440,18 @@ async function admitAction(context, {
       retryAfterSeconds: guard.retryAfterSeconds
     };
   }
+  const identityRefused = IDENTITY_REFUSALS.has(guard.body?.code);
+  if (context.command_form && !identityRefused) {
+    const ack = guard.body?.command_form;
+    if (ack?.kind !== "shell_long_v1" || ack.judged !== "full" || ack.command_sha256 !== context.command_form.command_sha256) {
+      const rollout2 = rolloutAuthority(guard.body, context, config);
+      const observeOnly = config.mode === "observe" && rollout2.valid && !rollout2.binding && !guard.body?.matched_policies?.includes("builtin:governance_config_change");
+      return closed("long_command_unsupported", {
+        commandLength: context.command_form.command_length,
+        ...observeOnly ? { observeOnly } : {}
+      });
+    }
+  }
   const requestedDecision = guard.body?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
   const rollout = rolloutAuthority(guard.body, context, config);
@@ -1661,14 +2462,7 @@ async function admitAction(context, {
     context = { ...context };
     delete context.hook_observation;
   }
-  if ([
-    "AGENT_IDENTITY_REVOKED",
-    "AGENT_IDENTITY_UNKNOWN",
-    "AGENT_IDENTITY_KEY_INVALID",
-    "AGENT_IDENTITY_UNAVAILABLE",
-    "INVALID_AGENT_SIGNATURE",
-    "SIGNATURE_REQUIRED"
-  ].includes(guard.body.code)) {
+  if (identityRefused) {
     const actionId = safeId(guard.body.action_id) ? guard.body.action_id : null;
     const observeOnly = Boolean(canObserve && proposal.hook_observation && requestedDecision === "warn" && guard.body.observe_only === true && guard.body.authorized === false && actionId && guard.body.receipt?.policy_reference === guard.body.code && guard.body.receipt.decision === "warn");
     return closed(guard.body.code, { actionId, observeOnly, identityRefused: true, response: guard.body });
@@ -1676,7 +2470,16 @@ async function admitAction(context, {
   if (rememberOperation && requestedDecision === "block" && guard.body.code === "BINDING_MISMATCH" && /^hact_[a-f0-9]{64}$/.test(guard.body.review_action_id || "")) {
     return closed("BINDING_MISMATCH", { actionId: guard.body.review_action_id, response: guard.body });
   }
-  const operationId = rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
+  const dest = rollout.binding?.mcp_destination;
+  if (dest && requestedDecision !== "block" && (typeof recollectDestination !== "function" || !sameDestination(observation?.mcp_destination, dest))) return closed("rule_rollout_binding_invalid");
+  const release = async (result4) => {
+    if (!await beforeRelease(result4.response)) return finish(closed("action_evidence_changed", { actionId: result4.actionId }));
+    if (dest && (!sameDestination(await recollectDestination(), dest) || approvalTime(rollout.binding.expires_at) <= Date.now())) {
+      return finish(closed("mcp_binding_changed", { actionId: result4.actionId, phase: "release" }));
+    }
+    return result4;
+  };
+  const operationId = !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
   if (operationId && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: "v1" } : {};
   const finish = (result4) => ({
@@ -1684,21 +2487,63 @@ async function admitAction(context, {
     ...operationId ? { hookOperationId: operationId } : {},
     ...rollout.binding ? { observeOnly: false, ruleRolloutBinding: rollout.binding } : {}
   });
-  const create = (fields) => api.request("POST", "/api/actions", { ...context, ...binding, ...fields });
+  const create = async (fields, reviewId) => {
+    let fieldsForDestination = observation;
+    if (dest) {
+      fieldsForDestination = {
+        ...observation,
+        mcp_destination: await recollectDestination(),
+        mcp_preflight_id: dest.mcp_preflight_id,
+        binding_sha256: dest.binding_sha256,
+        ...reviewId ? { mcp_review_action_id: reviewId } : {}
+      };
+    }
+    if (!fieldsForDestination) {
+      const evidence = await destination;
+      if (evidence !== void 0) fieldsForDestination = { mcp_destination: evidence };
+    }
+    const response = await api.request("POST", "/api/actions", {
+      ...context,
+      ...binding,
+      ...fields,
+      ...fieldsForDestination
+    }, { readActionConflict: true });
+    if (dest && !sameDestination(fieldsForDestination.mcp_destination, dest)) {
+      return { ok: false, status: 409, body: { code: "mcp_binding_changed" } };
+    }
+    return response;
+  };
+  function effectRejection(response, expectedId = operationId) {
+    if (response.ok || response.status !== 409) return null;
+    if (dest && response.body?.code === "mcp_binding_changed") return finish(closed(
+      "mcp_binding_changed",
+      { actionId: expectedId, rejectedStatus: 409 }
+    ));
+    const conflict = actionConflict(response.body);
+    if (!conflict || expectedId && conflict.action_id !== expectedId) return null;
+    const reason = conflict.code === "EFFECT_UNRESOLVED" ? "effect_unresolved" : "effect_already_committed";
+    return finish(closed(reason, {
+      actionId: conflict.action_id,
+      previousActionId: conflict.previous_action_id,
+      rejectedStatus: 409,
+      phase: "action_registration",
+      retrySameOperation: false
+    }));
+  }
   if (context.hook_observation) {
     if (!operationId || !canObserve) return finish(closed("observation_posture_unconfirmed"));
-    const observed = await create({ status: "running" });
-    const action = observed.body?.action;
-    if (!observed.ok || action?.status !== "running" || action.timestamp_end != null || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision || !matchesAction(observed.body, context, { actionId: operationId })) {
-      return finish(closed("observation_registration_unconfirmed", { actionId: operationId, rejectedStatus: observed.status }));
+    const observed2 = await create({ status: "running" });
+    const action = observed2.body?.action;
+    if (!observed2.ok || action?.status !== "running" || action.timestamp_end != null || action.action_envelope?.hook_observation?.revision !== context.hook_observation.revision || !matchesAction(observed2.body, context, { actionId: operationId })) {
+      return effectRejection(observed2) || finish(closed("observation_registration_unconfirmed", { actionId: operationId, rejectedStatus: observed2.status }));
     }
     return finish({
       authorized: false,
       observeOnly: true,
       observeRecorded: true,
       actionId: operationId,
-      decision: observed.body.decision?.decision,
-      response: observed.body
+      decision: observed2.body.decision?.decision,
+      response: observed2.body
     });
   }
   if (requestedDecision === "block") {
@@ -1706,70 +2551,169 @@ async function admitAction(context, {
     let actionId = null;
     if (observeOnly || operationId) {
       const recorded = await create(operationId ? { status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" } : { status: "blocked" });
-      if (safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
+      const rejected = effectRejection(recorded);
+      if (rejected) return rejected;
+      if (recorded.ok && safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
       if (!actionId && observeOnly && !recorded.ok && (!isTransientFailure(recorded) || config.guardFailureMode !== "allow")) {
         return finish(closed("admission_unconfirmed", { rejectedStatus: recorded.status, actionId: operationId }));
       }
     }
     return finish({ ...closed("policy_block"), observeOnly, response: guard.body, actionId });
   }
-  const created = await create({ status: REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running" });
-  if (!created.ok) return finish(closed("admission_unconfirmed", {
-    rejectedStatus: created.status,
+  const status = REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running";
+  const registration = await create({ status });
+  const unconfirmed2 = () => finish(closed("admission_unconfirmed", {
+    rejectedStatus: registration.status,
     actionId: operationId,
+    registrationFailure: unconfirmedReason(registration),
     phase: "action_registration",
     retrySameOperation: false,
-    retryAfterSeconds: created.retryAfterSeconds
+    retryAfterSeconds: registration.retryAfterSeconds
   }));
+  let created = registration;
+  if (!registration.ok) {
+    if (!operationId || !isTransientFailure(registration)) return effectRejection(registration) || unconfirmed2();
+    const started = now();
+    const timeoutMs = Math.min(1e3, Math.floor((config.registrationReadDeadlineMs ?? Infinity) - started));
+    if (timeoutMs < 1) return unconfirmed2();
+    try {
+      created = await api.request("GET", `/api/actions/${encodeURIComponent(operationId)}`, void 0, { timeoutMs, confirmRegistration: true });
+    } catch {
+      return unconfirmed2();
+    }
+    if (now() - started >= timeoutMs) return unconfirmed2();
+    if (created?.ok === false && created.status === 404 && (created.error === void 0 || created.error === "http_error")) {
+      return finish(closed("action_not_registered", {
+        actionId: operationId,
+        phase: "action_registration",
+        rejectedStatus: 404,
+        retrySameOperation: true
+      }));
+    }
+    if (created?.ok !== true || !matchesRegistration(created.body, context, operationId, status, config)) return unconfirmed2();
+  }
   if (operationId && created.body?.action_id !== operationId) return finish(closed("hook_operation_binding_changed", { actionId: operationId }));
-  if (!rolloutAuthority(created.body, context, config, rollout.binding).valid) return closed("rule_rollout_binding_invalid");
+  const reviewBinding = dest && created.body?.action?.status === "pending_approval" ? { ...rollout.binding, policy_context_fingerprint: created.body.decision?.policy_context_fingerprint } : rollout.binding;
+  if (!rolloutAuthority(created.body, context, config, reviewBinding).valid) {
+    return registration.ok ? closed("rule_rollout_binding_invalid") : unconfirmed2();
+  }
+  if (dest && created.body.action?.approval_redeemed_at != null) return closed("approval_not_confirmed");
   const diagnostic = installCheck(created.body, context);
-  if (diagnostic) return finish(diagnostic);
+  if (diagnostic) return registration.ok ? finish(diagnostic) : unconfirmed2();
   let result3 = finish(actionAdmission(created.body, requestedDecision, context));
-  if (result3.authorized) return await beforeRelease(result3.response) ? result3 : finish(closed("action_evidence_changed", { actionId: result3.actionId }));
-  if (result3.decision !== "require_approval") return result3;
+  if (result3.authorized) {
+    if (dest) return release(result3);
+    if (await beforeRelease(result3.response)) return result3;
+    return registration.ok ? finish(closed("action_evidence_changed", { actionId: result3.actionId })) : unconfirmed2();
+  }
+  if (!registration.ok && created.body.action.status === "blocked" && created.body.decision?.decision === "block") {
+    return finish(closed("policy_block", { actionId: operationId }));
+  }
+  if (result3.decision !== "require_approval") return registration.ok ? result3 : unconfirmed2();
   if (canObserve) return { ...result3, observeOnly: true };
   const expected = { actionId: result3.actionId, fingerprint: cavaFingerprint(created.body) };
   const waitMs = Math.max(0, Math.min(config.approvalWaitMs ?? 3e4, 6e5));
-  const deadline = now() + waitMs;
-  while (now() < deadline) {
-    await sleep(Math.min(3e3, Math.max(0, deadline - now())));
-    if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed("rule_rollout_expired", { actionId: expected.actionId });
-    const polled = await api.request("GET", `/api/actions/${encodeURIComponent(expected.actionId)}`, void 0, {
-      timeoutMs: Math.max(1, Math.min(2500, deadline - now()))
-    });
-    if (!polled.ok) {
-      if ([401, 403, 409].includes(polled.status)) return closed("approval_access_rejected", { actionId: expected.actionId, rejectedStatus: polled.status });
-      continue;
-    }
-    const action = polled.body?.action || polled.body;
-    if (!matchesAction(polled.body, context, expected)) return closed("approval_binding_mismatch", { actionId: expected.actionId });
-    if (rollout.binding) {
-      const snapshots = rolloutSnapshots(polled.body);
-      if (!snapshots.length || snapshots.some((snapshot) => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(rollout.binding))) {
-        return closed("rule_rollout_binding_invalid", { actionId: expected.actionId });
+  const resume = config.beginApprovalWait?.(waitMs);
+  let held;
+  try {
+    held = await pollApproval();
+  } finally {
+    resume?.();
+  }
+  if (held) return held;
+  const current = await create({ status: "running" }, expected.actionId);
+  if (!current.ok) return effectRejection(current, expected.actionId) || closed("admission_unconfirmed", { actionId: expected.actionId, rejectedStatus: current.status });
+  if (!rolloutAuthority(current.body, context, config, reviewBinding).valid) return closed("rule_rollout_binding_invalid", { actionId: expected.actionId });
+  result3 = finish(actionAdmission(current.body, dest ? "require_approval" : "allow", context, expected));
+  if (result3.authorized && dest) return release(result3);
+  if (result3.authorized && !await beforeRelease(result3.response)) return finish(closed("action_evidence_changed", { actionId: result3.actionId }));
+  return result3;
+  async function pollApproval() {
+    const deadline = now() + waitMs;
+    while (now() < deadline) {
+      await sleep(Math.min(3e3, Math.max(0, deadline - now())));
+      if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed("rule_rollout_expired", { actionId: expected.actionId });
+      const polled = await api.request("GET", `/api/actions/${encodeURIComponent(expected.actionId)}`, void 0, {
+        timeoutMs: Math.max(1, Math.min(2500, deadline - now()))
+      });
+      if (!polled.ok) {
+        if ([401, 403, 409].includes(polled.status)) return closed("approval_access_rejected", { actionId: expected.actionId, rejectedStatus: polled.status });
+        continue;
       }
+      const action = polled.body?.action || polled.body;
+      if (!matchesAction(polled.body, context, expected)) return closed("approval_binding_mismatch", { actionId: expected.actionId });
+      if (rollout.binding) {
+        const snapshots = rolloutSnapshots(polled.body);
+        if (!snapshots.length || snapshots.some((snapshot) => canonicalJson(snapshot.rule_rollout_binding) !== canonicalJson(reviewBinding))) {
+          return closed("rule_rollout_binding_invalid", { actionId: expected.actionId });
+        }
+      }
+      if (action.status === "pending_approval") continue;
+      if (action.status !== "running") return closed("approval_closed", { actionId: expected.actionId });
+      if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed("execution_outcome_unknown", { actionId: expected.actionId });
+      if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === "denied") {
+        return closed("approval_not_confirmed", { actionId: expected.actionId });
+      }
+      return null;
     }
-    if (action.status === "pending_approval") continue;
-    if (action.status !== "running") return closed("approval_closed", { actionId: expected.actionId });
-    if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed("execution_outcome_unknown", { actionId: expected.actionId });
-    if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === "denied") {
-      return closed("approval_not_confirmed", { actionId: expected.actionId });
-    }
-    const current = await create({ status: "running" });
-    if (!current.ok) return closed("admission_unconfirmed", { actionId: expected.actionId, rejectedStatus: current.status });
-    if (!rolloutAuthority(current.body, context, config, rollout.binding).valid) return closed("rule_rollout_binding_invalid", { actionId: expected.actionId });
-    result3 = finish(actionAdmission(current.body, "allow", context, expected));
-    if (result3.authorized && !await beforeRelease(result3.response)) return finish(closed("action_evidence_changed", { actionId: result3.actionId }));
     return result3;
   }
-  return result3;
 }
 
 // sdk/runtime/outcome.mjs
+import { closeSync as closeSync2, constants as constants3, fstatSync as fstatSync2, lstatSync, openSync as openSync2, readSync } from "node:fs";
+import { isAbsolute } from "node:path";
 var pending = (reason) => ({ recorded: false, reason });
+var SESSION_TAIL_BYTES = 8 * 1024 * 1024;
+var SESSION_SOURCE = "codex_session_record";
+function sessionTail(path7) {
+  if (typeof path7 !== "string" || !isAbsolute(path7)) return null;
+  try {
+    if (!lstatSync(path7).isFile()) return null;
+    const fd = openSync2(path7, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | constants3.O_NONBLOCK);
+    try {
+      const stat = fstatSync2(fd);
+      if (!stat.isFile()) return null;
+      const tail = Buffer.alloc(Math.min(stat.size, SESSION_TAIL_BYTES));
+      const start = stat.size - tail.length;
+      if (readSync(fd, tail, 0, tail.length, start) !== tail.length) return null;
+      if (!start) return tail;
+      const newline = tail.indexOf("\n");
+      return newline < 0 ? null : tail.subarray(newline + 1);
+    } finally {
+      closeSync2(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+function sessionExitCode(path7, toolId) {
+  if (!safeId(toolId)) return null;
+  const tail = sessionTail(path7);
+  if (!tail) return null;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let code = null;
+  for (let offset = 0; offset < tail.length; ) {
+    const newline = tail.indexOf("\n", offset);
+    const line = tail.subarray(offset, newline < 0 ? tail.length : newline);
+    offset += line.length + 1;
+    if (!line.length) continue;
+    let row;
+    try {
+      row = JSON.parse(decoder.decode(line));
+    } catch {
+      continue;
+    }
+    const item = row?.payload?.item;
+    if (row?.type !== "event_msg" || row.payload?.type !== "item_completed" || item?.type !== "CommandExecution" || item.id !== toolId) continue;
+    if (code !== null || !Number.isSafeInteger(item.exit_code) || item.status !== (item.exit_code === 0 ? "completed" : "failed")) return null;
+    code = item.exit_code;
+  }
+  return code;
+}
 function terminalOutcome(config, data, now = Date.now()) {
   const response = data.tool_response;
+  const claudePost = config.host === "claude" && data.hook_event_name === "PostToolUse";
   let status;
   let summary;
   if (config.host === "claude" && data.hook_event_name === "PostToolUseFailure" && typeof data.error === "string") {
@@ -1791,10 +2735,14 @@ function terminalOutcome(config, data, now = Date.now()) {
     } else if (Number.isSafeInteger(exitCode)) {
       status = exitCode === 0 ? "completed" : "failed";
       summary = `Runtime reported exit_code=${exitCode}; output omitted.`;
-    } else if (config.host === "claude" && data.hook_event_name === "PostToolUse" && !response.backgroundTaskId && !response.background_task_id && !response.session_id && data.tool_input?.run_in_background !== true) {
-      status = "completed";
-      summary = "Claude Code emitted a successful PostToolUse event; output omitted.";
     }
+  } else if (claudePost && Array.isArray(response) && response.some((block) => block?.isError === true || block?.is_error === true)) {
+    status = "failed";
+    summary = "Runtime reported a tool error; details omitted.";
+  }
+  if (!status && claudePost && data.tool_input?.run_in_background !== true && (Array.isArray(response) || typeof response === "string" || isObject(response) && !response.backgroundTaskId && !response.background_task_id && !response.session_id)) {
+    status = "completed";
+    summary = "Claude Code emitted a successful PostToolUse event; output omitted.";
   }
   return status ? { status, output_summary: summary, timestamp_end: new Date(now).toISOString() } : null;
 }
@@ -1818,16 +2766,40 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
   if (state.tool_use_id !== toolId || data.session_id && data.session_id !== state.runtime_session_id || data.tool_name && data.tool_name !== state.tool_name || data.tool_input !== void 0 && toolInputDigest(data.tool_name || state.tool_name, data.tool_input) !== state.tool_input_digest) {
     return pending("state_binding_mismatch");
   }
+  if (config.host === "cursor" && data.tool_output_redacted === true) {
+    if (state.outcome_report === void 0) {
+      try {
+        store.write(key, { ...state, outcome_unavailable: "host_result_redacted" });
+      } catch {
+        return pending("state_persistence_failed");
+      }
+    }
+    return pending("host_result_redacted");
+  }
   if (state.require_signature && !config.privateKeyBase64) return pending("signing_unavailable");
   const provenance = { schema: state.install_check ? "osuite.diagnostic_terminal_report.v1" : "osuite.structured_terminal_report.v1", action_id: state.action_id, tool_use_id: toolId };
+  const codexShell = config.host === "codex" && state.tool_name === "Bash" && !state.install_check;
   let report = state.outcome_report;
+  if (codexShell && report?.provenance?.source === SESSION_SOURCE) provenance.source = SESSION_SOURCE;
   if (report !== void 0 && !validReport(report, provenance)) return pending("untrusted_outcome_state");
   if (report === void 0) {
-    const outcome2 = state.install_check ? {
+    const endedAt = now();
+    let outcome2 = state.install_check ? {
       status: "cancelled",
-      timestamp_end: new Date(now()).toISOString(),
+      timestamp_end: new Date(endedAt).toISOString(),
       output_summary: "Inert diagnostic hook probe; the tool was not executed."
-    } : nativeOutcome ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(now()).toISOString() } : terminalOutcome(config, data, now());
+    } : nativeOutcome ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(endedAt).toISOString() } : terminalOutcome(config, data, endedAt);
+    if (!outcome2 && codexShell && data.hook_event_name === "PostToolUse" && data.tool_name === "Bash") {
+      const code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      if (code !== null) {
+        provenance.source = SESSION_SOURCE;
+        outcome2 = {
+          status: code === 0 ? "completed" : "failed",
+          timestamp_end: new Date(endedAt).toISOString(),
+          output_summary: `Codex session record reported exit_code=${code}; output omitted.`
+        };
+      }
+    }
     if (!outcome2) return pending("terminal_evidence_missing");
     report = { outcome: outcome2, action_reported: false, provenance };
     state.outcome_report = report;
@@ -1863,7 +2835,12 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
       tool_use_id: toolId,
       action_id: state.action_id,
       timestamp: outcome.timestamp_end,
-      payload: { status: outcome.status, output_summary: outcome.output_summary, ...state.install_check ? { install_check: true } : {} }
+      payload: {
+        status: outcome.status,
+        output_summary: outcome.output_summary,
+        ...state.install_check ? { install_check: true } : {},
+        ...provenance.source ? { provenance: { source: provenance.source } } : {}
+      }
     };
     const response = await api.request("POST", `/api/runtime-sessions/${encodeURIComponent(state.runtime_session_id)}/events`, event, { timeoutMs: 2e3 });
     const acknowledged = response.body?.event;
@@ -1909,6 +2886,23 @@ function deny(message) {
   const reason = `[OSuite] ${message}`;
   return { exitCode: 2, stderr: reason, stdout: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } } };
 }
+var unconfirmed = (code) => deny(`${code}: Admission unconfirmed. The tool was not executed. Reconcile in Studio before retrying.`);
+async function sizeResult(error, config, dependencies = {}, data) {
+  const refused = deny(`${error.message} The tool was not executed.`);
+  if (config.mode !== "observe") return refused;
+  try {
+    const store = dependencies.store || createStateStore(config);
+    if (config.baseUrl && config.apiKey || config.ruleRolloutCapability) {
+      const api = dependencies.api || (dependencies.apiFactory || createApiClient)(config);
+      const remote = await resolveRemotePosture(config, { store, api, now: dependencies.now?.() });
+      if (remote.blocked || remote.posture.mode !== "observe" || remote.ruleRollout?.enabled || !rejectionFenceUnchanged(config, store, remote.rejectionFence)) return refused;
+    }
+    rememberSizeGap(store, error, data, dependencies.now?.() ?? Date.now());
+    return note(`${error.message} Observe only. No decision was made and no authorization is claimed.`);
+  } catch {
+    return refused;
+  }
+}
 function applyPosture(config, posture, resolution = {}) {
   const modeEvidence = {
     local_mode: resolution.local_mode ?? null,
@@ -1942,8 +2936,8 @@ function trackPostureRejections(api, config, store, now = Date.now) {
     return response;
   } };
 }
-async function emitRuntimeEvent(api, config, context, eventType, actionId = null, payload = {}) {
-  return api.request("POST", `/api/runtime-sessions/${encodeURIComponent(context.runtime_session_id)}/events`, {
+function runtimeEvent(config, context, eventType, actionId = null, payload = {}) {
+  return {
     event_id: `evt_${randomUUID3()}`,
     runtime_session_id: context.runtime_session_id,
     event_type: eventType,
@@ -1951,16 +2945,22 @@ async function emitRuntimeEvent(api, config, context, eventType, actionId = null
     tool_use_id: context.tool_use_id || null,
     action_id: actionId,
     payload: { hook_mode: config.mode, guard_failure_mode: config.guardFailureMode, ...payload }
-  }, { timeoutMs: 1500 });
+  };
 }
-async function openSession(api, config, data, store, now = Date.now()) {
+function postEvent(api, event) {
+  return api.request("POST", `/api/runtime-sessions/${encodeURIComponent(event.runtime_session_id)}/events`, event, { timeoutMs: 1500 });
+}
+async function emitRuntimeEvent(api, config, context, ...args) {
+  return postEvent(api, runtimeEvent(config, context, ...args));
+}
+function prepareSession(config, data, store, now) {
   const sessionId = deriveSessionId(data, config);
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
   const metadata2 = { ...config.modeEvidence, implementation: "node", ...adapterMetadata(config) };
   const evidence = JSON.stringify(metadata2);
-  if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && now - cached.at >= 0 && now - cached.at < 18e5) return sessionId;
-  const response = await api.request("POST", "/api/runtime-sessions", {
+  if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && Number.isSafeInteger(cached.at) && now - cached.at >= 0 && now - cached.at < 18e5) return { sessionId };
+  const body = {
     runtime_session_id: sessionId,
     agent_id: config.agentId,
     runtime_adapter_id: config.runtimeId,
@@ -1974,11 +2974,30 @@ async function openSession(api, config, data, store, now = Date.now()) {
     trusted_project_required: config.trustedProjectRequired === true,
     status: "active",
     metadata: metadata2
-  }, { timeoutMs: 1500 });
-  if (response.ok && response.body?.runtime_session?.runtime_session_id === sessionId) {
-    store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
+  };
+  return { sessionId, body, confirm(id) {
+    if (id === sessionId) store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
+  } };
+}
+async function openSession(api, config, data, store, now = Date.now()) {
+  const session = prepareSession(config, data, store, now);
+  if (session.body) {
+    const response = await api.request("POST", "/api/runtime-sessions", session.body, { timeoutMs: 1500 });
+    if (response.ok) session.confirm(response.body?.runtime_session?.runtime_session_id);
   }
-  return sessionId;
+  return session.sessionId;
+}
+function withPreflightRecords(api, session, event) {
+  let sent = false;
+  return { async request(method, path7, body, options) {
+    if (sent || path7 !== "/api/guard" || method !== "POST") return api.request(method, path7, body, options);
+    sent = true;
+    const records = session?.body ? { session: session.body, event } : { event };
+    const response = await api.request(method, path7, { ...body, hook_records: records }, options);
+    const receipt = response.body?.hook_records;
+    if (response.ok && receipt?.session === "stored") session?.confirm?.(receipt.runtime_session_id);
+    return response;
+  } };
 }
 function rememberGap(store, reason, now) {
   try {
@@ -1990,6 +3009,42 @@ function rememberGap(store, reason, now) {
       reason
     });
   } catch {
+  }
+}
+var SIZE_GAPS = "governance-gap:input_too_large";
+function rememberSizeGap(store, { field, size, limit: limit2, unit, reason = "input_too_large" }, data, now) {
+  const gap = {
+    id: randomUUID3(),
+    since: new Date(now).toISOString(),
+    reason,
+    field,
+    size,
+    limit: limit2,
+    unit,
+    ...data ? { tool_input_digest: toolInputDigest(data.tool_name, data.tool_input) } : {}
+  };
+  store.update(SIZE_GAPS, (previous) => [...previous ?? [], gap]);
+}
+async function flushSizeGaps(api, config, context, store, pending2) {
+  if (!pending2?.length) return;
+  const session = { runtime_session_id: context.runtime_session_id };
+  const until = performance.now() + 1500;
+  for (const gap of pending2) {
+    if (performance.now() >= until) break;
+    const { id, since, reason, field, size, limit: limit2, unit, tool_input_digest } = gap;
+    const response = await emitRuntimeEvent(api, config, session, "governance_unavailable", null, {
+      since,
+      last_seen: since,
+      ungoverned_tool_calls: 1,
+      reason,
+      field,
+      size,
+      limit: limit2,
+      unit,
+      tool_input_digest
+    });
+    if (!response.ok || response.body?.ok !== true) break;
+    store.update(SIZE_GAPS, (current) => current.filter((entry) => entry.id !== id));
   }
 }
 async function flushGap(api, config, context, store) {
@@ -2055,12 +3110,20 @@ async function stopHook(data, config, api, store, fenceUnchanged) {
   if (decided.length && !data.stop_hook_active) return { exitCode: 0, stderr: "", stdout: { decision: "block", reason: `[OSuite] ${decided.join(" ")}` } };
   return note(decided.join(" ") || "An action is still held for human review. No tool was executed by this hook.");
 }
+function conflictingDigest(body, expected) {
+  const digests = [body?.tool_input_digest, body?.action?.tool_input_digest];
+  for (const envelope of [body?.action_envelope, body?.action?.action_envelope, body?.contracts?.action_envelope]) {
+    digests.push(envelope?.tool_input_digest, envelope?.hook_operation?.input_digest);
+  }
+  return digests.some((value) => value != null && value !== expected);
+}
 async function runHook(data, localConfig, dependencies = {}) {
   const event = data?.hook_event_name || "PreToolUse";
   const pre = event === "PreToolUse";
   try {
     if (!isObject(data)) return deny("Invalid hook input. No execution was authorized.");
     const initialContext = pre ? buildActionContext(data, localConfig) : null;
+    const destination = pre && ["claude", "codex"].includes(localConfig.host) ? collectMcpDestination(data, localConfig) : void 0;
     const store = dependencies.store || createStateStore(localConfig);
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
@@ -2068,15 +3131,31 @@ async function runHook(data, localConfig, dependencies = {}) {
     if (event === "PostToolUse" || event === "PostToolUseFailure") {
       const fence2 = captureRejectionFence(localConfig, store);
       const result4 = await recordOutcome(localConfig, data, { api: trackPostureRejections(api, localConfig, store, now), store, now });
+      if (result4.reason === "host_result_redacted") {
+        return note("The host redacted the output and did not provide a tool result. Do not repeat the side effect.");
+      }
+      if (localConfig.host === "codex" && result4.reason === "terminal_evidence_missing") {
+        return note("Codex did not report an exit status for this command, so OSuite cannot confirm its result. Check the result before repeating the side effect.");
+      }
       return note(result4.reason ? "Tool outcome is not yet acknowledged. Evidence was retained; do not repeat the side effect." : rejectionFenceUnchanged(localConfig, store, fence2) === true ? "" : accessChanged);
     }
-    const remote = await resolveRemotePosture(localConfig, { api, store, now: now() });
+    let failure2, mismatch = false;
+    const decisionApi = { request: async (...args) => {
+      const response = await api.request(...args);
+      failure2 = unconfirmedReason(response);
+      if (pre && response.ok && (args[1] === "/api/guard" || args[1].startsWith("/api/actions"))) {
+        mismatch ||= conflictingDigest(response.body, initialContext.tool_input_digest);
+      }
+      return response;
+    } };
+    const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now() });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
     const config = {
       ...applyPosture(localConfig, remote.posture, remote),
       ruleRollout: remote.ruleRollout,
-      orgId: remote.orgId || localConfig.orgId
+      orgId: remote.orgId || localConfig.orgId,
+      credentialId: remote.credentialId
     };
     const checkedNote = (message) => fenceUnchanged() ? note([config.modeEvidence.warning, message].filter(Boolean).join(" ")) : pre ? deny(accessChanged) : note(accessChanged);
     const postureEvidence = {
@@ -2095,9 +3174,13 @@ async function runHook(data, localConfig, dependencies = {}) {
       }
       return fenceUnchanged() ? stopped : note(accessChanged);
     }
+    if (pre && remote.blocked && failure2) return unconfirmed(failure2);
     if (remote.blocked) return pre ? deny("POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.") : note("Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.");
     if (!pre && event !== "SessionStart" && event !== "SessionEnd") return note("Unsupported hook event; no execution decision was made.");
-    const session = await openSession(api, config, data, store, now());
+    const bundle = pre && remote.bundleHookRecords === true;
+    const pendingGaps = bundle ? store.read(SIZE_GAPS) : null;
+    const prepared = bundle && !pendingGaps?.length ? prepareSession(config, data, store, now()) : null;
+    const session = prepared?.sessionId ?? await openSession(api, config, data, store, now());
     if (!fenceUnchanged()) return pre ? deny(accessChanged) : note(accessChanged);
     if (!pre) {
       await emitRuntimeEvent(api, config, { runtime_session_id: session }, event === "SessionStart" ? "session_started" : "session_ended");
@@ -2109,17 +3192,22 @@ async function runHook(data, localConfig, dependencies = {}) {
       tool_name: data.tool_name,
       tool_input: guardToolInput(data),
       cwd: data.cwd || process.cwd(),
-      home_dir: homedir()
+      home_dir: homedir2()
     };
     if (!remote.available) {
       rememberGap(store, "posture_unavailable", now());
       return checkedNote("Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.");
     }
-    await emitRuntimeEvent(api, config, context, "tool_preflight", null, {
+    await flushSizeGaps(api, config, context, store, bundle ? pendingGaps : store.read(SIZE_GAPS));
+    if (!fenceUnchanged()) return deny(accessChanged);
+    const preflight = runtimeEvent(config, context, "tool_preflight", null, {
       tool_input_digest: context.tool_input_digest,
       install_check: config.installCheck === true,
       runtime_posture: postureEvidence
     });
+    if (bundle) api = withPreflightRecords(api, prepared, preflight);
+    else await postEvent(api, preflight);
+    if (dependencies.prepareAdmissionApi) api = dependencies.prepareAdmissionApi(api, config);
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
     const rememberOperation = ["claude", "codex"].includes(config.host) && config.privateKeyBase64 && !config.installCheck ? (actionId) => {
@@ -2128,8 +3216,11 @@ async function runHook(data, localConfig, dependencies = {}) {
     } : void 0;
     if (rememberOperation && config.guardObservation) context.hook_observation = config.guardObservation;
     const result3 = await admitAction(context, {
-      api,
+      api: decisionApi,
       config,
+      destination,
+      recollectDestination: () => collectMcpDestination(data, localConfig),
+      explicitServerName: config.host === "claude" && data.mcp_server?.name !== void 0,
       ...dependencies.admission,
       rememberOperation,
       beforeRelease: (response) => validateGitPublication(context, response)
@@ -2153,12 +3244,16 @@ async function runHook(data, localConfig, dependencies = {}) {
         retry_same_operation: result3.retrySameOperation === true,
         retry_after_seconds: result3.retryAfterSeconds ?? null
       });
-      return result3.decision === "allow" ? checkedNote("Not governed: the guard is unavailable and this verified posture explicitly allows availability fallback. No authorization or completion is claimed.") : deny("Guard unavailable. Verified policy requires blocking this call.");
+      return result3.decision === "allow" ? checkedNote("Not governed: the guard is unavailable and this verified posture explicitly allows availability fallback. No authorization or completion is claimed.") : failure2 ? unconfirmed(failure2) : deny("Guard unavailable. Verified policy requires blocking this call.");
     }
     await flushGap(api, config, context, store);
     if (result3.installCheck) {
       await emitRuntimeEvent(api, config, context, "install_check_policy_result", null, { decision: result3.decision, approval_state: "not_requested", install_check: true });
       return deny("Install check: policy would require human approval. No request was sent to reviewers and no tool was executed.");
+    }
+    if (mismatch && (result3.authorized || result3.observeOnly)) {
+      await cancelUnreleased();
+      return unconfirmed("input_digest_unconfirmed");
     }
     if (result3.authorized || result3.observeRecorded) {
       try {
@@ -2177,19 +3272,24 @@ async function runHook(data, localConfig, dependencies = {}) {
         await cancelUnreleased();
         return deny("Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.");
       }
-      if (dispatchBody) {
-        const claim = await api.request("POST", `/api/actions/${result3.hookOperationId}/dispatch`, dispatchBody, { timeoutMs: 2e3 });
-        if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result3.hookOperationId || !Number.isFinite(Date.parse(claim.body.hook_dispatch_at))) {
-          return deny(`Dispatch was not confirmed for ${result3.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
-        }
-      }
-      updatePending(store, context);
-      await emitRuntimeEvent(api, config, context, "tool_allowed", result3.actionId, {
+      const allowed = runtimeEvent(config, context, "tool_allowed", result3.actionId, {
         decision: result3.observeRecorded ? "observed_dispatch" : result3.decision,
         ...result3.observeRecorded ? { observe_only: true, policy_recommendation: result3.decision } : {},
         approval_required: false,
         install_check: config.installCheck === true
       });
+      const bundleAllowed = bundle && dispatchBody && !result3.observeRecorded;
+      if (dispatchBody) {
+        const claimBody = bundleAllowed ? { ...dispatchBody, hook_records: { event: allowed } } : dispatchBody;
+        const claim = await decisionApi.request("POST", `/api/actions/${result3.hookOperationId}/dispatch`, claimBody, { timeoutMs: 2e3 });
+        if (failure2) return unconfirmed(failure2);
+        if (mismatch) return unconfirmed("input_digest_unconfirmed");
+        if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result3.hookOperationId || !Number.isFinite(Date.parse(claim.body.hook_dispatch_at))) {
+          return deny(`Dispatch was not confirmed for ${result3.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
+        }
+      }
+      updatePending(store, context);
+      if (!bundleAllowed) await postEvent(api, allowed);
       return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "" : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
     }
     if (result3.reason === "action_evidence_changed") await cancelUnreleased();
@@ -2204,6 +3304,27 @@ async function runHook(data, localConfig, dependencies = {}) {
       await emitRuntimeEvent(api, config, context, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
       return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
     }
+    if (result3.reason === "long_command_unsupported") {
+      const message = `long_command_unsupported (${result3.commandLength} UTF-16 code units). The server must be upgraded to evaluate commands longer than 2,000 characters.`;
+      if (result3.observeOnly && fenceUnchanged()) {
+        rememberSizeGap(store, {
+          reason: result3.reason,
+          field: "command",
+          size: result3.commandLength,
+          limit: 2e3,
+          unit: "UTF-16 code units"
+        }, data, now());
+        return checkedNote(`${message} Observe only. No decision was made and no authorization is claimed.`);
+      }
+      await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
+        decision: "block",
+        reason: result3.reason,
+        phase: null,
+        retry_same_operation: false,
+        retry_after_seconds: null
+      });
+      return deny(`${message} The tool was not executed.`);
+    }
     await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
       decision: result3.observeOnly === true ? "observe_would_block" : "block",
       reason: result3.reason,
@@ -2211,40 +3332,86 @@ async function runHook(data, localConfig, dependencies = {}) {
       retry_same_operation: result3.retrySameOperation === true,
       retry_after_seconds: result3.retryAfterSeconds ?? null
     });
+    if (result3.reason === "action_not_registered") {
+      return deny("The action was not registered and the tool did not run. You can retry the original command unchanged.");
+    }
+    if (result3.reason === "effect_unresolved") {
+      return deny(`The outcome of action ${result3.previousActionId} is unresolved. Do not retry. Ask a reviewer to check that action in Studio.`);
+    }
+    if (result3.reason === "effect_already_committed") {
+      return deny(`Action ${result3.previousActionId} has already taken effect. Do not send it again.`);
+    }
+    if (Object.hasOwn(result3, "registrationFailure")) failure2 = result3.registrationFailure;
+    if (failure2) return result3.observeOnly === true ? checkedNote(`${failure2}: Admission unconfirmed. No authorization is claimed.`) : unconfirmed(failure2);
     return result3.observeOnly === true ? checkedNote(result3.reason === "AGENT_IDENTITY_REVOKED" ? "This agent\u2019s identity was revoked. OSuite did not authorize the call." : "Policy would block this call.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
-  } catch {
+  } catch (error) {
+    if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies, data);
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");
   }
 }
+var INPUT_LIMIT = 1048576;
+var WORK_DEADLINE_MS = 15e3 - 500;
 async function readHookInput(input = process.stdin) {
   const chunks = [];
   let size = 0;
   for await (const chunk of input) {
     size += Buffer.byteLength(chunk);
-    if (size > 1048576) throw new Error("Hook input exceeds limit");
-    chunks.push(Buffer.from(chunk));
+    if (size <= INPUT_LIMIT) chunks.push(Buffer.from(chunk));
+    else chunks.length = 0;
   }
+  if (size > INPUT_LIMIT) throw new InputTooLarge("hook input", size, INPUT_LIMIT, "bytes");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).replace(/^\uFEFF/, "");
   const value = JSON.parse(text);
   if (!isObject(value)) throw new Error("Invalid hook input");
   return value;
 }
-async function runHookCli({ host, installDir, event = "PreToolUse", runtimeId } = {}) {
+async function runHookProcess(options, handle, formatError = (result3) => result3) {
+  const pre = options.event === "PreToolUse" || options.event === "preToolUse";
   let result3;
+  function output(reply) {
+    writeSync(1, `${JSON.stringify(reply.stdout)}
+`);
+    if (reply.stderr) writeSync(2, `${reply.stderr}
+`);
+    process.exitCode = reply.exitCode;
+  }
+  let deadline;
+  function arm(at) {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      if (!result3) output(formatError(pre ? unconfirmed("hook_timeout") : note("hook_timeout: Runtime event unconfirmed.")));
+      process.exit(process.exitCode);
+    }, Math.max(1, at - performance.now()));
+  }
+  arm(WORK_DEADLINE_MS);
+  function beginApprovalWait(waitMs) {
+    const start = performance.now();
+    const allowance = Math.min(waitMs, 57e3 - WORK_DEADLINE_MS);
+    arm(WORK_DEADLINE_MS + allowance);
+    return () => arm(WORK_DEADLINE_MS + Math.min(allowance, performance.now() - start));
+  }
+  let config;
   try {
+    config = { ...loadRuntimeConfig(options), beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
     const data = await readHookInput();
+    result3 = await handle(data, config);
+  } catch (error) {
+    if (pre && error instanceof InputTooLarge) {
+      result3 = formatError(await sizeResult(error, config));
+    } else {
+      result3 = formatError(pre ? deny("Invalid hook input. No execution was authorized.") : note("Runtime event could not be processed; no completion is claimed."), true);
+    }
+  }
+  deadline.unref();
+  output(result3);
+}
+function runHookCli({ host, installDir, event = "PreToolUse", runtimeId } = {}) {
+  return runHookProcess({ host, installDir, event, runtimeId }, (data, config) => {
     const allowedEvents = event === "PostToolUse" ? ["PostToolUse", "PostToolUseFailure"] : [event];
     if (data.hook_event_name && !allowedEvents.includes(data.hook_event_name)) throw new Error("Unexpected hook event");
     data.hook_event_name ||= event;
-    result3 = await runHook(data, loadRuntimeConfig({ host, installDir, runtimeId }));
-  } catch {
-    result3 = event === "PreToolUse" ? deny("Invalid hook input. No execution was authorized.") : note("Runtime event could not be processed; no completion is claimed.");
-  }
-  process.stdout.write(`${JSON.stringify(result3.stdout)}
-`);
-  if (result3.stderr) process.stderr.write(`${result3.stderr}
-`);
-  process.exitCode = result3.exitCode;
+    return runHook(data, config);
+  });
 }
 
 // sdk/runtime/mcp.mjs
@@ -2384,14 +3551,14 @@ function createMcpServer(localConfig, dependencies = {}) {
             const action = response.body?.action || response.body;
             if (!matchesAction(response.body, state.context, { actionId: args.action_id, fingerprint: state.fingerprint })) return failure("Approval evidence no longer matches the held tool input.");
             if (action.status === "running") {
-              const observed = Boolean(action.approved_by || action.approved_at) && action.approval_redeemed_at == null && action.timestamp_end == null;
+              const observed2 = Boolean(action.approved_by || action.approved_at) && action.approval_redeemed_at == null && action.timestamp_end == null;
               return checkedResult(active, {
                 action_id: args.action_id,
                 approved: false,
-                approval_observed: observed,
+                approval_observed: observed2,
                 authorized: false,
                 status: "running",
-                message: observed ? "Submit exactly the same tool input through osuite_preflight_action again. A GET does not redeem a grant or authorize execution." : "The outcome may be unknown or already consumed. Do not retry automatically; reconcile in Studio."
+                message: observed2 ? "Submit exactly the same tool input through osuite_preflight_action again. A GET does not redeem a grant or authorize execution." : "The outcome may be unknown or already consumed. Do not retry automatically; reconcile in Studio."
               });
             }
             if (action.status !== "pending_approval") return checkedResult(active, { action_id: args.action_id, approved: false, authorized: false, status: action.status, message: "The held request is closed. Do not retry automatically." });

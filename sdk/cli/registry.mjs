@@ -87,6 +87,8 @@ const flags = {
   'receipts sample': [value('out', 'New directory.')],
   'receipts verify': [value('format', 'ambit-receipt-v1, osuite, file-sha256 or cava.receipt.v1.'),
     ...files('file keys trust evidence-map'), digest, hybrid],
+  'receipts verify-approval': [...files('file tool-input'), value('tool-name', 'Exact tool name to compare. Requires --tool-input.')],
+  'checkpoint verify-workspace': files('expected keys heads index files'),
   'checkpoint verify': [...files('bundles checkpoint keys witness-key scope'), hybrid],
   'checkpoint verify-cohort': [...files('bundles checkpoint keys scope'), hybrid],
   'checkpoint witness': files('bundles candidate checkpoint-key scope witness-key out'),
@@ -267,10 +269,12 @@ add('receipts get', 'Downloading counts against the workspace receipt quota. Ver
 add('receipts emit', 'Issue a receipt from synthetic or signed claims.', '--out DIR (--synthetic refund | --input FILE --signing-keys FILE)', ['receipt emit']);
 add('receipts sample', 'Write sample receipts and public trust data.', '--out DIR', ['receipt sample']);
 add('receipts verify', 'Verify a receipt locally.', 'FILE [--format FORMAT] [--trust FILE] or --file FILE [--keys FILE]', ['receipt verify']);
+add('receipts verify-approval', 'Verify an approval receipt offline, optionally against the exact tool input.', '--file FILE [--tool-name NAME --tool-input JSON_FILE]', ['receipt verify-approval']);
 add('checkpoint', 'Witness or verify checkpoints offline.', '<command>');
 add('checkpoint witness', 'Countersign a candidate checkpoint.', '--bundles FILE --candidate FILE --checkpoint-key FILE --scope FILE --witness-key FILE --out FILE');
 add('checkpoint verify', 'Verify a checkpoint and witness.', '--bundles FILE --checkpoint FILE --keys FILE --witness-key FILE');
 add('checkpoint verify-cohort', 'Verify a checkpoint cohort.', '--bundles FILE --checkpoint FILE --keys FILE');
+add('checkpoint verify-workspace', 'Verify workspace window inventories offline.', '--expected FILE --keys FILE --heads JSONL --index JSONL --files JSONL');
 add('external', 'Manage external verifiers.', '[command]');
 add('external status', 'Show verifier configuration and usage.');
 add('external providers', 'List verifier providers.');

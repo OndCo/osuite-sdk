@@ -1,5 +1,4 @@
-import { loadRuntimeConfig } from './config.mjs';
-import { deny, readHookInput, runHook } from './hook.mjs';
+import { deny, runHookProcess, runHook } from './hook.mjs';
 import { isObject, safeId } from './protocol.mjs';
 
 const EVENTS = {
@@ -7,9 +6,10 @@ const EVENTS = {
   sessionStart: 'SessionStart', sessionEnd: 'SessionEnd', stop: 'Stop',
 };
 const toolEvents = new Set(['preToolUse', 'postToolUse', 'postToolUseFailure']);
+const knownEvent = name => typeof name === 'string' && Object.hasOwn(EVENTS, name);
 
 export function normalizeCursorInput(data) {
-  if (!isObject(data) || !Object.hasOwn(EVENTS, data.hook_event_name)) throw new Error('Unsupported Cursor hook event');
+  if (!isObject(data) || !knownEvent(data.hook_event_name)) throw new Error('Unsupported Cursor hook event');
   const session = data.conversation_id;
   if (!safeId(session) || session.length > 128 || (data.session_id !== undefined && data.session_id !== session)) {
     throw new Error('Invalid Cursor conversation identity');
@@ -25,12 +25,16 @@ export function normalizeCursorInput(data) {
       throw new Error('Invalid Cursor failure evidence');
     }
     normalized.tool_response = { isError: true };
-  } else if (data.hook_event_name === 'postToolUse' && typeof data.tool_output === 'string') {
-    // Cursor documents a JSON-serialized result here, unlike Codex's arbitrary
-    // text response. Never inspect stdout or another nested output as metadata.
-    let result;
-    try { result = JSON.parse(data.tool_output); } catch { return normalized; }
-    if (data.tool_name === 'Shell' && isObject(result) && Number.isSafeInteger(result.exitCode)
+  } else if (data.hook_event_name === 'postToolUse') {
+    // The cloud redaction marker may arrive directly or as serialized JSON.
+    // Only serialized Shell output can provide a terminal exit code.
+    let result = data.tool_output;
+    if (typeof result === 'string') {
+      try { result = JSON.parse(result); } catch { return normalized; }
+    }
+    if (isObject(result) && result.redacted === true) {
+      normalized.tool_output_redacted = true;
+    } else if (data.tool_name === 'Shell' && typeof data.tool_output === 'string' && isObject(result) && Number.isSafeInteger(result.exitCode)
         && !result.backgroundTaskId && !result.background_task_id && !result.session_id
         && data.tool_input.run_in_background !== true) {
       const error = result.error || result.isError === true || result.is_error === true || result.interrupted === true;
@@ -55,8 +59,9 @@ function cursorReply(event, result) {
 }
 
 export async function runCursorHook(data, config, dependencies = {}) {
-  const event = Object.hasOwn(EVENTS, data?.hook_event_name) ? data.hook_event_name : 'preToolUse';
+  let event = 'preToolUse';
   try {
+    if (knownEvent(data?.hook_event_name)) event = data.hook_event_name;
     return cursorReply(event, await runHook(normalizeCursorInput(data), { ...config, host: 'cursor' }, dependencies));
   } catch {
     return cursorReply(event, event === 'preToolUse' ? deny('Invalid Cursor hook evidence. No execution was authorized.')
@@ -64,20 +69,16 @@ export async function runCursorHook(data, config, dependencies = {}) {
   }
 }
 
-export async function runCursorHookCli({ installDir, event = 'preToolUse' } = {}) {
-  let result;
-  try {
-    const data = await readHookInput();
+export function runCursorHookCli({ installDir, event = 'preToolUse' } = {}) {
+  return runHookProcess({ host: 'cursor', runtimeId: 'cursor_hooks', installDir, event }, (data, config) => {
     const allowed = event === 'postToolUse' ? ['postToolUse', 'postToolUseFailure']
       : event === 'sessionStart' ? ['sessionStart', 'sessionEnd'] : [event];
-    if (data.hook_event_name && !allowed.includes(data.hook_event_name)) throw new Error('Unexpected Cursor hook event');
-    data.hook_event_name ||= event;
-    result = await runCursorHook(data, loadRuntimeConfig({ host: 'cursor', runtimeId: 'cursor_hooks', installDir }));
-  } catch {
-    result = cursorReply(event, event === 'preToolUse' ? deny('Invalid Cursor hook input. No execution was authorized.')
+    if (data.hook_event_name === undefined) data.hook_event_name = event;
+    if (!allowed.includes(data.hook_event_name)) throw new Error('Unexpected Cursor hook event');
+    return runCursorHook(data, config);
+  }, (result, invalidInput) => {
+    if (!invalidInput) return cursorReply(event, result);
+    return cursorReply(event, event === 'preToolUse' ? deny('Invalid Cursor hook input. No execution was authorized.')
       : { exitCode: 0, stdout: {}, stderr: '[OSuite] Cursor event was not processed; no completion is claimed.' });
-  }
-  process.stdout.write(`${JSON.stringify(result.stdout)}\n`);
-  if (result.stderr) process.stderr.write(`${result.stderr}\n`);
-  process.exitCode = result.exitCode;
+  });
 }

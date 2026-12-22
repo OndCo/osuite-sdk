@@ -14,12 +14,15 @@ it('resolves global flags, short names, negation, terminators and repeated value
   expect(parse(['login', '--runtimes=sdk', '--runtimes', 'claude']).args.runtimes).toBe('claude');
   expect(parse(['codex', 'exec', '--model=x', '--', '--help']).raw).toEqual(['--model', 'x', '--', '--help']);
   expect(parse(['--json', 'approvals']).opts.json).toBe(true);
+  expect(parse(['checkpoint', 'verify-workspace', '--json']).raw).toEqual(['--json']);
   expect(selectFields([{ a: 0, b: 1, c: 2 }, { b: 4 }], 'a,b')).toEqual([{ a: 0, b: 1 }, { b: 4 }]);
 });
 
 it('publishes registry metadata, structured errors and help topics', () => {
   const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
   expect(JSON.parse(run('help', '--json').stdout)).toEqual(registry);
+  const absent = ['expected', 'keys', 'heads', 'index', 'files'].flatMap(name => ['--' + name, '/nonexistent']);
+  expect(JSON.parse(run('checkpoint', 'verify-workspace', ...absent, '--json').stdout)).toMatchObject({ verified: false, class: 'input', code: 'ENOENT' });
   const metadata = Object.fromEntries(registry.map(entry => [entry.path, entry]));
   expect(metadata).toMatchObject({
     'ids build': { auth: 'none' }, 'ids check': { auth: 'none' },

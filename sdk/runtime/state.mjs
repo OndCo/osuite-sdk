@@ -49,7 +49,11 @@ export function createStateStore(config) {
           if (!stat.isFile()) throw new Error('Invalid runtime state file');
           if (stat.nlink === 0) continue;
           if (stat.nlink !== 1 || stat.size > MAX_STATE_BYTES) throw new Error('Invalid runtime state file');
-          return JSON.parse(fs.readFileSync(fd, 'utf8'));
+          const text = fs.readFileSync(fd, 'utf8');
+          try { return JSON.parse(text); } catch (error) {
+            if (name.startsWith('session:') && error instanceof SyntaxError) return null;
+            throw error;
+          }
         } finally { fs.closeSync(fd); }
       }
       throw new Error('Runtime state changed during read');
@@ -64,7 +68,10 @@ export function createStateStore(config) {
       try {
         fd = fs.openSync(pending, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
         fs.writeFileSync(fd, bytes);
-        fs.fsyncSync(fd);
+        // The probe only detects an already unwritable store. Later posture,
+        // operation and receipt writes still fsync before replacement. A lost
+        // or torn session marker is just a cache miss after a power failure.
+        if (name !== 'posture-storage-probe' && !name.startsWith('session:')) fs.fsyncSync(fd);
         fs.closeSync(fd);
         fd = undefined;
         checkedFile(file);

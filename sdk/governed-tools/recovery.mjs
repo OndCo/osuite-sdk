@@ -1,7 +1,7 @@
 import { types } from 'node:util';
 import { canonicalJson, safeId, sha256 } from '../runtime/protocol.mjs';
 import { cavaFingerprint } from '../runtime/admission.mjs';
-import { jsonSnapshot, reject } from './contract.mjs';
+import { canonicalInputSummary, jsonSnapshot, reject } from './contract.mjs';
 
 const SCHEMA = 'osuite.native_recovery.v1';
 const EVIDENCE_SCHEMA = 'osuite.native_recovery_evidence.v1';
@@ -42,13 +42,11 @@ export function makeRecoveryInvocation(parent, adapter) {
     resource_id: adapter.resourceId, contract: adapter.contract });
   const bindingDigest = sha256(canonicalJson(linkage));
   const marker = { ...parent.marker, binding_digest: bindingDigest };
-  const summary = { ...JSON.parse(parent.context.input_summary), osuite_native_call: marker, osuite_native_recovery: linkage };
-  const inputSummary = JSON.stringify(summary);
-  if (inputSummary.length > 4000) reject('INVALID_MAPPING');
-  const context = jsonSnapshot({ ...parent.context, input_summary: inputSummary,
+  const summary = { ...parent.summary, osuite_native_call: marker, osuite_native_recovery: linkage };
+  const context = jsonSnapshot({ ...parent.context, input_summary: canonicalInputSummary(summary),
     ...(parent.context.native_amount ? { native_amount: { ...parent.context.native_amount, binding_digest: bindingDigest } } : {}),
     action_id: actionId, runtime_session_id: sessionId, tool_use_id: toolUseId });
-  const invocation = Object.freeze({ params: parent.params, context, marker, recovery: linkage,
+  const invocation = Object.freeze({ params: parent.params, context, marker, summary, recovery: linkage,
     principalObjectId: parent.principalObjectId,
     record: Object.freeze({ ...original, scope, actionId, sessionId, toolUseId, bindingDigest,
       contextDigest: sha256(canonicalJson(context)) }) });

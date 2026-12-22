@@ -44,6 +44,46 @@ async function run({ input = event, host = 'claude', remote = posture(), guard =
 }
 
 describe('Runnable Node hook orchestration', () => {
+  it('tells the agent it can retry the unchanged command only after a registration 404 read', async () => {
+    const id = 'hact_' + 'a'.repeat(64);
+    const { result, requests, state } = await run({
+      cfg: { privateKeyBase64: 'fixture' }, failAction: { ok: false, status: 0, error: 'timeout' },
+      onRequest: ({ endpoint }) => {
+        if (endpoint === '/api/guard') return { ok: true, status: 200, body: { decision: 'allow', hook_action_id: id } };
+        if (endpoint === '/api/actions/' + id) return { ok: false, status: 404, error: 'http_error' };
+      },
+    });
+    expect(requests.filter(r => r.endpoint.startsWith('/api/actions')).map(r => [r.method, r.endpoint]))
+      .toEqual([['POST', '/api/actions'], ['GET', '/api/actions/' + id]]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout.hookSpecificOutput.permissionDecisionReason).toMatch(/not registered.*retry the original command unchanged/i);
+    expect(state.has('action:tool-test')).toBe(false);
+    expect(requests.at(-1).body).toMatchObject({ event_type: 'tool_blocked', action_id: id,
+      payload: { reason: 'action_not_registered', phase: 'action_registration', retry_same_operation: true } });
+  });
+
+  it('requires a separate dispatch claim after confirming a running registration', async () => {
+    const id = 'hact_' + 'a'.repeat(64);
+    let registration;
+    const { result, requests } = await run({
+      cfg: { privateKeyBase64: 'fixture' },
+      onRequest: ({ endpoint, body }) => {
+        if (endpoint === '/api/guard') return { ok: true, status: 200, body: { decision: 'allow', hook_action_id: id } };
+        if (endpoint === '/api/actions') {
+          registration = body;
+          return { ok: false, status: 0, error: 'timeout' };
+        }
+        if (endpoint === '/api/actions/' + id) return { ok: true, status: 200,
+          body: { action_id: id, decision: { decision: 'allow' }, action: registration } };
+        if (endpoint.endsWith('/dispatch')) return { ok: false, status: 409, error: 'http_error' };
+      },
+    });
+    expect(requests.filter(r => r.endpoint.startsWith('/api/actions')).map(r => [r.method, r.endpoint]))
+      .toEqual([['POST', '/api/actions'], ['GET', '/api/actions/' + id], ['POST', '/api/actions/' + id + '/dispatch']]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('Dispatch was not confirmed');
+  });
+
   it('fetches scoped posture before guard, persists exact input state before releasing, and emits doctor-compatible events', async () => {
     const { result, requests, state } = await run();
     expect(result.exitCode).toBe(0);
@@ -60,7 +100,18 @@ describe('Runnable Node hook orchestration', () => {
     expect(result.stdout).toEqual({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: expect.any(String) } });
     expect(result.stderr).toContain('policy');
   });
-  it.each([{}, [], null, { tool_name: 'Bash', tool_input: { command: 'x'.repeat(2000) } }])('fails closed on missing or invalid invocation evidence', async input => {
+  it.each([null, 'different'])('refuses long commands without a matching full-judgment response (%s)', async echo => {
+    const input = { ...event, tool_input: { command: 'x'.repeat(2000) } };
+    const { result, requests } = await run({ input, onRequest: ({ endpoint }) => {
+      if (endpoint === '/api/guard') return { ok: true, status: 200, body: {
+        decision: 'allow', command_form: echo && { kind: 'shell_long_v1', command_sha256: sha256(echo), judged: 'full' },
+      } };
+    } });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toMatch(/long_command_unsupported.*2000.*upgrade.*2,000/);
+    expect(requests.some(r => r.endpoint === '/api/actions')).toBe(false);
+  });
+  it.each([{}, [], null, { tool_name: 'Bash', tool_input: { command: 'x'.repeat(64001) } }])('fails closed on missing or invalid invocation evidence', async input => {
     const { result, requests } = await run({ input });
     expect(result.exitCode).toBe(2);
     expect(requests.filter(r => r.endpoint === '/api/actions')).toHaveLength(0);

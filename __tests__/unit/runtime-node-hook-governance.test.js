@@ -132,6 +132,18 @@ describe('Node hook governance evidence', () => {
     expect(result.stderr).toContain(code);
   });
 
+  it.each([[{}, 2], [{ observe_only: true, authorized: false }, 0]])('names a revoked identity on a command over the short limit', async (observed, exitCode) => {
+    const code = 'AGENT_IDENTITY_REVOKED';
+    const { result, requests } = await invoke({ tool_name: 'Bash', tool_input: { command: `echo ${'x'.repeat(2100)}` } }, { mode: 'observe', guard: {
+      decision: exitCode ? 'block' : 'warn', code, action_id: 'refused', ...observed, receipt: { policy_reference: code, decision: 'warn' },
+    } });
+    const message = `${result.stderr} ${result.stdout?.systemMessage ?? ''}`;
+    expect(result.exitCode).toBe(exitCode);
+    expect(message).toMatch(exitCode ? /AGENT_IDENTITY_REVOKED/ : /identity was revoked/);
+    expect(message).not.toContain('long_command_unsupported');
+    expect(requests.some(r => r.path === '/api/actions')).toBe(false);
+  });
+
   it('marks the end of a turn on Stop', async () => {
     const { requests } = await invoke({ hook_event_name: 'Stop' });
     expect(requests.filter(r => r.body?.event_type === 'turn_stopped')).toEqual([{

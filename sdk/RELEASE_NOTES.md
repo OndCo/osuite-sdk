@@ -1,3 +1,30 @@
+# SDK 2.29.0 release candidate
+
+## Confirm payments by reading the provider
+
+- Refund and transfer templates now read the outcome back from the provider on connected tool paths. Use `createStripeRefundTools`, `createShopifyRefundTools` and `createMollieRefundTools` for refunds, `createModernTreasuryPaymentTools` for payment orders, and `createDwollaTransferTools` and `createPaystackTransferTools` for transfers. After a lost reply, the reader looks up the same operation and does not resend it. An unclear result stays in the queue for a reviewer.
+- A workspace reader signs each observation with its own key and a read-only provider credential. The providers do not sign these receipts. Each template has a guide with the required permissions and limits.
+- Declare your own target system with the experimental custom target API. `previewTarget` checks a declaration offline, `testTarget` runs the conformance suite and `verifyTargetReceipt` checks an exported closure. These interfaces can change in a minor release.
+
+## Check evidence offline
+
+- Run `osuite receipt verify-approval --file FILE` to check an approval receipt. Add `--tool-input` and `--tool-name` to confirm that the approval covers those exact values.
+- Run `osuite checkpoint verify-workspace` to check hourly workspace windows, including gaps and signed deletions. See [workspace windows](WORKSPACE_WINDOWS.md).
+- `verifyNativeProofPackage` and `verifyNativeProofCohort` now accept a delegated action that a workspace reviewer refused. A refusal never counts as authorization for a recorded effect.
+
+## Hooks
+
+- Commands over 2,000 characters are evaluated in full, and the reviewer must open the full command before approving. This needs an updated Studio. In enforce mode, an older server makes the hook stop the call and ask for an upgrade.
+- When a registration reply is lost, the hook reads that action once before it stops the tool, so an unregistered action can be retried unchanged. Oversized input is reported by field name.
+- Claude Code MCP calls now close their action when the server returns a result or a tool error. Codex commands use the exit code in the session record. If the host reports none, the hook asks you to check the result before repeating the command.
+- Claude Code and Codex hooks can report which MCP server a call would reach, so a workspace can require a registered destination. The destination comes from local configuration and does not authenticate the remote server.
+- The Cursor adapter follows the current Grok Build hook contract.
+
+## Compatibility
+
+- Input summaries use a canonical key order, so reordered keys no longer cause `CONFLICT`. A `CONFLICT` error names the field that differs when Studio reports it. Existing journals remain readable.
+- Governed tools require Node 24. This release adds no runtime dependencies.
+
 # SDK 2.28.0 release candidate
 
 ## Verify outcomes on connected tool paths

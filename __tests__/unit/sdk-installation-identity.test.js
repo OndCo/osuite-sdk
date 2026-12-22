@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { withoutGitEnv } from '../../scripts/_git-env.mjs';
 import { getInstallationIdentity } from '../../sdk/installationIdentity.js';
 
 const roots = [];
@@ -58,8 +59,9 @@ describe('protected project/runtime installation metadata', () => {
 
     const tracked = makeRoot();
     const identity = getInstallationIdentity(tracked, '.osuite/.env', 'sdk');
-    execFileSync('git', ['init', '--quiet'], { cwd: tracked });
-    execFileSync('git', ['add', '--force', '--', '.osuite/.env.identity.json'], { cwd: tracked });
+    const env = { ...withoutGitEnv(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(tracked, 'absent.gitconfig') };
+    execFileSync('git', ['init', '--quiet'], { cwd: tracked, env });
+    execFileSync('git', ['add', '--force', '--', '.osuite/.env.identity.json'], { cwd: tracked, env });
     expect(() => getInstallationIdentity(tracked, '.osuite/.env', 'sdk')).toThrow(/tracked/i);
     expect(JSON.parse(fs.readFileSync(path.join(tracked, '.osuite/.env.identity.json'), 'utf8'))).toEqual(identity);
   });

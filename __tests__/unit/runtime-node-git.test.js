@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildActionContext } from '../../sdk/runtime/context.mjs';
+import { withoutGitEnv } from '../../scripts/_git-env.mjs';
 
 const roots = [];
 afterEach(() => {
@@ -14,7 +15,10 @@ const config = { host: 'codex', agentId: 'agent-test', runtimeId: 'codex_hooks',
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'osuite-node-git-')); roots.push(root);
   // The collector and fixture writer must see the same synthetic repository configuration.
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_NAMESPACE', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) vi.stubEnv(key, undefined);
+  const cleanEnv = withoutGitEnv();
+  for (const key of Object.keys(process.env)) {
+    if (!Object.hasOwn(cleanEnv, key)) vi.stubEnv(key, undefined);
+  }
   vi.stubEnv('GIT_CONFIG_GLOBAL', path.join(root, 'absent'));
   vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'absent') } }).trim();

@@ -1,0 +1,34 @@
+{
+  "operationId": "op_17",
+  "actionId": "act_55627090f28abd4505a081c96a9a441eafbe381309aeb84b9507f04fdadf548a",
+  "args": {
+    "subject": "beneficiary_42",
+    "amount": 1250,
+    "currency": "USD"
+  },
+  "dispatchMs": 1000,
+  "reportedEndMs": 1500,
+  "studioDeadlineMs": 32000,
+  "scanStartMs": 33000,
+  "observedMs": 33100,
+  "http": {
+    "status": 200,
+    "headers": {
+      "x-request-id": "req_atlas_17"
+    },
+    "body": {
+      "payment_id": "pay_17",
+      "external_id": "op_17",
+      "meta": {
+        "action_id": "act_55627090f28abd4505a081c96a9a441eafbe381309aeb84b9507f04fdadf548a",
+        "input_digest": "d672f15a154200a0ea65a79f05075a5fa34c7deb0604a94bba65697af8fe620c"
+      },
+      "account": "north",
+      "mode": "live",
+      "beneficiary_id": "beneficiary_42",
+      "amount_minor": 1250,
+      "currency": "USD",
+      "status": "posted"
+    }
+  }
+}

@@ -44,7 +44,7 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
   const requestedMode = get('HOOK_MODE', null);
   const mode = requestedMode === null ? defaultMode : ['observe', 'enforce', 'strict'].includes(requestedMode) ? requestedMode : 'strict';
   return {
-    host, projectRoot: project ? path.dirname(path.resolve(installDir)) : undefined,
+    host, ...(plugin ? { pluginRoot: installDir } : {}), projectRoot: project ? path.dirname(path.resolve(installDir)) : undefined,
     ruleRolloutCapability: get('SCOPED_RULE_ROLLOUT') === '1' ? RULE_ROLLOUT_CAPABILITY : undefined,
     runtimeId: get('RUNTIME_ADAPTER_ID', runtimeId || (host === 'cursor' ? 'cursor_hooks' : host === 'codex' ? 'codex_hooks' : 'claude_code_hooks')),
     agentId: get('AGENT_ID', plugin ? 'codex-plugin-runtime' : host === 'cursor' ? 'cursor' : host === 'codex' ? 'codex' : 'claude-code'),

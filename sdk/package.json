@@ -1,6 +1,6 @@
 {
   "name": "osuite",
-  "version": "2.28.0",
+  "version": "2.29.0",
   "description": "OSuite governed action SDK for AI agents. Approve, replay, prove, and verify runtime decisions.",
   "type": "module",
   "publishConfig": {
@@ -45,6 +45,8 @@
     "cli/*.mjs",
     "cli/credential.ps1",
     "checkpointCli.mjs",
+    "workspace-window.mjs",
+    "WORKSPACE_WINDOWS.md",
     "onboardingCli.js",
     "credentials.js",
     "installationIdentity.js",

@@ -7,10 +7,11 @@ import { terminalReview } from '../approvalStatus.mjs';
 import { cavaFingerprint } from '../runtime/admission.mjs';
 import { OperationJournal } from './journal.mjs';
 import { createStudioAuthority } from './authority.mjs';
-import { amountBinding, GovernedToolError, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
+import { amountBinding, GovernedToolError, canonicalInputSummary, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
-import { ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
-import { inspectTarget, reviewMatches, targetCode, targetConnectors, targetItem, targetLookupKey, validWindow } from './target-verification.mjs';
+import { approvedPlan, customMarker, targetAction, verifyTargetReceipt } from './custom-target-receipt.mjs';
+import { buildOwnerClosure, CUSTOM_RECEIPT_SCHEMA, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, KEYED_READBACK_SCHEMA, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
+import { pendingStates, inspectTarget, reviewMatches, targetCode, targetConnectors, targetItem, targetLookupKey, validWindow } from './target-verification.mjs';
 import { documentRequest, documentOperation, validDocumentMapping, validRegistration } from './document-claim.mjs';
 import { validNativePath } from './amount.mjs';
 import { checkRevocationCoverage, validCoverageBinding } from './coverage.mjs';
@@ -67,7 +68,7 @@ function principalDelegationBinding(descriptor) {
   return Object.freeze({ resourceId, objectPath, authorize });
 }
 
-function registrySnapshot(bindings) {
+function registrySnapshot(bindings, orgId, scope) {
   if (!bindings || types.isProxy(bindings) || typeof bindings !== 'object') reject('INVALID_MAPPING');
   const result = {};
   for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(bindings))) {
@@ -87,28 +88,42 @@ function registrySnapshot(bindings) {
       if (!Object.hasOwn(receipt, 'value') || !receipt.value || types.isProxy(receipt.value)
           || ![Object.prototype, null].includes(Object.getPrototypeOf(receipt.value))) reject('INVALID_MAPPING');
       const properties = Object.getOwnPropertyDescriptors(receipt.value);
-      const required = ['resourceId', 'publicKey', 'query'];
+      const custom = Object.hasOwn(properties, 'customTarget');
+      const required = [custom ? 'customTarget' : 'resourceId', 'publicKey', 'query'];
       const connected = Object.hasOwn(properties, 'connector');
-      const optional = connected ? ['schemaVersion', 'connector', 'visibilityMs', 'timeoutMs', 'reviewerId'] : ['schemaVersion'];
+      const optional = custom ? [] : connected ? ['schemaVersion', 'connector', 'visibilityMs', 'timeoutMs', 'reviewerId'] : ['schemaVersion'];
       if (required.some(key => !Object.hasOwn(properties, key))
           || Reflect.ownKeys(properties).some(key => ![...required, ...optional].includes(key)
             || !Object.hasOwn(properties[key], 'value'))) reject('INVALID_MAPPING');
-      const { resourceId, publicKey, query, connector, reviewerId, timeoutMs = 5000,
-        schemaVersion = connected ? OWNER_CLOSURE_RECEIPT_SCHEMA : OWNER_RECEIPT_SCHEMA } = receipt.value;
-      let target;
-      if (connected) {
-        if (typeof connector !== 'string' || !Object.hasOwn(targetConnectors, connector)
-            || !safeId(reviewerId) || reviewerId.length > 64 || schemaVersion !== OWNER_CLOSURE_RECEIPT_SCHEMA || fields.recovery) reject('INVALID_MAPPING');
-        const visibilityMs = properties.visibilityMs ? receipt.value.visibilityMs : targetConnectors[connector].visibilityMs;
+      const { publicKey, query, connector, reviewerId } = receipt.value;
+      let { resourceId, timeoutMs = 5000 } = receipt.value;
+      if (connected && (typeof connector !== 'string' || !Object.hasOwn(targetConnectors, connector))) reject('INVALID_MAPPING');
+      const profile = connected ? targetConnectors[connector] : null;
+      const requiredSchema = profile?.evidenceClass === 'keyed_readback' ? KEYED_READBACK_SCHEMA : OWNER_CLOSURE_RECEIPT_SCHEMA;
+      let { schemaVersion = connected ? requiredSchema : OWNER_RECEIPT_SCHEMA } = receipt.value;
+      let target, customTarget;
+      if (custom) {
+        customTarget = jsonSnapshot(receipt.value.customTarget, 65536, 16384);
+        if (!customTarget || Object.keys(customTarget).length !== 2 || fields.recovery) reject('INVALID_MAPPING');
+        const plan = approvedPlan(customTarget.plan, customTarget.pins);
+        target = customMarker(plan, scope);
+        if (plan.orgId !== orgId || target.tool !== name || !safeId(target.reviewerId)
+            || target.reviewerId.length > 64) reject('INVALID_MAPPING');
+        resourceId = plan.spec.resourceId;
+        timeoutMs = target.timeoutMs;
+        schemaVersion = CUSTOM_RECEIPT_SCHEMA;
+      } else if (connected) {
+        if (!safeId(reviewerId) || reviewerId.length > 64 || schemaVersion !== requiredSchema || fields.recovery) reject('INVALID_MAPPING');
+        const visibilityMs = properties.visibilityMs ? receipt.value.visibilityMs : profile.visibilityMs;
         if (!validWindow(visibilityMs) || !validWindow(timeoutMs) || timeoutMs > 5000) reject('INVALID_MAPPING');
         target = Object.freeze({ connector, visibilityMs, reviewerId });
       }
       const signer = ownerReceiptKey(publicKey);
       if (!signer || !safeId(resourceId) || resourceId.length > 128 || typeof query !== 'function' || types.isProxy(query)
-          || ![OWNER_RECEIPT_SCHEMA, OWNER_CLOSURE_RECEIPT_SCHEMA].includes(schemaVersion)) reject('INVALID_MAPPING');
+          || (!connected && !custom && ![OWNER_RECEIPT_SCHEMA, OWNER_CLOSURE_RECEIPT_SCHEMA].includes(schemaVersion))) reject('INVALID_MAPPING');
       const resource = Object.freeze({ resource_id: resourceId, key_id: signer.id,
-        ...(schemaVersion === OWNER_CLOSURE_RECEIPT_SCHEMA ? { receipt_schema: schemaVersion } : {}) });
-      ownerReceipt = Object.freeze({ resource, publicKey, query, target, timeoutMs });
+        ...(schemaVersion !== OWNER_RECEIPT_SCHEMA ? { receipt_schema: schemaVersion } : {}) });
+      ownerReceipt = Object.freeze({ resource, publicKey, query, target, timeoutMs, customTarget });
     }
     let documentClaim;
     if (fields.documentClaim) {
@@ -134,8 +149,23 @@ function registrySnapshot(bindings) {
 
 function publicError(error) {
   if (error instanceof GovernedToolError) throw error;
-  if (error?.name === 'OperationJournalError' && /^(CONFLICT|JOURNAL_[A-Z_]+)$/.test(error.code)) reject(error.code);
+  if (error?.name === 'OperationJournalError' && /^(CONFLICT|JOURNAL_[A-Z_]+)$/.test(error.code)) {
+    reject(error.code, null, error.field ? { field: error.field } : null);
+  }
   reject('OUTCOME_UNKNOWN');
+}
+
+function checkPrior(prior, record) {
+  for (const field of ['inputDigest', 'bindingDigest', 'actionId']) {
+    if (prior[field] !== record[field]) reject('CONFLICT', null, { field });
+  }
+}
+
+function authorityRecord(record, { context, marker, recovery }) {
+  return record && { ...record, recovery, nativeAmount: context.native_amount,
+    delegationDigest: context.business_authority_assertion && sha256(canonicalJson(context.business_authority_assertion.claims)),
+    target: marker.target, document: marker.document, revocationEntry: marker.revocation_entry,
+    principalTarget: marker.principal_delegation, nativeResource: context.native_resource };
 }
 
 async function queryOwner({ query, target, timeoutMs }, request, callerSignal) {
@@ -163,19 +193,26 @@ function ownerScope(resource, orgId, actionId) {
 
 // Both the original caller and a document successor must inspect the full
 // target result set before submitting a receipt for the winning action.
-async function readOwner(adapter, scope, invocation, signal, since) {
+async function readOwner(adapter, scope, invocation, signal, since, previous) {
   const { target } = adapter;
+  if (adapter.customTarget) {
+    const { response, timedOut } = await queryOwner(adapter, { action: scope }, signal);
+    if (timedOut) return { state: 'verify_timeout' };
+    if (response?.kind === 'signed') return { receipt: response.receipt };
+    return { state: response?.kind === 'open' && pendingStates.includes(response.state) ? response.state : 'unconfirmed' };
+  }
   const request = target ? { ...scope, operationId: invocation.record.operationId,
+    ...(targetConnectors[target.connector].includeVisibilityDeadline ? { visibleAt: since + target.visibilityMs } : {}),
     lookupKey: targetLookupKey(target.connector, invocation.params.arguments) } : scope;
   const { response, timedOut } = await queryOwner(adapter, request, signal);
   if (timedOut) return { state: 'verify_timeout' };
-  return target ? inspectTarget(response, request, target, since) : { receipt: response };
+  return target ? inspectTarget(response, request, target, since, previous) : { receipt: response };
 }
 
 export function createGovernedTools({ config: rawConfig, namespace, journalPath, bindings: rawBindings,
   journalOptions = {}, initializeJournal = false } = {}) {
   if (Number(process.versions.node.split('.')[0]) !== 24) reject('NODE_24_REQUIRED');
-  const config = checkedConfig(rawConfig), scope = scopeFor(config, namespace), bindings = registrySnapshot(rawBindings);
+  const config = checkedConfig(rawConfig), scope = scopeFor(config, namespace), bindings = registrySnapshot(rawBindings, config.orgId, scope);
   const storage = jsonSnapshot(journalOptions);
   if (typeof initializeJournal !== 'boolean' || !storage || Array.isArray(storage) || typeof storage !== 'object'
       || Object.keys(storage).some(key => !['maxOperations', 'busyTimeoutMs'].includes(key))) reject('INVALID_CONFIGURATION');
@@ -194,7 +231,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       toolUseId: record.toolUseId, operationId: record.operationId, orgId: config.orgId, agentId: config.agentId,
       params: invocation.params, actionType: context.action_type, systemsTouched: context.systems_touched || Object.freeze([]) });
     const additions = {};
-    let marker = invocation.marker;
+    let { marker, summary } = invocation;
     if (delegation) {
       let assertion;
       try { assertion = jsonSnapshot(await delegation(request), 8192); } catch { reject('DELEGATION_REQUIRED'); }
@@ -214,12 +251,24 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       if (!validPrincipalTarget(target)) reject('PRINCIPAL_DELEGATION_INVALID');
       marker = { ...marker, principal_delegation: target };
       additions.principal_delegation = chain;
-      additions.input_summary = JSON.stringify({ ...JSON.parse(context.input_summary), osuite_native_call: marker });
-      if (additions.input_summary.length > 4000) reject('INVALID_MAPPING');
+      summary = { ...summary, osuite_native_call: marker };
+      additions.input_summary = canonicalInputSummary(summary);
     }
     const boundContext = jsonSnapshot({ ...context, ...additions });
-    return { ...invocation, context: boundContext, marker, revocationVersion: coverage?.version,
+    return { ...invocation, context: boundContext, marker, summary, revocationVersion: coverage?.version,
       record: { ...record, contextDigest: sha256(canonicalJson(boundContext)) } };
+  }
+
+  async function bindInvocation(invocation) {
+    const bound = await bindDelegation(invocation);
+    const { record } = bound;
+    const prior = journal.get(record.scope, record.operationId);
+    if (!prior || prior.contextDigest === record.contextDigest) return bound;
+    // Reproduce the legacy wire bytes only after delegation is bound. Never
+    // rewrite the journal or skip the full prepare/getBound comparison.
+    const context = jsonSnapshot({ ...bound.context, input_summary: JSON.stringify(bound.summary) });
+    const contextDigest = sha256(canonicalJson(context));
+    return contextDigest === prior.contextDigest ? { ...bound, context, record: { ...record, contextDigest } } : bound;
   }
   const recoveryStatus = operationId => {
     const child = journal.get(recoveryScope(scope), operationId);
@@ -299,15 +348,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
     const { waitMs, signal, aborted } = settings;
     const { scope, operationId } = invocation.record;
     const resource = invocation.context.native_resource;
-    const local = operationId => {
-      const record = journal.get(scope, operationId);
-      return record && { ...record, recovery: invocation.recovery, nativeAmount: invocation.context.native_amount,
-        delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
-        target: invocation.marker.target, document: invocation.marker.document,
-        revocationEntry: invocation.marker.revocation_entry,
-        principalTarget: invocation.marker.principal_delegation,
-        nativeResource: invocation.context.native_resource };
-    };
+    const local = operationId => authorityRecord(journal.get(scope, operationId), invocation);
     if (aborted()) reject('ABORTED');
     const started = performance.now(), deadline = started + waitMs, owner = randomUUID();
     let record = journal.prepare(invocation.record);
@@ -351,13 +392,13 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       }
       if (!admitted) { if (performance.now() >= deadline) waiting(); continue; }
       const args = [invocation.params];
-      if (resource?.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA) {
+      if (resource?.receipt_schema) {
         const actionId = admitted.confirmedActionId ?? admitted.response.action.action_id;
         args.push(Object.freeze(ownerScope(resource, config.orgId, actionId)));
       } else if (admitted.confirmedActionId) {
         args.push(Object.freeze({ action_id: admitted.confirmedActionId }));
       }
-      const target = bindings[invocation.params.name].ownerReceipt?.target;
+      const { target, customTarget } = bindings[invocation.params.name].ownerReceipt || {};
       let dispatchPatch = target ? { errorCode: targetCode(target, Date.now(), 'pending', invocation.marker.document) } : {};
       if (recovery) {
         try { dispatchPatch = await recovery.beforeDispatch(local(operationId), admitted); }
@@ -405,6 +446,8 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           if (value?.isError === true) state = 'uncertain';
         } catch { if (recovery || target) state = 'uncertain'; /* Recovery cannot claim success from opaque output. */ }
       }
+      // Some targets require a separate read even after a clean return.
+      if (customTarget || (target && targetConnectors[target.connector].requireReadback)) state = 'uncertain';
       if (!journal.settle(scope, operationId, owner, 'dispatching', state, { resultDigest, reportState: 'uncertain' })) reject('OUTCOME_UNKNOWN', status(local(operationId)));
       let confirmed = false;
       try { confirmed = await authority.report(local(operationId), state, resultDigest); } catch { /* Keep the observed native outcome. */ }
@@ -491,13 +534,13 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         if (invocation.marker.document) {
           const prior = local(operationId);
           if (prior) {
-            if (prior.inputDigest !== invocation.record.inputDigest || prior.bindingDigest !== invocation.record.bindingDigest) reject('CONFLICT');
+            checkPrior(prior, invocation.record);
             stopForState(prior);
           }
           const document = await documentResult(invocation, false, settings.signal);
           if (document.state !== 'open') reject('DOCUMENT_CLAIMED', status(prior), { document });
         }
-        return perform(await bindDelegation(invocation), execute, settings);
+        return perform(await bindInvocation(invocation), execute, settings);
       });
     },
     async recover(operationId, params, options = {}) {
@@ -506,12 +549,13 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         const settings = runOptions(options);
         if (settings.aborted()) reject('ABORTED');
         const { recovery: adapter, ownerReceipt } = bindings[parent.params.name];
-        const record = journal.getBound((await bindDelegation(parent)).record);
+        const boundParent = await bindInvocation(parent);
+        const record = journal.getBound(boundParent.record);
         if (!adapter || ownerReceipt?.resource.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA) reject('RECOVERY_UNSUPPORTED', status(record));
         if (!record) reject('RECOVERY_UNAVAILABLE');
         if (record.state !== 'uncertain') { stopForState(record); reject('RECOVERY_UNAVAILABLE', status(record)); }
         const { invocation: childInvocation, request } = makeRecoveryInvocation(parent, adapter);
-        const invocation = await bindDelegation(childInvocation);
+        const invocation = await bindInvocation(childInvocation);
         try {
           const child = journal.get(invocation.record.scope, operationId);
           if (child) {
@@ -519,13 +563,13 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
             stopForState(child);
             if (!['prepared', 'held'].includes(child.state)) reject('OUTCOME_UNKNOWN');
           }
-          await checkRecoveryAuthority(authority, record);
+          await checkRecoveryAuthority(authority, authorityRecord(record, boundParent));
           const initial = await observeEvidence(adapter, request);
           let evidence, authorityExpiresAt = Infinity;
           const recovery = {
             async beforeDispatch(child, admitted) {
               evidence = await observeEvidence(adapter, request);
-              await checkRecoveryAuthority(authority, local(operationId));
+              await checkRecoveryAuthority(authority, authorityRecord(local(operationId), boundParent));
               authorityExpiresAt = await checkRecoveryAuthority(authority, child, admitted);
               return { errorCode: `recovery_${sha256(canonicalJson({ initial, revalidated: evidence }))}` };
             },
@@ -588,12 +632,12 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         const invocation = makeInvocation({ config, namespace, bindings, operationId, params });
         const adapter = bindings[invocation.params.name].ownerReceipt;
         const localRecord = local(operationId);
-        if (localRecord && ['inputDigest', 'bindingDigest', 'actionId'].some(key => localRecord[key] !== invocation.record[key])) reject('CONFLICT');
+        if (localRecord) checkPrior(localRecord, invocation.record);
         if (!adapter || !localRecord) reject('OWNER_RECONCILIATION_UNAVAILABLE', status(localRecord));
         const settings = runOptions(options);
         const { target } = adapter;
-        const item = targetItem(localRecord);
-        const unknown = { ...status(localRecord), outcome: 'unknown', ...(item ? { verification: item } : {}) };
+        const queued = targetItem(localRecord);
+        const unknown = { ...status(localRecord), outcome: 'unknown', ...(queued ? { verification: queued } : {}) };
         if (settings.aborted()) reject('ABORTED', status(localRecord));
         if (!['dispatching', 'uncertain', 'completed'].includes(localRecord.state)) return unknown;
         const nativeResource = invocation.context.native_resource;
@@ -601,6 +645,9 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         const record = { ...localRecord, nativeResource, nativeAmount: invocation.context.native_amount,
           target, document: invocation.marker.document, revocationEntry: invocation.marker.revocation_entry };
         const expected = ownerScope(nativeResource, config.orgId, record.actionId);
+        const storedScope = schema === KEYED_READBACK_SCHEMA
+          ? { ...expected, receipt_schema: schema, operation_digest: invocation.marker.operation_digest,
+            lookupKey: targetLookupKey(target.connector, invocation.params.arguments) } : expected;
         const observed = await authority.read(record);
         if (!observed.available || settings.aborted()) return unknown;
         const startedAt = observed.action.timestamp_start;
@@ -609,45 +656,75 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
             || !/^[a-f0-9]{64}$/.test(context?.observation_digest || '') || !Number.isFinite(Date.parse(startedAt)))) return unknown;
         const queryScope = { ...expected, ...(schema ? { schema_version: schema,
           previous_proof_digest: context.previous_proof_digest, observation_digest: context.observation_digest } : {}) };
-        const validReceipt = receipt => verifyOwnerReceipt(receipt, queryScope, adapter.publicKey, { startedAt });
+        const custom = adapter.customTarget;
+        const dispatch = custom && targetItem(localRecord, true);
+        if (custom && !dispatch) return unknown;
+        const action = custom && targetAction(invocation.marker, nativeResource, config.orgId, record.actionId,
+          operationId, invocation.params.arguments, context);
+        const validReceipt = receipt => custom
+          ? verifyTargetReceipt({ ...custom, receipt, action, keys: [{ resource_id: nativeResource.resource_id,
+            evidence_class: 'keyed_readback', public_key: adapter.publicKey }] })
+            && receipt.claims.scan_start_ms >= dispatch.since && receipt.claims.observed_ms <= Date.now()
+            && (receipt.claims.outcome !== 'absent' || receipt.claims.scan_start_ms > dispatch.since + target.visibilityMs)
+          : verifyOwnerReceipt(receipt, queryScope, adapter.publicKey, { startedAt });
         const validStored = body => schema
           ? body?.owner_receipt?.claims?.observation_digest === context.observation_digest
             && body?.owner_closure?.original?.timestamp_start === new Date(startedAt).toISOString()
-            && verifyOwnerClosure(body.owner_closure, body.owner_receipt, expected, adapter.publicKey)
+            && (custom ? validReceipt(body.owner_receipt)
+              && sha256(canonicalJson(body.owner_closure.original)) === context.observation_digest
+              && canonicalJson(body.owner_closure) === canonicalJson(buildOwnerClosure(body.owner_receipt.claims, body.owner_closure.original))
+              : verifyOwnerClosure(body.owner_closure, body.owner_receipt, storedScope, adapter.publicKey))
           : validReceipt(body?.owner_receipt);
         let body = observed.body;
+        const stored = validStored(body);
+        const afterClosure = stored && target && !custom && targetConnectors[target.connector].recheckStored;
+        const item = queued ?? (afterClosure && targetItem(localRecord, true));
         const review = body.target_verification?.review;
-        const conflict = ['conflict', 'reviewed'].includes(item?.state) || body.target_verification?.state === 'conflict';
+        const conflict = afterClosure ? item?.state === 'conflict'
+          : ['conflict', 'reviewed'].includes(item?.state) || body.target_verification?.state === 'conflict';
         if (target && review && review.reviewerId !== target.reviewerId) return unknown;
         const update = state => journal.updateTarget(scope, operationId, record.errorCode, targetCode(target, item.since, state, record.document));
-        async function pending(state) {
+        async function pending(state, details) {
           if (!item || settings.aborted()) return unknown;
           const next = conflict ? 'conflict' : state;
-          if (update(review ? 'reviewed' : next) && body.target_verification?.state !== next) {
+          // Studio closures are historical. Keep later exceptions in the
+          // durable worker queue without trying to amend the original proof.
+          if (update(review && !afterClosure ? 'reviewed' : next) && !afterClosure && body.target_verification?.state !== next) {
             // A dropped report is retried on the next read. The journal remains authoritative locally.
             await authority.reportVerification(record.actionId, next).catch(() => false);
           }
-          return { ...unknown, verification: targetItem(local(operationId)) };
+          const verification = targetItem(local(operationId));
+          return { ...unknown, verification,
+            ...(!conflict && verification?.state === state ? details : {}) };
         }
-        if (target && conflict && !review) return pending('conflict');
+        if (target && conflict && (!review || afterClosure)) return pending('conflict');
         const since = target && item ? Math.max(item.since, Date.parse(observed.action.timestamp_end) || 0) : null;
-        if (!validStored(body)) {
+        if (afterClosure) {
+          if (!item) return unknown;
+          const before = body.owner_receipt.claims.readback;
+          const fresh = await readOwner(adapter, { ...queryScope, operationId }, invocation, settings.signal, since, before);
+          if (settings.aborted()) return unknown;
+          if (!validReceipt(fresh.receipt)) return pending(fresh.state || 'unconfirmed', fresh.details);
+          const after = fresh.receipt.claims.readback;
+          if (Object.keys(before).some(k => k !== 'request_id' && before[k] !== after[k])) return pending('conflict');
+        } else if (!stored) {
           if (target && !item) return unknown;
-          const result = await readOwner(adapter, { ...queryScope, operationId }, invocation, settings.signal, since);
+          const result = await readOwner(adapter, action || { ...queryScope, operationId }, invocation, settings.signal, since);
           if (settings.aborted()) return unknown;
           const submitted = result.receipt;
           if (!validReceipt(submitted) || (target && !reviewMatches(review, submitted.claims))) {
-            return pending(result.state || 'unconfirmed');
+            return pending(result.state || 'unconfirmed', result.details);
           }
           if (target && local(operationId).errorCode !== record.errorCode) return unknown;
           body = await authority.closeOwnerOutcome(record, submitted);
+          if (custom && body?.code === 'CUSTOM_TARGET_REVOKED') return { ...unknown, code: body.code };
           if (!validStored(body) || body.owner_receipt.claims.outcome !== submitted.claims.outcome
               || body.owner_receipt.claims.resource_reference !== submitted.claims.resource_reference
               || body.owner_receipt.claims.previous_proof_digest !== submitted.claims.previous_proof_digest) return unknown;
         }
         if (target) {
           const claims = body.owner_receipt.claims;
-          if (!reviewMatches(review, claims) || (claims.outcome === 'absent' && item
+          if (!reviewMatches(review, claims) || (!custom && claims.outcome === 'absent' && item
               && (Date.now() < since + target.visibilityMs || Date.parse(claims.observed_at) < since + target.visibilityMs))) return unknown;
           if (item && !update(claims.outcome)) return unknown;
         }

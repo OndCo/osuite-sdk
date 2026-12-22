@@ -1,0 +1,27 @@
+{
+  "schema": "osuite.target.v1",
+  "templateId": "custom_atlas_payment",
+  "version": 1,
+  "tool": "atlas.pay",
+  "resourceId": "atlas-north-live",
+  "reviewerId": "finance",
+  "tenant": "north",
+  "environment": "live",
+  "origin": "https://ledger.example.com",
+  "lookup": { "kind": "direct", "path": "/v1/payments/by-external-id/{operationId}" },
+  "row": {
+    "id": ["payment_id"], "operationId": ["external_id"],
+    "actionId": ["meta", "action_id"], "inputDigest": ["meta", "input_digest"],
+    "tenant": ["account"], "environment": ["mode"],
+    "subject": ["beneficiary_id"], "amount": ["amount_minor"],
+    "currency": ["currency"], "status": ["status"]
+  },
+  "states": {
+    "committed": ["posted"], "absent": ["declined_final"],
+    "pending": ["received", "processing"], "conflict": ["disputed"]
+  },
+  "recheck": "historical",
+  "visibilityMs": 30000,
+  "timeoutMs": 5000,
+  "requestIdHeader": "x-request-id"
+}

@@ -9,11 +9,12 @@ import {
 } from './ambit-receipt.mjs';
 import { hybridPublicTrust, hybridSigner, supportsHybridReceipts } from './receipt-crypto.mjs';
 import { exactFields } from './governed-tools/dsse.mjs';
-import { signBasicReceipt, verifyReceipt } from './receipt.mjs';
+import { signBasicReceipt, verifyReceipt, verifyApprovalReceipt, verifyApprovalProof } from './receipt.mjs';
 import { canonicalJson, isObject, sha256 } from './runtime/protocol.mjs';
 import vectors from './receipt-vectors.mjs';
 
 const legacyHelp = `osuite receipt verify --file FILE [--keys FILE] [--digest sha256:HEX] [--require-hybrid]
+osuite receipt verify-approval --file FILE [--tool-name NAME --tool-input JSON_FILE]
 osuite receipt sample --out NEW_DIRECTORY`;
 const ambitHelp = `osuite receipt emit --synthetic refund --out NEW_DIR [--signature SUITE]
 osuite receipt emit --input CLAIMS_JSON --signing-keys KEYS_JSON --out NEW_DIR [--evidence-map FILE] [--signature SUITE]
@@ -97,6 +98,21 @@ function writeSamples(directory, write) {
   for (const vector of cases) save(`${vector.name}.json`, jsonFile(syntheticReceipt(vector, base, receipt)));
   save('legacy-digest.txt', `sha256:${sha256(jsonFile(receipt))}\n`);
   return write('Wrote synthetic receipt vectors, a test public-key manifest and a legacy file digest.');
+}
+
+function runApprovalVerify(args, write) {
+  if (args.includes('--help')) return write(legacyHelp);
+  const { values } = parseArgs({ args, options: { file: stringOption, 'tool-name': stringOption, 'tool-input': stringOption } });
+  if (!values.file || (values['tool-name'] && !values['tool-input'])
+      || Object.values(values).some(value => value.length !== 1 || !value[0])) throw new Error(legacyHelp);
+  const packet = JSON.parse(read(values.file[0]));
+  const verify = packet?.source === 'workspace' ? verifyApprovalReceipt : verifyApprovalProof;
+  const result = verify(packet, {
+    toolName: values['tool-name']?.[0],
+    toolInput: values['tool-input'] ? JSON.parse(read(values['tool-input'][0])) : undefined,
+  });
+  write(JSON.stringify(result, null, 2));
+  if (!result.verified) process.exitCode = 1;
 }
 
 function runLegacyReceipt(command, args, write) {
@@ -338,6 +354,7 @@ export function runReceiptCommand([command, ...args], write) {
   if (command === 'sample' || (command === 'verify' && usesLegacyVerify(args, optionArgs))) {
     return runLegacyReceipt(command, args, write);
   }
+  if (command === 'verify-approval') return runApprovalVerify(args, write);
   if (command === 'verify' || command === 'emit') {
     if (optionArgs.includes('--help')) return write(ambitHelp);
     return command === 'verify' ? runPositionedVerify(args, write) : runEmit(args, write);

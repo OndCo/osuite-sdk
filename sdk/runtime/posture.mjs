@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { canonicalJson, isObject, isTransientFailure, safeId, sha256, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
+import { canonicalJson, isObject, isTransientFailure, safeId, sha256, HOOK_RECORDS_CAPABILITY, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
 
 export const POSTURE_SCHEMA = 'osuite.runtime_posture.v1';
 const MAX_FRESHNESS_MS = 300000;
@@ -29,7 +29,8 @@ function validAcknowledgement(value, config, now) {
 }
 
 function matchesAcknowledgement(document, acknowledgement) {
-  return document.credential_id === acknowledgement.device_binding.credential_id
+  return (!document.rule_rollout?.mcp_destination_enforced || acknowledgement.mcp_destination_capability === 'guard_actions_recheck_v1')
+    && document.credential_id === acknowledgement.device_binding.credential_id
     && document.org_id === acknowledgement.scope.org_id
     && canonicalJson(document.rule_rollout?.scope) === canonicalJson(acknowledgement.scope)
     && document.rule_rollout?.credential_id === acknowledgement.device_binding.credential_id
@@ -216,7 +217,8 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   if (capable) {
     const acknowledgement = await api.request('PUT', `/api/runtimes/${encodeURIComponent(config.runtimeId)}/posture`, {
       capability: RULE_ROLLOUT_CAPABILITY, runtime_id: config.runtimeId, agent_id: config.agentId, issued_at: new Date(now).toISOString(),
-    }, { timeoutMs: 2000 });
+    }, { timeoutMs: 2000, ...(['claude_code_hooks', 'codex_hooks'].includes(config.runtimeId)
+      ? { mcp_destination_capability: 'guard_actions_recheck_v1' } : {}) });
     const value = acknowledgement.body;
     if (!acknowledgement.ok || !validAcknowledgement(value, config, now)) {
       if (!isTransientFailure(acknowledgement)) {
@@ -260,7 +262,8 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
       entry = cacheEntry(saved, config, now); cached = entry?.document;
       if (rejectionFenceUnchanged(config, store, rejectionFence) && cached && canonicalJson(cached) === canonicalJson(document)) {
         return { available: true, blocked: false, source: 'remote', posture: document.posture, revision: document.revision,
-          validUntil: document.valid_until, scope: response.body.scope, ruleRollout: document.rule_rollout, orgId: document.org_id, rejectionFence };
+          ...(response.body.hook_records === HOOK_RECORDS_CAPABILITY ? { bundleHookRecords: true } : {}),
+          validUntil: document.valid_until, scope: response.body.scope, ruleRollout: document.rule_rollout, orgId: document.org_id, credentialId: document.credential_id, rejectionFence };
       }
     } catch {
       const posture = offlinePosture(offlinePosture(localPosture(config), readEntry(store, config, now)?.document?.posture), document.posture);
@@ -274,7 +277,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
       && validNegotiation(cached, config, now)) {
     if (capable && !matchesAcknowledgement(cached, acknowledged)) return { available: false, blocked: true, source: 'unavailable', posture, revision: cached.revision };
     return { available: true, blocked: false, source: 'cache', posture, remote_mode: cached.posture.mode, revision: cached.revision,
-      validUntil: cached.valid_until, ruleRollout: cached.rule_rollout, orgId: cached.org_id, rejectionFence };
+      validUntil: cached.valid_until, ruleRollout: cached.rule_rollout, orgId: cached.org_id, credentialId: cached.credential_id, rejectionFence };
   }
   return { available: false, blocked: rejected || fenced || entry?.rejected === true || capable || posture.mode !== 'observe',
     source: 'unavailable', posture, revision: cached?.revision || null, rejectionFence };

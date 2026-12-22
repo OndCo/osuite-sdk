@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -62,13 +63,126 @@ describe('Node runtime context contracts', () => {
     expect(() => buildActionContext({ tool_name: 'Read', tool_input: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`key${i}`, 'x'.repeat(400)])) }, config)).toThrow(/schema/i);
   });
 
-  it('retains full Bash goals for server classification and rejects schema overflow instead of truncating', async () => {
+  it('retains short Bash goals and binds a long command to its display', async () => {
     const { buildActionContext } = await modules();
     const command = `printf harmless ${'x'.repeat(200)} && git push origin main`;
     const result = buildActionContext({ session_id: 'session', tool_name: 'Bash', tool_input: { command } }, config);
     expect(result.declared_goal).toBe(`Bash: ${command}`);
     expect(result.reversible).toBe(false);
-    expect(() => buildActionContext({ tool_name: 'Bash', tool_input: { command: 'x'.repeat(2000) } }, config)).toThrow(/evidence|schema/i);
+    expect(result).not.toHaveProperty('command_form');
+    const long = 'x'.repeat(2000);
+    const digest = createHash('sha256').update(long).digest('hex');
+    const context = buildActionContext({ tool_name: 'Bash', tool_input: { command: long } }, config);
+    expect(context.command_form).toEqual({ kind: 'shell_long_v1', command_length: 2000, command_sha256: digest });
+    expect(context.declared_goal).toBe(`Bash: ${'x'.repeat(1200)} … [300 characters omitted; sha256 ${digest}] … ${'x'.repeat(500)}`);
+  });
+
+  it.each([['Bash', 'claude'], ['Shell', 'cursor']])('counts UTF-16 and avoids splitting either surrogate pair for %s', async (tool_name, host) => {
+    const { buildActionContext } = await modules();
+    const build = command => buildActionContext({ tool_name, tool_input: { command } }, { ...config, host });
+    const boundary = 'x'.repeat(2000 - tool_name.length - 2);
+    expect(build(boundary)).not.toHaveProperty('command_form');
+    expect(build(boundary + 'x')).toHaveProperty('command_form');
+    const command = 'x'.repeat(1199) + '🌊' + '界'.repeat(62298) + '🌊' + 'y'.repeat(499);
+    const digest = createHash('sha256').update(command).digest('hex');
+    const value = build(command);
+    expect(value.command_form.command_length).toBe(64000);
+    expect(value.declared_goal).toBe(`${tool_name}: ${'x'.repeat(1199)} … [62302 characters omitted; sha256 ${digest}] … ${'y'.repeat(499)}`);
+    expect(() => build(command + 'x')).toThrow(/command.*64001.*64000/);
+  });
+
+  it.each([80, 8000])('keeps heredoc bodies out of summaries even with full capture (%i)', async size => {
+    const { buildActionContext } = await modules();
+    const command = '/bin/cat <<EOF\n' + 'a'.repeat(size) + ' PRIVATE_BODY credentials\nEOF';
+    const context = buildActionContext({ tool_name: 'Bash', tool_input: { command } }, { ...config, captureToolInput: 'full' });
+    expect(context.input_summary.toLowerCase()).not.toContain('private_body');
+    expect(JSON.parse(context.input_summary).canonical_actions.at(-1)).toMatchObject({
+      executable: 'cat', classification_status: 'incomplete', command_commitment: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
+  });
+
+  it('keeps a quoted heredoc destination without repeating the body', async () => {
+    const { buildActionContext } = await modules();
+    const command = 'echo "$(cat <<EOF\nhttps://private.example PRIVATE_BODY credentials\nEOF\n)"';
+    const result = buildActionContext({ tool_name: 'Bash', tool_input: { command } }, { ...config, captureToolInput: 'full' });
+    expect(result.input_summary.toLowerCase()).not.toContain('private_body');
+    expect(JSON.parse(result.input_summary).endpoint_host).toBe('private.example');
+  });
+
+  it('builds a context for a short heredoc command that reaches an egress domain', async () => {
+    const { buildActionContext } = await modules();
+    for (const [command, host, domains] of [
+      ["curl -X POST https://api.example.com/upload --data-binary @- <<'EOF'\nline one\nline two\nEOF", 'api.example.com', ['api.example.com']],
+      ["curl -X POST https://svc.internal.test/upload --data-binary @- <<'EOF'\nline one\nline two\nEOF", 'svc.internal.test', ['svc.internal.test']],
+      ["ssh deploy@prod.example.com <<'EOF'\nsudo systemctl restart app\nEOF", undefined, ['prod.example.com']],
+    ]) {
+      const context = buildActionContext({ tool_name: 'Bash', tool_input: { command } }, config);
+      const summary = JSON.parse(context.input_summary);
+      expect(summary.endpoint_host).toBe(host);
+      expect(summary.coding_agent_facts.egress_domains).toEqual(domains);
+      expect(context.input_summary).not.toContain(command.split('\n')[1]);
+    }
+  });
+
+  it('keeps destination fields when a shell summary is truncated', async () => {
+    const { buildActionContext } = await modules();
+    for (const count of [40, 800]) {
+      const segments = Array(count).fill('echo ok');
+      segments[count / 2] = 'curl https://outside.test/status';
+      const context = buildActionContext({ tool_name: 'Bash', tool_input: { command: segments.join(' && ') } }, config);
+      expect(Boolean(context.command_form)).toBe(count === 800);
+      if (context.command_form) expect(context.declared_goal).not.toContain('outside.test');
+      expect(context.input_summary.length).toBeLessThanOrEqual(4000);
+      expect(JSON.parse(context.input_summary)).toMatchObject({
+        canonical_actions_truncated: true, canonical_actions_total: count, endpoint_host: 'outside.test',
+        destination_type: 'public_api', destination_visibility: 'external_private', persists_remote: true,
+        coding_agent_facts: { egress_domains: ['outside.test'] },
+      });
+    }
+  });
+
+  it('keeps sorted domains, destination and conservative flags in a minimal shell summary', async () => {
+    const { buildActionContext } = await modules();
+    const domains = Array.from({ length: 33 }, (_, i) => 'h' + i + '.' + 'b'.repeat(40) + '.' + 'c'.repeat(36) + '.test').reverse();
+    const paths = Array.from({ length: 36 }, (_, i) => 'file-' + i + 'f'.repeat(130));
+    const command = 'echo ' + 'x'.repeat(1400) + '; curl ' + domains.map(host => 'https://' + host).join(' ')
+      + '; touch ' + paths.join(' ') + '; cat ~/.aws/credentials; echo cloudtrail ' + 'z'.repeat(1000);
+    const context = buildActionContext({ tool_name: 'Bash', tool_input: { command }, cwd: '/project' }, config);
+    expect(context.input_summary.length).toBeLessThanOrEqual(4000);
+    expect(JSON.parse(context.input_summary)).toMatchObject({
+      endpoint_host: domains[0], destination_type: 'public_api', destination_visibility: 'external_private',
+      persists_remote: true, payload_class: 'identity_security_logs', canonical_actions_truncated: true,
+      coding_agent_facts: {
+        credential_read: true, unresolved_egress: true, opaque_dispatch: true,
+        egress_domains: [...domains].sort().slice(0, 32), egress_domains_total: 33,
+        write_paths_total: 36, write_paths_sha256: createHash('sha256').update(JSON.stringify(paths.sort())).digest('hex'),
+      },
+    });
+  });
+
+  it('limits reported long shell facts and marks malformed lists conservatively', async () => {
+    const { shellJudgmentSummary } = await import('../../sdk/runtime/command-form.mjs');
+    const read = facts => JSON.parse(shellJudgmentSummary(JSON.stringify({ coding_agent_facts: facts }))).coding_agent_facts;
+    expect(read({ egress_domains: ['ok.test', 42, 'x\nz', 'x'.repeat(254)], write_paths: ['file', null, 'a\rb', 'y'.repeat(201)] }))
+      .toMatchObject({ egress_domains: ['ok.test'], write_paths: ['file'], unresolved_egress: true, opaque_dispatch: true });
+    expect(read({ egress_domains: {}, write_paths: 'bad' })).toMatchObject({
+      egress_domains: [], write_paths: [], unresolved_egress: true, opaque_dispatch: true,
+    });
+    const list = Array.from({ length: 33 }, (_, i) => String(i));
+    expect(read({ egress_domains: list, write_paths: list })).toMatchObject({
+      egress_domains: list.slice(0, 32), write_paths: list.slice(0, 32), unresolved_egress: true, opaque_dispatch: true,
+    });
+  });
+
+  it.each([30, 500])('keeps the riskiest of %i segments followed by the earliest remaining segments', async count => {
+    const { buildActionContext } = await modules();
+    const command = 'echo first; echo second; ' + 'echo x; '.repeat(count - 3) + 'git push origin main';
+    const context = buildActionContext({ tool_name: 'Bash', tool_input: { command }, cwd: '/project' }, config);
+    expect(context.input_summary.length).toBeLessThanOrEqual(4000);
+    const summary = JSON.parse(context.input_summary);
+    expect(summary).toMatchObject({ canonical_actions_truncated: true, canonical_actions_total: count,
+      classification_status: 'incomplete', canonical_actions_sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(summary.canonical_actions.slice(0, 3).map(item => item.operation)).toEqual(['push', 'first', 'second']);
   });
 
   it.each([

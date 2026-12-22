@@ -1,10 +1,17 @@
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 
+export const HOOK_RECORDS_CAPABILITY = 'osuite.hook_records.v1';
 export const RULE_ROLLOUT_CAPABILITY = 'osuite.scoped_rule_rollout.v1';
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$/.test(value) && !value.includes('..');
+
+export function unconfirmedReason(response) {
+  if (response.error === 'timeout') return 'server_timeout';
+  if (['response_too_large', 'server_timeout'].includes(response.reasonCode)) return response.reasonCode;
+  return null;
+}
 
 export const isTransientFailure = response => response?.ok === false && (
   (response.status === 0 && ['timeout', 'transport_failure'].includes(response.error))
@@ -41,6 +48,46 @@ export function validatedBaseUrl(value, { allowInsecureHttp = false } = {}) {
   } catch { return null; }
 }
 
+async function readJsonBody(response, limit) {
+  const reader = response.body?.getReader();
+  if (!reader) return {};
+  const chunks = [];
+  let length = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      void reader.cancel().catch(() => {});
+      return { reasonCode: 'response_too_large' };
+    }
+    chunks.push(Buffer.from(value));
+  }
+  try {
+    return { body: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))) };
+  } catch { return {}; }
+}
+
+export function actionConflict(body) {
+  if (!isObject(body) || !['EFFECT_UNRESOLVED', 'ALREADY_COMMITTED'].includes(body.code)
+      || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
+  return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
+}
+
+// Posture resolution can replace the client within one invocation. Retain
+// only the current key in memory and evict it before attempting a rotation.
+let signingKey;
+function privateKeyFor(material) {
+  if (signingKey?.material !== material) {
+    signingKey = undefined;
+    if (material) {
+      if (typeof material !== 'string') throw new Error('Invalid signing material');
+      signingKey = { material, key: createPrivateKey(Buffer.from(material, 'base64')) };
+    }
+  }
+  return signingKey?.key;
+}
+
 export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutMs = 2500,
   maxResponseBytes = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? 1048576 : 262144 } = {}) {
   return {
@@ -55,6 +102,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
       if (typeof endpoint !== 'string' || !endpoint.startsWith('/') || endpoint.startsWith('//')) {
         return { ok: false, status: 0, error: 'invalid_endpoint' };
       }
+      const extension = {};
       let payload;
       if (body !== undefined) {
         if (!isObject(body)) return { ok: false, status: 0, error: 'invalid_request' };
@@ -64,16 +112,24 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         }
         if (!isObject(payload)) return { ok: false, status: 0, error: 'invalid_request' };
         delete payload._signature;
-        if (config.privateKeyBase64) {
-          try {
-            const key = createPrivateKey(Buffer.from(config.privateKeyBase64, 'base64'));
+        try {
+          const key = privateKeyFor(config.privateKeyBase64);
+          if (key) {
+            // Keep the v1 body and its signature intact. Sign the extended
+            // acknowledgement separately, including the same issuance time.
+            if (method === 'PUT' && options.mcp_destination_capability) {
+              const mcp_destination_capability = options.mcp_destination_capability;
+              extension['x-osuite-mcp-destination-capability'] = mcp_destination_capability;
+              extension['x-osuite-mcp-destination-signature'] = sign(key.asymmetricKeyType === 'ed25519' ? null : 'sha256',
+                Buffer.from(canonicalJson({ ...payload, mcp_destination_capability })), key).toString('base64');
+            }
             payload._signature = sign(key.asymmetricKeyType === 'ed25519' ? null : 'sha256',
               Buffer.from(canonicalJson(payload)), key).toString('base64');
-          } catch {
-            // A supplied but invalid key is never an instruction to send unsigned.
+          } else if (config.signatureMode === 'required') {
             return { ok: false, status: 0, error: 'signing_unavailable' };
           }
-        } else if (config.signatureMode === 'required') {
+        } catch {
+          // A supplied but invalid key is never an instruction to send unsigned.
           return { ok: false, status: 0, error: 'signing_unavailable' };
         }
       }
@@ -87,7 +143,8 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
       try {
         const response = await fetchImpl(baseUrl + endpoint, {
           method, redirect: 'manual', signal,
-          headers: { 'content-type': 'application/json', 'x-api-key': config.apiKey,
+          headers: { ...extension, 'content-type': 'application/json', 'x-api-key': config.apiKey,
+            ...(options.confirmRegistration ? { 'x-osuite-hook-registration': 'v1' } : {}),
             ...(config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? { 'x-osuite-runtime-capability': RULE_ROLLOUT_CAPABILITY } : {}),
             ...(config.ruleRollout?.enabled ? { 'x-osuite-rule-rollout-version': String(config.ruleRollout.version) } : {}) },
           ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
@@ -107,27 +164,19 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         if (!ok && !(status === 403 && options.readForbiddenBody === true)) {
           const retryAfter = response.headers?.get('retry-after');
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || '') && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
-          await response.body?.cancel();
-          return { ok: false, status, error: 'http_error', ...(retryAfterSeconds !== null ? { retryAfterSeconds } : {}) };
-        }
-        const reader = response.body?.getReader();
-        if (!reader) return { ok: false, status, error: 'invalid_response' };
-        const chunks = [];
-        let length = 0;
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          length += value.byteLength;
-          if (length > maxResponseBytes) {
-            await reader.cancel();
-            return { ok: false, status, error: 'invalid_response' };
+          const failure = { ok: false, status, error: 'http_error', ...(retryAfterSeconds !== null ? { retryAfterSeconds } : {}) };
+          if (status === 409 && method === 'POST' && endpoint === '/api/actions' && options.readActionConflict === true) {
+            // A missing, unreadable or oversized explanation is still the original HTTP rejection.
+            const { body } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
+            if (!signal.aborted && body?.code === 'mcp_binding_changed') return { ...failure, body: { code: body.code } };
+            const conflict = actionConflict(body);
+            return conflict && !signal.aborted ? { ...failure, body: conflict } : failure;
           }
-          chunks.push(Buffer.from(value));
+          await response.body?.cancel();
+          return failure;
         }
-        let parsed;
-        try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); } catch {
-          return { ok: false, status, error: 'invalid_response' };
-        }
+        const { body: parsed, reasonCode } = await readJsonBody(response, maxResponseBytes);
+        if (parsed === undefined) return { ok: false, status, error: 'invalid_response', ...(reasonCode ? { reasonCode } : {}) };
         if (headMs < totalMs && (controller.signal.aborted || performance.now() - started >= totalMs)) {
           return { ok: false, status, error: 'timeout' };
         }
@@ -135,7 +184,7 @@ export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutM
         return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: 'http_error' };
       } catch (error) {
         if (signal.aborted && !controller.signal.aborted) return { ok: false, status, error: 'aborted' };
-        return { ok: false, status, error: status ? 'invalid_response' : controller.signal.aborted ? 'timeout'
+        return { ok: false, status, error: controller.signal.aborted ? 'timeout' : status ? 'invalid_response'
           : transientTransport(error) ? 'transport_failure' : 'request_failed' };
       } finally { clearTimeout(timer); }
     },

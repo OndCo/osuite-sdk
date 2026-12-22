@@ -120,8 +120,8 @@ The alternative installer follows npm's published `latest`:
 curl -fsSL https://studio.osuite.ai/install.sh | bash
 ```
 
-The CLI detects Codex, Claude Code, Cursor, SDK, or MCP-style projects, opens a browser
-handoff, and safely stores the approved runtime environment. Credential files
+The CLI detects Codex, Claude Code, Cursor (now Grok Build), SDK, or MCP-style projects,
+opens a browser handoff, and safely stores the approved runtime environment. Credential files
 are owner-only on POSIX and explicitly ignored by Git. Tracked or symlinked
 credential paths are refused. The client durably saves a recovery journal before
 acknowledging a replacement, so reconnect does not revoke the old key before the
@@ -148,6 +148,67 @@ and progress and evidence links to stderr. With `--json`, the acknowledgement
 is the `output` field of a single result. Denied and expired requests leave
 stdout empty.
 Slack and email notifications require configured workspace channels.
+
+## Node hook input and decision limits
+
+The pre-tool CLI counts the entire UTF-8 event on stdin, including JSON framing.
+The limit is 1,048,576 bytes. The hook discards oversized input while counting
+to EOF. The action schema limits `declared_goal` to 2,000 UTF-16 code units
+and `input_summary` to 4,000. A refusal names the field, measured size, unit
+and limit with `input_too_large`.
+
+### Long shell commands
+
+Node hooks keep the original request format when the goal, including the
+`Bash: ` or Cursor `Shell: ` prefix, fits in 2,000 UTF-16 code units. For
+longer goals, the hook sends the complete command in `tool_input.command`.
+The command itself can contain up to 64,000 UTF-16 code units. In enforce and
+strict modes the hook refuses larger commands locally. In observe mode it
+records the gap and lets the call proceed without a decision.
+
+`command_form` contains `kind` (`shell_long_v1`), `command_length` and
+`command_sha256` (lowercase SHA-256 of the UTF-8 bytes). The display goal
+shows up to 1,200 leading and 500 trailing code units, the omitted count
+and the hash. It preserves surrogate pairs. Both endpoints validate this
+display against the command. Built-in checks evaluate the complete command.
+A shell summary that exceeds its budget keeps the highest-risk segment
+first and marks the classification incomplete.
+
+External policy callbacks evaluate the display goal and `command_form`.
+Approval notifications, models and vector indexing also receive only the
+display representation of the command. The visible ends can contain sensitive
+text. A long request requires Guard to acknowledge `judged` as `full` with
+the matching kind and hash. An older server that omits the acknowledgment
+causes `long_command_unsupported`. The hook skips action registration and blocks in enforce or strict mode, while effective observe mode without a rollout binding or mandatory review lets the call proceed and records the gap for the next connected call.
+
+### Admission and time limits
+
+The CLI checks any returned input digest against the full local input.
+Older servers may omit the echo. Negotiated dispatch still needs confirmation.
+When verified posture explicitly permits availability fallback, a transient
+guard failure lets the tool run with a "Not governed" notice and a recorded
+gap. A blocking posture still stops the call. Effective observe mode can let
+an oversized event proceed without a decision. It records the size locally
+and reports the gap on the next connected call. This also applies to shell
+commands over 64,000 code units.
+
+The CLI budgets 15 seconds total for input, posture, guard, registration,
+redemption, dispatch and other work outside human approval polling. Only
+time spent polling extends that budget. The hard limit is the configured
+approval wait plus 15 seconds, capped at 57 seconds, including startup and
+exit margin. `OSUITE_APPROVAL_WAIT_SECONDS` defaults to 30 and accepts 0–40.
+Calls that need no approval get no extra time.
+
+| Code | What happened |
+| --- | --- |
+| `server_timeout` | A decision request timed out waiting for headers or the response body. |
+| `response_too_large` | A reply exceeded 256 KiB, or 1 MiB with scoped rule rollout capability. |
+| `hook_timeout` | The CLI exhausted its time budget. |
+| `input_digest_unconfirmed` | A returned input digest conflicted with the full local digest. |
+
+An unconfirmed registration may already exist in Studio. Check the action
+before retrying. Refresh installed project hooks with the updated `osuite`
+package to pick up runtime changes.
 
 ## Failure Handling In 2.11.1
 
@@ -924,6 +985,33 @@ curl -fsSL https://studio.osuite.ai/install.sh | bash
 ```
 
 It detects `.claude`, creates `.claude/hooks/*`, `.claude/settings.json`, `.claude/settings.local.json`, and `.claude/.env.example`, then prints the browser handoff. Copy the env example to `.claude/.env` and fill `OSUITE_API_KEY` only when the browser flow is not available.
+
+---
+
+## MCP input field cache for project hooks
+
+Claude Code and Codex project hooks remember the extra top-level field names
+Studio requests for each MCP tool. The next preflight sends those fields from
+the current input if present, along with the usual fixed fields. Studio still
+evaluates every call. This does not change the input summary or approval record.
+
+The SDK stores only field names and the confirmation time in its local state
+directory (`OSUITE_STATE_DIR`, by default `osuite-node-<uid>` under the system
+temporary directory). The private file contains no argument values or API key.
+Its path is scoped by server, credential digest, workspace, runtime and tool.
+
+Entries expire five minutes after Studio last confirmed the list. Set
+`OSUITE_INPUT_FIELD_CACHE_TTL_SECONDS` to a positive number below 300 to
+shorten this interval. Larger values cannot extend it. Set
+`OSUITE_INPUT_FIELD_CACHE=0` in the hook process environment to disable
+both reads and writes and start every call with the fixed fields alone.
+
+After a rule is removed, sequential calls to a server that returns the current
+list send the retired field at most once more. The first successful decision
+drops it before action registration. Concurrent calls already in flight may
+each have sent it. Older servers only confirm names with `input_required`,
+so a remembered field may still be sent until expiry. A cache hit alone does
+not extend that interval.
 
 ---
 

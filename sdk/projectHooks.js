@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { inspectCredentialFile, readCredentialFile } from './runtime/credentials.mjs';
 
@@ -25,7 +26,7 @@ export const RUNTIME_HOOKS = {
     config: '.codex/config.toml',
   },
   cursor: {
-    label: 'Cursor', dir: '.cursor', settings: ['.cursor/hooks.json'],
+    label: 'Cursor (now Grok Build)', dir: '.cursor', settings: ['.cursor/hooks.json'],
     preEvent: 'preToolUse', postEvent: 'postToolUse', flatHooks: true,
   },
 };
@@ -241,6 +242,8 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
   const files = Object.fromEntries(Object.entries(bootstrap.files || {}).filter(([name]) => !/osuite_(pretool|posttool|stop)\.py$/.test(name)
     && !['.claude/settings.json', '.claude/settings.local.json', '.codex/hooks.json', '.codex/config.toml'].includes(name)));
   Object.assign(files, packagedRuntimeFiles(directory));
+  const pretool = 'runtime/project/pretool.mjs';
+  files[`${directory}/${pretool}`] = fs.readFileSync(new URL(`./${pretool}`, import.meta.url), 'utf8');
   const literal = value => JSON.stringify(value);
   const shellQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
   const events = { PreToolUse: 'pretool', PostToolUse: 'posttool', SessionStart: 'session', Stop: 'stop' };
@@ -248,7 +251,7 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
   const runtimeHash = crypto.createHash('sha256').update(JSON.stringify(Object.entries(files)
     .filter(([name]) => name.startsWith(`${directory}/runtime/`)))).digest('hex');
   for (const [event, script] of Object.entries(events)) {
-    files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../runtime/hook.mjs';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)} });\n`;
+    files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../${event === 'PreToolUse' ? pretool : 'runtime/hook.mjs'}';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)} });\n`;
     const absolute = path.join(path.resolve(projectRoot), directory, `hooks/osuite_${script}.mjs`);
     const handler = { type: 'command', command: `node ${shellQuote(absolute)}`, timeout: 60 };
     if (host === 'claude' && event === 'PreToolUse') handler.onFailure = 'block';
@@ -549,6 +552,12 @@ export function planProjectFile(projectRoot, relativePath, body, { force = false
     } catch (error) {
       merge = { status: 'error', error: `OSuite template could not be read (${error.message})` };
     }
+    const runtime = RUNTIME_HOOKS.cursor.settings.includes(relativePath) ? 'cursor'
+      : RUNTIME_HOOKS.claude.settings.includes(relativePath) ? 'claude' : null;
+    if (runtime && merge.body?.trim() && hasToolHook(JSON.parse(merge.body), RUNTIME_HOOKS[runtime])
+        && hasOtherProjectHooks(projectRoot, runtime)) {
+      merge.warnings = [OVERLAP_WARNING];
+    }
     return { relativePath, kind, before, ...merge };
   }
 
@@ -612,6 +621,7 @@ export function describeInstallResult(result) {
       lines.push(`             kept ${result.keptHooks} existing hook${result.keptHooks === 1 ? '' : 's'}${others}`);
     }
     (result.conflicts || []).forEach((conflict) => lines.push(`             ! ${conflict}`));
+    (result.warnings || []).forEach((warning) => lines.push(`             ! ${warning}`));
     return lines;
   }
   if (result.kind === 'toml') {
@@ -646,6 +656,27 @@ function eventHooks(settings, event, flat = false) {
 function findCommand(settings, event, script, flat = false) {
   return eventHooks(settings, event, flat)
     .find((hook) => typeof hook?.command === 'string' && hookScriptName(hook.command).replace(/\.(py|mjs)$/, '') === script.replace(/\.(py|mjs)$/, '')) || null;
+}
+
+const OVERLAP_WARNING = 'With imports enabled in Cursor (now Grok Build), both the native and Claude Code OSuite hooks run and may register the same tool call twice. Disable imports in desktop settings under Agents → Third-Party Imports or keep only one set of OSuite hooks.';
+
+function hasToolHook(settings, spec) {
+  return Boolean(findCommand(settings, spec.preEvent || 'PreToolUse', 'osuite_pretool.mjs', spec.flatHooks)
+    || findCommand(settings, spec.postEvent || 'PostToolUse', 'osuite_posttool.mjs', spec.flatHooks));
+}
+
+function hasOtherProjectHooks(projectRoot, runtime) {
+  const other = runtime === 'cursor' ? RUNTIME_HOOKS.claude : runtime === 'claude' ? RUNTIME_HOOKS.cursor : null;
+  if (!other || path.resolve(projectRoot) === homedir()) return false;
+  return other.settings.some(relativePath => {
+    try {
+      const file = resolveProjectPath(projectRoot, relativePath);
+      return fs.statSync(file).isFile() && hasToolHook(readJson(file), other);
+    } catch {
+      // Unreadable or invalid settings on the other host are not install blockers.
+      return false;
+    }
+  });
 }
 
 function managedFileStatus(projectRoot, relativePath, expected) {
@@ -840,7 +871,13 @@ export function findHookInstallations(projectRoot, runtimes = Object.keys(RUNTIM
     }
     const installation = { runtime, label: spec.label, installDir: spec.dir, pretool, posttool,
       hostEnabled: disabledReasons.length === 0, disabledReasons, problems: [...problems, ...disabledReasons] };
-    if (diagnose) installation.diagnostics = diagnoseHookInstallation(projectRoot, installation, registrations);
+    if (diagnose) {
+      installation.diagnostics = diagnoseHookInstallation(projectRoot, installation, registrations);
+      // Overlap is advisory and does not change freshness or probe eligibility.
+      if ((pretool || posttool) && hasOtherProjectHooks(projectRoot, runtime)) {
+        installation.diagnostics.warnings.push(OVERLAP_WARNING);
+      }
+    }
     return [installation];
   });
 }

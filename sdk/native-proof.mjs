@@ -4,13 +4,17 @@ import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './governe
 import { nativeRuntimeKeyPin, verifyNativeRuntimeCall } from './governed-tools/native-evidence.mjs';
 import { isPrincipalLinkDigest, verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
 import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt,
-  OWNER_CLOSURE_RECEIPT_SCHEMA } from './governed-tools/owner-receipt.mjs';
+  CUSTOM_RECEIPT_SCHEMA, buildOwnerClosure, ownerClosureContext, readerKeyValidAt, CUSTOM_UNSUPPORTED, customEvidence, evidenceClass, exportReceiptClass, receiptPin, isClosureSchema, KEYED_READBACK_SCHEMA } from './governed-tools/owner-receipt.mjs';
+import { customMarker, targetAction, targetTiming, targetReceiptIssue } from './governed-tools/custom-target-receipt.mjs';
+import { checkedPlan } from './governed-tools/custom-target-engine.mjs';
+import { readbackScope } from './governed-tools/target-verification.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
 import { openHybridEvidence } from './receipt-crypto.mjs';
 
-export { OWNER_CLOSURE_RECEIPT_SCHEMA, ownerReceiptPayload } from './governed-tools/owner-receipt.mjs';
+export { OWNER_CLOSURE_RECEIPT_SCHEMA, KEYED_READBACK_SCHEMA, ownerReceiptPayload } from './governed-tools/owner-receipt.mjs';
 export { verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
 
+export const CUSTOM_TARGET_PREDICATE = 'https://osuite.ai/attestations/custom-target/v1';
 export const NATIVE_PROOF_TYPE = 'application/vnd.in-toto+json';
 export const NATIVE_CHECKPOINT_TYPE = 'application/vnd.osuite.native-checkpoint+json';
 export const NATIVE_CHECKPOINT_SCOPE = 'registered_native_tools';
@@ -33,33 +37,99 @@ const actionId = /^act_[0-9a-f]{64}$/;
 const fail = code => ({ verified: false, code });
 const proofDigest = payload => `sha256:${sha256(canonicalJson(payload))}`;
 
+// Previous exports omit the class only for resource-signed evidence.
+function matchesClass(declared, resource) {
+  return (declared === undefined ? 'resource_signed' : declared) === evidenceClass(resource.receipt_schema);
+}
+
+function receiptScope(resource, org_id, action_id, summary) {
+  const scope = { ...resource, org_id, action_id };
+  if (resource?.receipt_schema !== KEYED_READBACK_SCHEMA) return scope;
+  const binding = readbackScope(summary);
+  return binding && { ...scope, ...binding };
+}
+
+// The private export and the offline closure verifier use the same outcome view.
+function projectProofOutcome(outcome, includeClasses) {
+  if (!outcome) return null;
+  return {
+    ...exportReceiptClass(outcome.native_owner_receipt, includeClasses),
+    status: outcome.status || null,
+    resource_confirmation: outcome.resource_confirmation || null,
+    ...(outcome.native_owner_closure ? {
+      native_owner_closure: outcome.native_owner_closure,
+      native_owner_receipt: outcome.native_owner_receipt,
+    } : {}),
+  };
+}
+
+export function projectProofExecution(proof, includeClasses = false) {
+  return {
+    execution: proof.execution ? { status: proof.execution.status || null } : null,
+    outcome: projectProofOutcome(proof.outcome, includeClasses),
+  };
+}
+
 export function verifyNativeOwnerClosure(bundle, ownerPublicKey) {
   const exported = bundle?.export_type === 'osuite.proof_export.v1';
   const proof = exported ? bundle.proof_bundle : bundle;
   const outcome = proof?.outcome;
   const { native_owner_closure: closure, native_owner_receipt: receipt, ...priorOutcome } = outcome || {};
+  if (customEvidence(proof?.action_envelope?.native_resource, receipt)) {
+    if (!exported) return fail(proof?.manifest ? 'TARGET_ARCHIVE_MISSING' : CUSTOM_UNSUPPORTED);
+    const record = bundle.verifier_export?.custom_target;
+    if (!record) return fail('TARGET_ARCHIVE_MISSING');
+    const result = verifyNativeReceipt(record, ownerPublicKey);
+    if (!result.verified) return result;
+    const view = bundle.verifier_export.redacted_proof_bundle;
+    if (!result.customTarget || result.actionId !== bundle.action_id || bundle.org_id !== proof.action_envelope?.org_id
+        || result.manifest !== proofDigest(proofManifestPayload(proof)) || result.manifest !== proof.manifest?.digest
+        || result.actionId !== bundle.action?.action_id || bundle.action.org_id !== bundle.org_id
+        || result.customTarget.revoked_at !== bundle.action.custom_target_revoked_at
+        || result.customTarget.approval_redeemed_at !== (bundle.action.approval_redeemed_at ?? null)
+        || canonicalJson(ownerClosureObservation(bundle.action, proof.route_decision)) !== canonicalJson(closure?.original)
+        || canonicalJson({ execution: view?.execution, outcome: view?.outcome }) !== canonicalJson(projectProofExecution(proof, true))) {
+      return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+    }
+    return result;
+  }
   if (!closure) return fail('OWNER_CLOSURE_MISSING');
   const envelope = proof.action_envelope;
   const resource = envelope?.native_resource;
-  let marker;
-  try { marker = JSON.parse(envelope.input_summary)?.osuite_native_call; } catch { return fail('INVALID_OWNER_CLOSURE'); }
-  const scope = { ...resource, org_id: envelope.org_id, action_id: envelope.action_id };
+  let summary;
+  try { summary = JSON.parse(envelope.input_summary); } catch { return fail('INVALID_OWNER_CLOSURE'); }
+  const marker = summary?.osuite_native_call;
+  const scope = receiptScope(resource, envelope.org_id, envelope.action_id, summary);
+  const pin = typeof ownerPublicKey === 'string' ? { public_key: ownerPublicKey, resource_id: resource?.resource_id } : ownerPublicKey;
   if (proof.schema_version !== 'osuite.proof_bundle.v1' || proof.derived_from_legacy
       || envelope.schema_version !== 'osuite.action_envelope.v1' || envelope.runtime_family !== 'sdk_tool_runtime'
       || envelope.adapter_mode !== 'sdk_wrapper' || !actionId.test(envelope.action_id || '')
-      || resource?.receipt_schema !== OWNER_CLOSURE_RECEIPT_SCHEMA
+      || !isClosureSchema(resource?.receipt_schema) || !scope || !receiptPin([pin], resource)
       || marker?.schema_version !== 'osuite.native_tool_call.v1' || marker.input_digest !== resource.input_digest
-      || !verifyOwnerClosure(closure, receipt, scope, ownerPublicKey)) return fail('INVALID_OWNER_CLOSURE');
+      || !verifyOwnerClosure(closure, receipt, scope, pin.public_key)) return fail('INVALID_OWNER_CLOSURE');
+  if (!readerKeyValidAt(pin, Date.parse(receipt.claims.observed_at))) return fail('READER_KEY_OUTSIDE_VALIDITY');
   const original = closure.original;
   const payload = proofManifestPayload(proof);
   if (original.route_decision !== payload.routeDecision || original.status !== outcome.status
       || original.status !== payload.execution?.status || original.timestamp_end !== (payload.execution.timestamp_end ?? null)
       || proof.manifest?.digest !== proofDigest(payload)) return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+  if (exported) {
+    const view = bundle.verifier_export?.redacted_proof_bundle;
+    if (!isObject(view?.outcome) || !isObject(view.execution)) return fail('INVALID_OWNER_CLOSURE');
+    const projected = projectProofExecution(proof, Object.hasOwn(view.outcome, 'evidence_class'));
+    if (canonicalJson({ execution: view.execution, outcome: view.outcome }) !== canonicalJson(projected)) {
+      return fail('INVALID_OWNER_CLOSURE');
+    }
+  }
   if (exported && (bundle.action_id !== scope.action_id || bundle.org_id !== scope.org_id
       || bundle.action?.action_id !== scope.action_id || bundle.action?.org_id !== scope.org_id
       || canonicalJson(ownerClosureObservation(bundle.action, payload.routeDecision)) !== canonicalJson(original))) {
     return fail('OWNER_CLOSURE_PROOF_MISMATCH');
   }
+  return closureResult(payload, priorOutcome, closure, receipt, scope);
+}
+
+function closureResult(payload, priorOutcome, closure, receipt, scope) {
   const prior = { ...payload, outcome: priorOutcome };
   if (proofDigest(prior) !== closure.previous_proof_digest) {
     // A later reviewer can append a separate confirmation.
@@ -69,6 +139,104 @@ export function verifyNativeOwnerClosure(bundle, ownerPublicKey) {
   }
   return { verified: true, actionId: scope.action_id, inputDigest: scope.input_digest, outcome: receipt.claims.outcome,
     resourceReference: receipt.claims.resource_reference };
+}
+
+const same = (a, b) => canonicalJson(a) === canonicalJson(b);
+const instant = value => typeof value === 'string' && Number.isFinite(Date.parse(value))
+  && new Date(value).toISOString() === value;
+const text = value => typeof value === 'string' && Boolean(value.trim());
+
+function customProof(p) {
+  return p?.custom_target !== undefined || customEvidence(p?.native_resource, p?.owner_receipt)
+    || customEvidence(p?.proof_bundle?.action_envelope?.native_resource, p?.proof_bundle?.outcome?.native_owner_receipt);
+}
+
+// An archive is data authenticated by Studio. Only the caller can authorize
+// a version or a reader. A shared declaration always resolves by exact digest.
+function checkCustom(statement, roots, archives, authorityIds) {
+  try { return verifyCustomStatement(statement, roots, archives, authorityIds); }
+  catch { return fail('INVALID_TARGET_RECEIPT'); }
+}
+
+function verifyCustomStatement(statement, roots, archives, authorityIds) {
+  const p = statement.predicate;
+  const proof = p?.proof_bundle, target = p?.custom_target;
+  if (!target) return fail('TARGET_ARCHIVE_MISSING');
+  if (target.verified === false) return fail(target.code || 'TARGET_ARCHIVE_MISSING');
+  const envelope = proof?.action_envelope, resource = envelope?.native_resource;
+  const { native_owner_closure: closure, native_owner_receipt: receipt, ...prior } = proof?.outcome || {};
+  const claims = receipt?.claims, original = closure?.original;
+  if (!claims || !original) return fail('OWNER_CLOSURE_MISSING');
+  if (resource?.receipt_schema !== CUSTOM_RECEIPT_SCHEMA || claims.schema_version !== CUSTOM_RECEIPT_SCHEMA
+      || p.evidence_class !== 'keyed_readback') return fail('INVALID_EVIDENCE_CLASS');
+  let summary;
+  try { summary = JSON.parse(envelope.input_summary); } catch { return fail('INVALID_TARGET_ACTION'); }
+  const { osuite_native_call: marker, subject, amount, currency } = summary || {};
+  const args = { subject, amount, currency };
+  const ref = marker?.target?.ref;
+  if (!ref || ref.digest !== target.digest || ref.digest !== claims.template_digest) return fail('TARGET_DIGEST_MISMATCH');
+  const archive = target.archive ?? archives.get(ref.digest);
+  if (!archive) return fail('TARGET_ARCHIVE_MISSING');
+  const { plan, approval, revocation } = archive;
+  if (!plan?.spec || !plan.ref) return fail('INVALID_TARGET_DECLARATION');
+  if (plan.ref.engine !== 'reader.v1' || ref.engine !== plan.ref.engine) return fail('UNSUPPORTED_TARGET_ENGINE');
+  if (plan.ref.digest !== ref.digest) return fail('TARGET_DIGEST_MISMATCH');
+  try { checkedPlan(plan); } catch { return fail('INVALID_TARGET_DECLARATION'); }
+  if (archive.org_id !== p.org_id || !exactFields(approval, ['source', 'approved_by', 'approved_at', 'reason'])
+      || approval.source !== 'studio_statement' || !text(approval.approved_by) || !text(approval.reason)
+      || !instant(approval.approved_at) || Date.parse(approval.approved_at) > claims.observed_ms
+      || sha256(canonicalJson(approval)) !== target.approval_digest) return fail('INVALID_TARGET_APPROVAL');
+  if (sha256(canonicalJson(revocation)) !== target.revocation_digest || (revocation !== null
+      && (!exactFields(revocation, ['revoked_by', 'revoked_at', 'revoke_reason']) || !text(revocation.revoked_by)
+        || !text(revocation.revoke_reason) || !instant(revocation.revoked_at)
+        || revocation.revoked_at < approval.approved_at))) return fail('INVALID_TARGET_REVOCATION');
+  const pins = Array.isArray(roots?.customTargets) && roots.customTargets.filter(pin => pin?.org_id === p.org_id
+    && pin.template_id === ref.templateId && pin.version === ref.version && pin.digest === ref.digest);
+  if (pins?.length !== 1) return fail('INVALID_TARGET_PIN');
+  const key = receiptPin(roots?.owners, resource);
+  if (!key || authorityIds.includes(resource.key_id)) return fail('INVALID_READER_KEY');
+  if (proof.schema_version !== 'osuite.proof_bundle.v1' || proof.derived_from_legacy
+      || envelope.schema_version !== 'osuite.action_envelope.v1' || envelope.runtime_family !== 'sdk_tool_runtime'
+      || !['running', 'failed', 'completed'].includes(original.status) || !['allow', null].includes(original.approval_decision)
+      || typeof original.route_decision !== 'string' || (original.error_message !== null && typeof original.error_message !== 'string')
+      || envelope.adapter_mode !== 'sdk_wrapper' || p.action_id !== envelope.action_id || p.org_id !== envelope.org_id
+      || p.agent_id !== envelope.agent_id || !safeId(p.agent_id) || !safeId(p.org_id)
+      || marker.schema_version !== 'osuite.native_tool_call.v1' || marker.input_digest !== resource.input_digest
+      || resource.resource_id !== plan.spec.resourceId || !same(marker.target, customMarker(plan, marker.target.scope))
+      || typeof claims.operation_id !== 'string' || sha256(claims.operation_id) !== marker.operation_digest
+      || !instant(original.timestamp_start) || (original.timestamp_end !== null && !instant(original.timestamp_end))
+      || (target.approval_redeemed_at !== null && !instant(target.approval_redeemed_at))) return fail('INVALID_TARGET_ACTION');
+  const action = targetAction(marker, resource, p.org_id, p.action_id, claims.operation_id, args, {
+    ...ownerClosureContext(closure.previous_proof_digest, original),
+    ...targetTiming({ ...original, approval_redeemed_at: target.approval_redeemed_at }, plan.spec.visibilityMs),
+  });
+  const issue = targetReceiptIssue({ plan, action, pins: pins[0], keys: [key], receipt });
+  if (issue) return fail(issue);
+  if (claims.observed_ms > Date.now()) return fail('TARGET_OBSERVATION_IN_FUTURE');
+  if (revocation && claims.observed_ms > Date.parse(revocation.revoked_at)) return fail('TARGET_OBSERVED_AFTER_REVOCATION');
+  if (claims.outcome !== p.outcome) return fail('TARGET_OUTCOME_MISMATCH');
+  const payload = proofManifestPayload(proof);
+  if (!same(closure, buildOwnerClosure(claims, original)) || !same(original, p.observation)
+      || !same(original, ownerClosureObservation(original, payload.routeDecision))
+      || original.status !== prior.status || original.status !== payload.execution?.status
+      || original.timestamp_end !== (payload.execution?.timestamp_end ?? null)
+      || proof.manifest?.digest !== proofDigest(payload)
+      || !same(statement.subject, [{ name: p.action_id, digest: { sha256: proof.manifest.digest.slice(7) } }])) {
+    return fail('OWNER_CLOSURE_PROOF_MISMATCH');
+  }
+  const result = closureResult(payload, prior, closure, receipt, envelope);
+  if (!result.verified) return result;
+  if (!validDelegation({ ...p, input_digest: marker.input_digest, timestamp_start: original.timestamp_start,
+    business_authority: envelope.business_authority, approval_receipts: proof.approval_receipts }, roots.issuers)) return fail('INVALID_DELEGATION');
+  const principal = checkPrincipalEvidence(envelope, marker, roots);
+  if (principal && !principal.verified) return principal;
+  const effect = claims.outcome === 'committed' ? 'applied' : 'not_applied';
+  const manual = prior.resource_confirmation;
+  const conflict = manual?.receipt_id && manual.recorded_by && ['applied', 'not_applied'].includes(manual.effect) && manual.effect !== effect;
+  return { ...result, orgId: p.org_id, agentId: p.agent_id, status: original.status, inputDigest: marker.input_digest,
+    receiptId: claims.receipt_id, confirmation: conflict ? 'conflicting' : effect, manifest: proof.manifest.digest,
+    customTarget: { ...ref, observed_ms: claims.observed_ms, approval_redeemed_at: target.approval_redeemed_at,
+      revoked_at: revocation?.revoked_at ?? null } };
 }
 
 export { signDsse as signNativeEvidence };
@@ -107,6 +275,12 @@ function validDelegation(predicate, issuers) {
   if (Object.entries(projected).some(([name, value]) => canonicalJson(authority[name]) !== canonicalJson(value))) return false;
   return predicate.approval_receipts.filter(receipt => receipt?.source === 'workspace').every(receipt => {
     const review = receipt.reviewer_authority;
+    // A refusal ends the action without exercising delegated authority.
+    // Never accept it as authorization for a recorded resource effect.
+    if (!review && receipt.decision === 'deny') {
+      return predicate.execution?.status === 'failed' && predicate.outcome === 'unknown'
+        && receipt.workflow_state === 'denied' && receipt.action_id === predicate.action_id;
+    }
     return review?.org_id === predicate.org_id && review.grant_id === claims.grant_id && review.input_digest === predicate.input_digest
       && review.executor_agent_id === predicate.agent_id && review.assertion_digest === authority.assertion_digest
       && claims.reviewer_roles.includes(review.role) && receipt.action_id === predicate.action_id;
@@ -131,7 +305,8 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
       || !Number.isSafeInteger(scope.count) || scope.count < 0 || scope.count > 1000) return fail('INVALID_CHECKPOINT');
   if (!Array.isArray(records) || records.length !== scope.count) return fail('INCOMPLETE_COHORT');
 
-  const seen = new Map();
+  const seen = new Map(), archives = new Map(), pending = [];
+  const evidenceClasses = { resource_signed: 0, keyed_readback: 0 };
   const outcomes = { committed: 0, absent: 0, unknown: 0 };
   for (const record of records) {
     if (hybrid && record?.schema_version !== NATIVE_HYBRID_RECORD_SCHEMA) return fail('HYBRID_REQUIRED');
@@ -142,40 +317,67 @@ export function verifyNativeProofCohort(records, roots, checkpoint) {
     const checkpointIds = hybrid ? opened.keyids : [checkpointKey.id];
     if (hybrid && proofIds.some(id => checkpointIds.includes(id))) return fail('INVALID_TRUST_ROOTS');
     const statement = decoded?.value, p = statement?.predicate, subject = statement?.subject;
+    const target = statement?.predicateType === CUSTOM_TARGET_PREDICATE;
+    if (!target && customProof(p)) return fail(CUSTOM_UNSUPPORTED);
     const created = Date.parse(p?.created_at);
     if (!decoded || record.schema_version !== (hybrid ? NATIVE_HYBRID_RECORD_SCHEMA : 'osuite.native_proof.v1')
         || decoded.digest !== record.payload_sha256
-        || statement._type !== 'https://in-toto.io/Statement/v1' || statement.predicateType !== 'https://osuite.ai/attestations/native-tool/v1'
-        || !Array.isArray(subject) || subject.length !== 1 || subject[0]?.name !== p?.action_id || !hex.test(subject[0]?.digest?.sha256 || '')
+        || statement._type !== 'https://in-toto.io/Statement/v1' || (!target && statement.predicateType !== 'https://osuite.ai/attestations/native-tool/v1')
+        || !Array.isArray(subject) || subject.length !== 1 || subject[0]?.name !== p?.action_id || (!target && !hex.test(subject[0]?.digest?.sha256 || ''))
         || !actionId.test(p?.action_id || '') || p.org_id !== scope.org_id || !(created >= from && created < to)
-        || !hex.test(p.input_digest || '') || !hex.test(p.binding_digest || '') || !['committed', 'absent', 'unknown'].includes(p.outcome)) return fail('INVALID_RECORD');
+        || (!target && (!hex.test(p.input_digest || '') || !hex.test(p.binding_digest || '') || !['committed', 'absent', 'unknown'].includes(p.outcome)))) return fail('INVALID_RECORD');
     if (seen.has(p.action_id)) return fail('DUPLICATE_RECORD');
+    if (target) {
+      if (p.custom_target?.archive) archives.set(p.custom_target.digest, p.custom_target.archive);
+      pending.push({ statement, ids: [...proofIds, ...checkpointIds] });
+      seen.set(p.action_id, decoded.digest);
+      continue;
+    }
     if (!validDelegation(p, roots.issuers)) return fail('INVALID_DELEGATION');
     const principal = checkPrincipalEvidence(p, p.input_summary?.osuite_native_call, roots);
     if (principal && !principal.verified) return principal;
     if (p.outcome === 'unknown') {
-      if (p.owner_receipt !== null || p.owner_closure != null) return fail('INVALID_OWNER_RECEIPT');
+      if (p.owner_receipt !== null || p.owner_closure != null || p.evidence_class !== undefined) return fail('INVALID_OWNER_RECEIPT');
     } else {
       const resource = p.native_resource;
-      const pins = roots.owners.filter(root => root && resource && root.resource_id === resource.resource_id
-        && ownerReceiptKey(root.public_key)?.id === resource.key_id);
-      if (!resource || resource.input_digest !== p.input_digest || pins.length !== 1 || [...proofIds, ...checkpointIds].includes(resource.key_id)
+      const pin = receiptPin(roots.owners, resource);
+      if (!pin || !matchesClass(p.evidence_class, resource) || resource.input_digest !== p.input_digest || [...proofIds, ...checkpointIds].includes(resource.key_id)
           || p.owner_receipt?.claims?.outcome !== p.outcome) return fail('INVALID_OWNER_RECEIPT');
-      const scope = { ...resource, org_id: p.org_id, action_id: p.action_id };
-      const publicKey = pins[0].public_key;
-      const valid = resource.receipt_schema === OWNER_CLOSURE_RECEIPT_SCHEMA
+      const scope = receiptScope(resource, p.org_id, p.action_id, p.input_summary);
+      if (!scope) return fail('INVALID_OWNER_RECEIPT');
+      const publicKey = pin.public_key;
+      const valid = isClosureSchema(resource.receipt_schema)
         ? verifyOwnerClosure(p.owner_closure, p.owner_receipt, scope, publicKey)
           && canonicalJson(p.owner_closure.original) === canonicalJson(ownerClosureObservation({
             ...p.execution, timestamp_start: p.timestamp_start,
           }, p.route_decision))
         : !p.owner_closure && verifyOwnerReceipt(p.owner_receipt, scope, publicKey, { startedAt: p.timestamp_start });
       if (!valid) return fail('INVALID_OWNER_RECEIPT');
+      if (!readerKeyValidAt(pin, Date.parse(p.owner_receipt.claims.observed_at))) return fail('READER_KEY_OUTSIDE_VALIDITY');
+      evidenceClasses[evidenceClass(resource.receipt_schema)]++;
     }
     seen.set(p.action_id, decoded.digest);
     outcomes[p.outcome]++;
   }
   if (nativeProofRoot(seen) !== scope.root) return fail('CHECKPOINT_MISMATCH');
-  return { verified: true, count: seen.size, outcomes };
+  // The cohort root is order-independent. Resolve declarations after
+  // authenticating all records, so delivery order cannot change a verdict.
+  const custom = pending.map(({ statement, ids }) => {
+    const result = checkCustom(statement, roots, archives, ids);
+    outcomes[result.outcome ?? 'unknown']++;
+    if (result.verified) evidenceClasses.keyed_readback++;
+    return { action_id: statement.predicate.action_id, ...result };
+  });
+  const failed = custom.find(record => !record.verified);
+  return { verified: !failed, count: seen.size, outcomes,
+    ...(failed ? { code: failed.code } : {}),
+    ...(custom.length ? { records: custom, customTargets: customCounts(custom) } : {}),
+    ...(custom.length || outcomes.committed || outcomes.absent ? { evidenceClasses } : {}) };
+}
+
+export function customCounts(records) {
+  const verified = records.filter(row => row.verified).length;
+  return { verified, unverified: records.length - verified };
 }
 
 export function validNativeRange(first, last) {
@@ -326,28 +528,54 @@ function openNativeReceipt(record, roots) {
     : openDsse(record.dsse_envelope, NATIVE_PROOF_TYPE, proofPin);
   if (hybrid && !opened.verified) return opened;
   if (!opened || opened.digest !== record.payload_sha256 || opened.value._type !== 'https://in-toto.io/Statement/v1'
-      || opened.value.predicateType !== (range ? NATIVE_RANGE_PREDICATE : 'https://osuite.ai/attestations/native-tool/v1')
+      || (opened.value.predicateType !== CUSTOM_TARGET_PREDICATE && opened.value.predicateType !== (range ? NATIVE_RANGE_PREDICATE : 'https://osuite.ai/attestations/native-tool/v1'))
       || (hybrid && range && (record.proof_signing !== 'signed' || record.runtime_signing
         !== (opened.value.predicate?.proof_bundle?.action_envelope?.native_runtime_signing?.status ?? 'missing')))) return fail('INVALID_RECORD');
+  const p = opened.value.predicate;
+  if (customProof(p) && opened.value.predicateType !== CUSTOM_TARGET_PREDICATE) return fail(CUSTOM_UNSUPPORTED);
   return opened;
 }
 
 export function verifyNativeReceipt(record, roots, { requireHybrid = false } = {}) {
+  return verifyArchivedReceipt(record, roots, new Map(), requireHybrid);
+}
+
+export function verifyArchivedReceipt(record, roots, archives, requireHybrid = false, { deferMissing = false } = {}) {
   const hybrid = record?.schema_version === NATIVE_HYBRID_RECORD_SCHEMA;
   if (requireHybrid && !hybrid) return fail('HYBRID_REQUIRED');
   const opened = openNativeReceipt(record, roots);
   if (!opened.value) return opened;
+  const p = opened.value.predicate;
+  if (opened.value.predicateType === CUSTOM_TARGET_PREDICATE) {
+    // An open action can carry the shared declaration for a later closure.
+    if (p?.custom_target?.archive) archives.set(p.custom_target.digest, p.custom_target.archive);
+    const result = checkCustom(opened.value, roots, archives, opened.keyids || [record.dsse_envelope.signatures[0].keyid]);
+    // Only a reference can be resolved later. A signed failure is final.
+    if (deferMissing && result.code === 'TARGET_ARCHIVE_MISSING' && p?.custom_target
+        && p.custom_target.verified !== false) return null;
+    return result.verified ? { ...result, profile: hybrid ? 'hybrid-v1' : 'ed25519',
+      kind: 'native-receipt', payload_sha256: opened.digest, evidence_class: 'keyed_readback' } : result;
+  }
+  const proof = p?.proof_bundle;
+  const receipt = proof ? proof.outcome?.native_owner_receipt : p?.owner_receipt;
+  const resource = proof ? proof.action_envelope?.native_resource : p?.native_resource;
+  const pin = receiptPin(roots?.owners, resource);
+  if (receipt && !readerKeyValidAt(pin, Date.parse(receipt.claims?.observed_at))) return fail('READER_KEY_OUTSIDE_VALIDITY');
+  if (receipt && (!resource || !matchesClass(p.evidence_class, resource)
+      || evidenceClass(receipt.claims?.schema_version) !== evidenceClass(resource.receipt_schema)
+      || (roots?.owners && !pin))) return fail('INVALID_EVIDENCE_CLASS');
   return { verified: true, profile: hybrid ? 'hybrid-v1' : 'ed25519', kind: 'native-receipt', payload_sha256: opened.digest };
 }
 
 function checkOwner(proof, predicate, roots, authorityIds) {
+  if (customEvidence(proof.action_envelope?.native_resource, proof.outcome?.native_owner_receipt)) return fail(CUSTOM_UNSUPPORTED);
   if (!proof.outcome?.native_owner_receipt || !proof.outcome?.native_owner_closure) return fail('OWNER_CLOSURE_MISSING');
   const { native_resource: resource, business_authority: businessAuthority } = proof.action_envelope;
-  const owners = (roots?.owners || []).filter(root => root?.resource_id === resource?.resource_id
-    && ownerReceiptKey(root.public_key)?.id === resource?.key_id);
-  if (!resource?.key_id || owners.length !== 1 || authorityIds.includes(resource.key_id)) return fail('INVALID_OWNER_KEY');
+  const pin = receiptPin(roots?.owners, resource);
+  if (!pin || authorityIds.includes(resource.key_id)) return fail('INVALID_OWNER_KEY');
+  if (!matchesClass(predicate.evidence_class, resource)) return fail('INVALID_EVIDENCE_CLASS');
   const observation = proof.outcome.native_owner_closure.original;
-  const outcome = verifyNativeOwnerClosure(proof, owners[0].public_key);
+  const outcome = verifyNativeOwnerClosure(proof, pin);
   if (!outcome.verified) return outcome;
   if (canonicalJson(observation) !== canonicalJson(predicate.observation)) return fail('OWNER_CLOSURE_PROOF_MISMATCH');
   if (!validDelegation({ ...predicate, timestamp_start: observation.timestamp_start, business_authority: businessAuthority,
@@ -355,9 +583,10 @@ function checkOwner(proof, predicate, roots, authorityIds) {
   return outcome;
 }
 
-function checkRecord(record, proofPin, roots, authorityIds, hybrid) {
+function checkRecord(record, proofPin, roots, authorityIds, hybrid, archives) {
   const reasons = [];
-  const failRecord = code => ({ reasons: [...reasons, code], outcome: 'unknown' });
+  let identity;
+  const failRecord = code => ({ ...identity, reasons: [...reasons, code], outcome: 'unknown' });
   if (!exactFields(record, ['schema_version', 'payload_sha256', 'proof_signing', 'runtime_signing', 'dsse_envelope'])
       || record.schema_version !== (hybrid ? NATIVE_HYBRID_RECORD_SCHEMA : NATIVE_RANGE_RECORD_SCHEMA)) return failRecord('INVALID_RECORD');
   const unsigned = record.proof_signing === 'not_configured';
@@ -379,25 +608,35 @@ function checkRecord(record, proofPin, roots, authorityIds, hybrid) {
   const p = statement.predicate;
   const proof = p?.proof_bundle;
   const action = proof?.action_envelope;
+  const custom = statement.predicateType === CUSTOM_TARGET_PREDICATE;
+  if (custom && p && opened.digest === record.payload_sha256 && statement._type === 'https://in-toto.io/Statement/v1') {
+    identity = { custom, action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position };
+    if (unsigned) return { ...identity, reasons, outcome: 'unknown' };
+    if (p.custom_target?.archive) archives.set(p.custom_target.digest, p.custom_target.archive);
+    if (p.custom_target?.verified === false) return failRecord(p.custom_target.code || 'TARGET_ARCHIVE_MISSING');
+  }
   let marker;
   try { marker = JSON.parse(action?.input_summary)?.osuite_native_call; } catch { return failRecord('INVALID_RECORD_BINDING'); }
   if (opened.digest !== record.payload_sha256 || statement._type !== 'https://in-toto.io/Statement/v1'
-      || statement.predicateType !== NATIVE_RANGE_PREDICATE || proof.schema_version !== 'osuite.proof_bundle.v1'
+      || (!custom && statement.predicateType !== NATIVE_RANGE_PREDICATE) || proof.schema_version !== 'osuite.proof_bundle.v1'
       || proof.derived_from_legacy || action.runtime_family !== 'sdk_tool_runtime' || action.adapter_mode !== 'sdk_wrapper'
       || !actionId.test(p.action_id || '') || !safeId(p.agent_id) || !safeId(p.org_id)
       || action.action_id !== p.action_id || action.agent_id !== p.agent_id || action.org_id !== p.org_id
       || marker?.schema_version !== 'osuite.native_tool_call.v1'
       || ![marker.input_digest, marker.binding_digest, marker.operation_digest].every(value => typeof value === 'string' && hex.test(value))
       || !Array.isArray(statement.subject) || statement.subject.length !== 1 || statement.subject[0]?.name !== p.action_id
-      || proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
-      || `sha256:${statement.subject[0]?.digest?.sha256}` !== proof.manifest.digest) return failRecord('INVALID_RECORD_BINDING');
+      || (!custom && (proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
+        || `sha256:${statement.subject[0]?.digest?.sha256}` !== proof.manifest.digest))) return failRecord('INVALID_RECORD_BINDING');
   const runtime = checkRuntime(record, action, marker, roots);
   const principal = checkPrincipalEvidence(action, marker, roots, runtime);
   if (runtime) reasons.push(runtime);
   if (principal && !principal.verified && principal.code !== runtime) reasons.push(principal.code);
-  const owner = checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, [...authorityIds, ...(opened.keyids || [])]);
+  const owner = custom ? checkCustom(statement, roots, archives, [...authorityIds, ...(opened.keyids || [])])
+    : checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, [...authorityIds, ...(opened.keyids || [])]);
   if (!owner.verified) reasons.push(owner.code);
   return { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position, reasons,
+    evidence_class: owner.verified ? evidenceClass(action.native_resource.receipt_schema) : undefined,
+    ...(custom ? { custom: true, customTarget: owner.customTarget } : {}),
     outcome: owner.outcome ?? 'unknown', ...(principal?.verified ? { principal } : {}) };
 }
 
@@ -433,11 +672,17 @@ export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPu
   }
   const seen = new Set();
   const outcomes = { committed: 0, absent: 0, unknown: 0 };
-  const results = Array.from(records, (record, index) => {
-    let result;
-    try { result = checkRecord(record, proofPin, roots, authorityIds, hybrid); }
-    catch { result = { reasons: ['INVALID_RECORD'], outcome: 'unknown' }; }
-    const { action_id, org_id, log_id, position, outcome, principal, reasons: issues } = result;
+  const evidenceClasses = { resource_signed: 0, keyed_readback: 0 };
+  const archives = new Map(), custom = [];
+  function inspect(record) {
+    try { return checkRecord(record, proofPin, roots, authorityIds, hybrid, archives); }
+    catch { return { reasons: ['INVALID_RECORD'], outcome: 'unknown' }; }
+  }
+  // Keep delivery order for the checkpoint. A shared archive can arrive later.
+  const checked = Array.from(records, inspect);
+  const results = checked.map((result, index) => {
+    if (result.custom && result.reasons.includes('TARGET_ARCHIVE_MISSING')) result = inspect(records[index]);
+    const { action_id, org_id, log_id, position, principal, reasons: issues } = result;
     if (action_id) {
       if (seen.has(action_id)) issues.push('DUPLICATE_RECORD');
       seen.add(action_id);
@@ -445,10 +690,17 @@ export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPu
           || position < scope.first_position || position > scope.last_position)) issues.push('RECORD_OUTSIDE_CHECKPOINT');
       else if (scope && position !== scope.first_position + index) issues.push('RECORD_OUT_OF_ORDER');
     }
+    if (result.custom) custom.push({ verified: !issues.length });
+    const outcome = result.custom && issues.length ? 'unknown' : result.outcome;
     outcomes[outcome]++;
-    return { index, position: position ?? null, action_id: action_id ?? null, outcome, verified: issues.length === 0, reasons: issues,
+    if (result.evidence_class && !issues.length) evidenceClasses[result.evidence_class]++;
+    return { index, position: position ?? null, action_id: action_id ?? null,
+      ...(result.customTarget ? { customTarget: result.customTarget } : {}),
+      outcome, verified: issues.length === 0, reasons: issues,
+      ...(result.evidence_class ? { evidence_class: result.evidence_class } : {}),
       ...(principal ? { principal } : {}) };
   });
   if (results.some(record => !record.verified)) reasons.push('RECORD_VERIFICATION_FAILED');
-  return { verified: reasons.length === 0, scope, reasons, count: records.length, outcomes, records: results };
+  return { verified: reasons.length === 0, scope, reasons, count: records.length, outcomes, evidenceClasses, records: results,
+    ...(custom.length ? { customTargets: customCounts(custom) } : {}) };
 }

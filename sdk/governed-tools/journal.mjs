@@ -32,14 +32,15 @@ const SETTLEMENTS = new Map([
 ]);
 
 class JournalError extends Error {
-  constructor(code) {
+  constructor(code, field) {
     super(code);
     this.name = 'OperationJournalError';
     this.code = code;
+    if (field) this.field = field;
   }
 }
 
-function fail(code) { throw new JournalError(code); }
+function fail(code, field) { throw new JournalError(code, field); }
 
 function storageErrorCode(error) {
   const sqliteCode = typeof error?.errcode === 'number' ? error.errcode & 0xff : null;
@@ -349,7 +350,11 @@ export class OperationJournal {
 
   #boundRow(value) {
     const row = this.#read(value.scope, value.operationId);
-    if (row && Object.entries(FIELDS).some(([field, column]) => value[field] !== row[column])) fail('CONFLICT');
+    if (row) {
+      for (const [field, column] of Object.entries(FIELDS)) {
+        if (value[field] !== row[column]) fail('CONFLICT', field);
+      }
+    }
     return row;
   }
 
@@ -484,7 +489,7 @@ export class OperationJournal {
         const before = this.#read(scope, operationId);
         if (!before || !['requesting', 'uncertain_request'].includes(before.state)) return false;
         const nextFingerprint = Object.hasOwn(patch, 'fingerprint') ? patch.fingerprint : before.fingerprint;
-        if (before.fingerprint !== null && nextFingerprint !== before.fingerprint) fail('CONFLICT');
+        if (before.fingerprint !== null && nextFingerprint !== before.fingerprint) fail('CONFLICT', 'fingerprint');
         const changed = this.#db.prepare(`UPDATE operations SET state='held',owner=NULL,fingerprint=?,updated_at=?
           WHERE scope=? AND operation_id=? AND state IN ('requesting','uncertain_request')`)
           .run(nextFingerprint, Math.max(Date.now(), before.updated_at), scope, operationId).changes;

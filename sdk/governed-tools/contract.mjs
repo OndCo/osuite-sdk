@@ -1,4 +1,5 @@
 import { targetLookupKey } from './target-verification.mjs';
+import { exactFields } from './dsse.mjs';
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, reservedSummaryField } from '../action-contract.cjs';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
@@ -36,6 +37,10 @@ function unknownOutcomeMessage(phase) {
 }
 
 function recoveryGuidance(code, state, details) {
+  if (code === 'CONFLICT' && details?.field === 'contextDigest') {
+    return Object.freeze({ nextStep: 'reconcile_without_resend', preserveOperationId: true,
+      message: 'Keep the operation ID and journal. Reconcile the original action without resending. If the original context cannot be verified, obtain fresh approval before any new execution.' });
+  }
   const amountIssue = nativeAmountIssue(code);
   if (amountIssue) {
     return Object.freeze({ nextStep: code === 'NATIVE_AMOUNT_LEDGER_UNAVAILABLE' ? 'retry_same_operation' : 'inspect_configuration',
@@ -68,7 +73,8 @@ export class GovernedToolError extends Error {
     const recovery = recoveryGuidance(code, status?.state, details);
     const reason = code === 'POLICY_DENIED' && typeof details?.reason === 'string'
       ? details.reason.trim().replace(/\s+/g, ' ').slice(0, 1000) : '';
-    super(details?.validationMessage ?? `OSuite ${code}: ${reason ? `${reason} ` : ''}${recovery.message}`);
+    const field = code === 'CONFLICT' && details?.field ? ` (${details.field})` : '';
+    super(details?.validationMessage ?? `OSuite ${code}${field}: ${reason ? `${reason} ` : ''}${recovery.message}`);
     if (details?.path) this.path = details.path;
     this.name = 'GovernedToolError';
     this.code = code;
@@ -94,14 +100,20 @@ const wellFormed = value => !/[\uD800-\uDFFF]/u.test(value);
 
 // Validate descriptors before reading values: JSON.stringify alone can invoke
 // accessors/toJSON or quietly change undefined, non-finite numbers and arrays.
-export function jsonSnapshot(input, maxBytes = 65536, root = '$') {
+export function jsonSnapshot(input, maxBytes = 65536, maxNodes = 8192, root = '$') {
   const ancestors = new Set();
-  let nodes = 0;
+  let nodes = 0, stringUnits = 0;
+  // Count repeated strings and object keys before allocating the canonical JSON.
+  // Well-formed UTF-16 length is a lower bound on the serialized UTF-8 bytes.
+  function countString(text, path) {
+    stringUnits += text.length;
+    if (stringUnits > maxBytes || !wellFormed(text)) invalid(path, 'Expected a well-formed string within the size limit.');
+  }
   function copy(value, depth, path) {
-    if (++nodes > 8192 || depth > 16) invalid(path, 'JSON exceeds the depth or node limit.');
+    if (++nodes > maxNodes || depth > 16) invalid(path, 'JSON exceeds the depth or node limit.');
     if (value === null || typeof value === 'boolean') return value;
     if (typeof value === 'string') {
-      if (value.length > maxBytes || !wellFormed(value)) invalid(path, 'Expected a well-formed string within the size limit.');
+      countString(value, path);
       return value;
     }
     if (typeof value === 'number') {
@@ -112,15 +124,17 @@ export function jsonSnapshot(input, maxBytes = 65536, root = '$') {
     if (typeof value !== 'object' || types.isProxy(value) || ancestors.has(value)) invalid(path);
     const array = Array.isArray(value), prototype = Object.getPrototypeOf(value);
     if (prototype !== (array ? Array.prototype : Object.prototype) && !(prototype === null && !array)) invalid(path);
+    if (array && (value.length > 8192 || value.length > maxNodes - nodes)) invalid(path, 'JSON exceeds the depth or node limit.');
     const descriptors = Object.getOwnPropertyDescriptors(value);
     const keys = Reflect.ownKeys(descriptors);
-    if (array && (value.length > 8192 || keys.length !== value.length + 1
+    if (array && (keys.length !== value.length + 1
       || keys.some(key => typeof key !== 'string' || (key !== 'length' && !/^(0|[1-9][0-9]*)$/.test(key))))) invalid(path);
     ancestors.add(value);
     const result = array ? [] : {};
     for (const key of keys) {
       if (array && key === 'length') continue;
-      if (typeof key !== 'string' || !wellFormed(key)) invalid(path);
+      if (typeof key !== 'string') invalid(path);
+      if (!array) countString(key, path);
       const child = array ? `${path}[${key}]` : field(path, key);
       if (unsafeKeys.has(key) || !Object.hasOwn(descriptors[key], 'value') || !descriptors[key].enumerable) invalid(child);
       result[key] = copy(descriptors[key].value, depth + 1, child);
@@ -150,7 +164,7 @@ function checkedOperationId(operationId) {
 }
 
 function checkedParams(params) {
-  const native = jsonSnapshot(params, 32768, 'params');
+  const native = jsonSnapshot(params, 32768, 8192, 'params');
   if (!native || Array.isArray(native) || !Object.hasOwn(native, 'name') || !id(native.name)) invalid('params.name', 'Expected a valid tool name.');
   if (!Object.hasOwn(native, 'arguments')) invalid('params.arguments', 'Supply the native arguments.');
   for (const key of Object.keys(native)) {
@@ -267,7 +281,7 @@ function mappedAmount(binding, native, description) {
 // Accept the same name-keyed bindings as createGovernedTools. A native call
 // supplies real arguments. The CLI supplies a hypothetical policy request.
 export function previewAmountMapping(registry, input) {
-  const sample = jsonSnapshot(input, 65536, 'request');
+  const sample = jsonSnapshot(input, 65536, 8192, 'request');
   const name = sample?.tool?.name ?? sample?.name;
   if (!id(name)) invalid('tool.name', 'Expected a valid tool name.');
   if (!registry || typeof registry !== 'object' || types.isProxy(registry)) reject('INVALID_MAPPING');
@@ -308,6 +322,24 @@ export function previewAmountMapping(registry, input) {
   return { source: 'local', tool: name, amount_source: selected.amount_source, tools, unmapped_tools, notes };
 }
 
+// Canonicalize before embedding JSON as a string in the signed context. Both
+// native markers sort with the other keys, including their nested objects.
+export function canonicalInputSummary(summary) {
+  const text = canonicalJson(summary);
+  if (text.length > INPUT_SUMMARY_LIMIT) reject('INVALID_MAPPING');
+  return text;
+}
+
+export function validCustomArgs(args) {
+  return exactFields(args, ['subject', 'amount', 'currency']) && typeof args.subject === 'string'
+    && args.subject.isWellFormed() && args.subject.trim().length > 0 && Number.isSafeInteger(args.amount) && args.amount > 0
+    && typeof args.currency === 'string' && /^[A-Z]{3}$/.test(args.currency);
+}
+
+export function dispatchableCustomArgs(args) {
+  return validCustomArgs(args) && !/[^\s@]+@[^\s@]+\.[^\s@]+|(?:\d[ -]?){13,19}/.test(args.subject);
+}
+
 export function makeInvocation({ config, namespace, bindings, operationId, params }) {
   const scope = scopeFor(config, namespace);
   checkedOperationId(operationId);
@@ -317,7 +349,10 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
   if (!binding || !id(binding.revision) || typeof binding.describe !== 'function') reject('INVALID_MAPPING');
   const description = describe(binding, native.arguments);
   const target = binding.ownerReceipt?.target;
-  if (target && !targetLookupKey(target.connector, native.arguments)) reject('INVALID_INPUT');
+  if (binding.ownerReceipt?.customTarget) {
+    if (!dispatchableCustomArgs(native.arguments)) reject('INVALID_INPUT');
+    if (canonicalJson(description.input_summary) !== canonicalJson(native.arguments)) reject('INVALID_MAPPING');
+  } else if (target && !targetLookupKey(target.connector, native.arguments)) reject('INVALID_INPUT');
   // The historical Hook helper normalizes null to {}. Native calls must retain
   // every JSON value exactly, including that distinction.
   const { inputDigest, amount, issue } = mappedAmount(binding, native, description);
@@ -347,21 +382,24 @@ export function makeInvocation({ config, namespace, bindings, operationId, param
     ...(entry ? { revocation_entry: entry } : {}),
     ...(target ? { target } : {}),
     ...(document ? { document } : {}) };
-  const inputSummary = JSON.stringify({ ...description.input_summary, osuite_native_call: marker });
-  if (inputSummary.length > INPUT_SUMMARY_LIMIT) reject('INVALID_MAPPING');
-  const context = jsonSnapshot({ ...description, input_summary: inputSummary, action_id: actionId,
+  // Retain insertion order in memory only to reproduce pre-upgrade contexts.
+  const summary = { ...description.input_summary, osuite_native_call: marker };
+  const context = jsonSnapshot({ ...description, input_summary: canonicalInputSummary(summary), action_id: actionId,
     agent_id: config.agentId, runtime_session_id: sessionId, tool_use_id: toolUseId,
     ...(amount ? { native_amount: { ...amount, binding_digest: bindingDigest } } : {}),
     ...(issue ? { native_amount_issue: issue } : {}),
     ...(binding.ownerReceipt ? { native_resource: { ...binding.ownerReceipt.resource, input_digest: inputDigest } } : {}),
     tool_input_digest: inputDigest, runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper' });
-  return Object.freeze({ params: native, context, marker, record: Object.freeze({ scope, operationId,
+  return Object.freeze({ params: native, context, marker, summary, record: Object.freeze({ scope, operationId,
     inputDigest, bindingDigest, contextDigest: sha256(canonicalJson(context)), actionId, sessionId, toolUseId }),
     ...(binding.principalDelegation ? { principalObjectId: readOwnPath(native.arguments, binding.principalDelegation.objectPath) } : {}) });
 }
 
 function matchesStoredSummary(value, record) {
-  const summary = typeof value === 'string' ? JSON.parse(value) : value;
+  // Studio redacts and enriches the stored summary after signature verification.
+  // The journal binds the complete local description and context. Verify their
+  // persisted commitments independently in the action and envelope.
+  const summary = jsonSnapshot(typeof value === 'string' ? JSON.parse(value) : value);
   const marker = summary?.osuite_native_call;
   return marker?.schema_version === CALL_SCHEMA && marker.operation_digest === sha256(record.operationId)
     && marker.input_digest === record.inputDigest && marker.binding_digest === record.bindingDigest

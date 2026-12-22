@@ -320,6 +320,8 @@ for (const [label, make] of badReceipts) test(`invalid receipt ${label} makes th
     assert.equal(error.recovery.method, 'status');
     assert.equal(error.retryAutomatically, false);
     assert.match(error.message, /mutation may have reached the resource/);
+    // Evidence collectors retain this text as ASCII JSON.
+    assert.match(error.message, /^[\x20-\x7e]+$/);
     assert.match(error.recovery.message, /Retry only status\(operationId\).*signed receipt.*Never resend/);
     return true;
   });

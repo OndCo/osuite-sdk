@@ -1,7 +1,20 @@
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
+import { MAX_SHELL_COMMAND, shellGoal } from './command-form.mjs';
 import { classifyShell, isStdoutPrintf } from './shell.mjs';
 import { collectGitPublication } from './git.mjs';
 import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
+
+export class InputTooLarge extends Error {
+  constructor(field, size, limit, unit = 'UTF-16 code units') {
+    super(`input_too_large: ${field} exceeds ${field === 'hook input' ? 'input' : 'schema'} limit (${size} ${unit}, limit ${limit} ${unit}).`);
+    Object.assign(this, { field, size, limit, unit });
+  }
+}
+
+function checkedGoal(goal) {
+  if (goal.length > 2000) throw new InputTooLarge('declared_goal', goal.length, 2000);
+  return goal;
+}
 
 const contentKeys = new Set(['content', 'new_string', 'old_string', 'new_source', 'old_source', 'file_text', 'patch', 'diff', 'input']);
 const publicHosts = new Set(['file.io', 'transfer.sh', '0x0.st', 'pastebin.com', 'gofile.io', 'wetransfer.com', 'tmpfiles.org']);
@@ -30,7 +43,8 @@ export function deriveToolUseId(data) {
 export function deriveSessionId(data, config) {
   const explicit = data.session_id || config.runtimeSessionId;
   if (explicit) {
-    if (!safeId(String(explicit)) || String(explicit).length > 128) throw new Error('Invalid runtime session evidence');
+    if (String(explicit).length > 128) throw new InputTooLarge('session_id', String(explicit).length, 128);
+    if (!safeId(String(explicit))) throw new Error('Invalid runtime session evidence');
     return String(explicit);
   }
   return `sess_${sha256(canonicalJson([config.agentId, config.runtimeId, data.cwd || process.cwd()])).slice(0, 32)}`;
@@ -83,26 +97,50 @@ function genericContext(tool, input, capture = 'summary') {
 }
 
 export function buildActionContext(data, config) {
-  if (!isObject(data) || typeof data.tool_name !== 'string' || !data.tool_name || data.tool_name.length > 128 || !safeId(config.agentId) || config.agentId.length > 128) throw new Error('Invalid tool invocation evidence');
+  if (!isObject(data) || typeof data.tool_name !== 'string' || !data.tool_name || !safeId(config.agentId) || config.agentId.length > 128) throw new Error('Invalid tool invocation evidence');
   const tool = data.tool_name, input = data.tool_input ?? {}, objectInput = isObject(input) ? input : {};
-  let mapped, goal;
+  if (tool.length > 128) throw new InputTooLarge('tool_name', tool.length, 128);
+  let mapped, goal, shell;
   if (tool === 'Bash' || (config.host === 'cursor' && tool === 'Shell')) {
     if (typeof objectInput.command !== 'string' || !objectInput.command) throw new Error('Missing Bash command evidence');
     if (config.host === 'cursor' && objectInput.working_directory !== undefined
         && (typeof objectInput.working_directory !== 'string' || !objectInput.working_directory || objectInput.working_directory.includes('\0'))) throw new Error('Invalid Shell working directory');
     const cwd = config.host === 'cursor' ? objectInput.working_directory || data.cwd || process.cwd() : data.cwd || process.cwd();
-    goal = `${tool}: ${objectInput.command}`;
+    const { command } = objectInput;
+    if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge('command', command.length, MAX_SHELL_COMMAND);
+    shell = shellGoal(tool, command);
+    goal = shell.declared_goal;
     mapped = classifyShell(objectInput.command, cwd);
-    const publication = collectGitPublication(objectInput.command, cwd);
+    // A quoted command substitution can contain a heredoc even when the
+    // outer tokenizer sees only one argument. Never repeat its body.
+    const heredoc = command.includes('<<') && command.includes('\n') && (
+      (mapped.summary.canonical_actions || [mapped.summary.canonical_action])
+        .some(action => action.uncertainty_reasons?.includes('unsupported_heredoc'))
+      || /\$\(|`|\b(?:sh|bash|dash|zsh)\s/.test(command)
+    );
+    if (heredoc) {
+      for (const action of mapped.summary.canonical_actions || [mapped.summary.canonical_action]) {
+        for (const field of ['executable', 'operation', 'raw_operation', 'remote', 'ref']) {
+          if (action[field]?.includes('\n')) action[field] = 'sha256:' + sha256(action[field]);
+        }
+      }
+      mapped.summary.tool_name = mapped.summary.canonical_action.executable;
+    }
+    const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
     // Keep the reference externality hints in addition to structural shell semantics.
     const external = genericContext(tool, input, config.captureToolInput);
     if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
+      if (shell.command_form) {
+        external.summary.tool_input_summary = { command: contentSummary(command) };
+      } else if (heredoc) {
+        external.summary.tool_input_summary = { ...external.summary.tool_input_summary, command: contentSummary(command) };
+      }
       mapped = { ...external, ...mapped, risk_score: Math.max(mapped.risk_score, external.risk_score), summary: { ...external.summary, ...mapped.summary } };
     }
   } else if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'apply_patch'].includes(tool)) {
     const file = objectInput.path || objectInput.file_path || objectInput.notebook_path || 'unknown';
-    goal = `${tool}: ${file}`;
+    goal = checkedGoal(`${tool}: ${file}`);
     const lower = String(file).toLowerCase();
     const type = /\.env|secret|credential|private_key|id_rsa/.test(lower) ? ['security', 85, true]
       : /migration|schema|seed/.test(lower) ? ['migrate', 70, false]
@@ -114,26 +152,147 @@ export function buildActionContext(data, config) {
     if (tool === 'apply_patch') { mapped.action_type = 'review'; mapped.risk_score = 40; mapped.summary.classification_status = 'incomplete'; }
   } else {
     mapped = genericContext(tool, input, config.captureToolInput);
+    // A Cursor MCP tool label does not identify its server or destination.
+    if (config.host === 'cursor' && tool.startsWith('MCP:')) mapped.summary.mcp_server_status = 'unknown';
     // Generic goals always summarize content fields. Keep legacy string edits only for full capture.
     goal = `${tool}: ${canonicalJson(summarizeFields(input, config.captureToolInput !== 'full')).slice(0, 120)}`;
   }
-  if (goal.length > 2000) throw new Error('Tool evidence exceeds declared_goal schema; not truncated');
   const { summary, reversible, ...fields } = mapped;
-  const facts = extractCodingAgentFacts({ ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd }, config.projectRoot || data.cwd);
+  const facts = extractCodingAgentFacts({ ...data, cwd: objectInput.workdir || objectInput.working_directory || data.cwd },
+    config.projectRoot || data.cwd, { completeLists: Boolean(shell) });
   const signal = autonomySignal(data, config);
+  const evidence = { ...summary, ...signal, coding_agent_facts: facts,
+    runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' };
   const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config), tool_use_id: deriveToolUseId(data), tool_input_digest: toolInputDigest(tool, input),
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, ...signal,
-    input_summary: JSON.stringify({ ...summary, ...signal, coding_agent_facts: facts,
-      runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' }) };
-  if (context.input_summary.length > 4000 || context.tool_use_id.length > 128 || !safeId(context.tool_use_id)) throw new Error('Tool evidence exceeds action schema; not truncated');
+    ...(shell?.command_form ? { command_form: shell.command_form } : {}),
+    input_summary: shell ? fitShellSummary(evidence, shell) : JSON.stringify(evidence) };
+  if (context.input_summary.length > 4000) throw new InputTooLarge('input_summary', context.input_summary.length, 4000);
+  if (context.tool_use_id.length > 128) throw new InputTooLarge('tool_use_id', context.tool_use_id.length, 128);
+  if (!safeId(context.tool_use_id)) throw new Error('Invalid tool use ID');
   if (data.business_authority_assertion !== undefined) {
-    if (!isObject(data.business_authority_assertion) || Buffer.byteLength(canonicalJson(data.business_authority_assertion)) > 8192) {
-      throw new Error('Invalid business authority evidence');
-    }
+    if (!isObject(data.business_authority_assertion)) throw new Error('Invalid business authority evidence');
+    const bytes = Buffer.byteLength(canonicalJson(data.business_authority_assertion));
+    if (bytes > 8192) throw new InputTooLarge('business_authority_assertion', bytes, 8192, 'bytes');
     context.business_authority_assertion = data.business_authority_assertion;
   }
   if (config.installCheck) context.health_check = true;
   return context;
+}
+
+// Preserve the classifier's primary choice (including irreversible tie breaks).
+// Budget the actual JSON, including escaping, array separators and metadata.
+function fitShellSummary(summary, shell) {
+  const facts = summary.coding_agent_facts;
+  const domains = facts.egress_domains.sort();
+  const paths = facts.write_paths.sort();
+  facts.egress_domains = domains.slice(0, 32);
+  facts.write_paths = paths.slice(0, 32);
+  // Every canonical entry takes well over 100 code units. Avoid encoding
+  // thousands of copies of the same cwd just to detect overflow.
+  const original = summary.canonical_actions?.length > 40 ? null : JSON.stringify(summary);
+  const overflow = !original || original.length > 4000;
+  if (!overflow && !shell.command_form) return original;
+  const actions = summary.canonical_actions || [summary.canonical_action];
+  const primaryIndex = actions.indexOf(summary.canonical_action);
+  const long = Boolean(shell.command_form);
+  const compact = action => {
+    const result = { ...action };
+    for (const [key, value] of Object.entries(result)) {
+      if (typeof value !== 'string') continue;
+      if (long && key === 'executable' && !shell.declared_goal.toLowerCase().includes(value)
+          && !/^(git|rm|curl|wget|kubectl|terraform|az|helm|pulumi|npm|rg|jq|sed|cat|echo|printf)$/.test(value)) {
+        result[key] = 'shell';
+      } else if (key === 'raw_operation' || (long && ['operation', 'remote', 'ref'].includes(key)
+          && !shell.declared_goal.includes(value) && !/^(push|merge|reset|rebase|delete|apply|destroy|deploy)$/.test(value))) {
+        result[key] = 'sha256:' + sha256(value);
+      } else result[key] = value.slice(0, 200);
+    }
+    return result;
+  };
+  function commitList(key, list) {
+    facts[key + '_total'] = list.length;
+    facts[key + '_sha256'] = sha256(canonicalJson(list));
+  }
+  if (domains.length) commitList('egress_domains', domains);
+  if (paths.length) commitList('write_paths', paths);
+  // URL accepts arbitrarily long host-like strings. Do not let an invalid
+  // name carry an unbounded argument through the destination fields.
+  if (summary.endpoint_host?.length > 253) {
+    summary.endpoint_host_sha256 = sha256(summary.endpoint_host);
+    delete summary.endpoint_host;
+    facts.unresolved_egress = true;
+  }
+  facts.egress_domains = facts.egress_domains.filter(domain => domain.length <= 253);
+  if (facts.egress_domains.length < domains.length) facts.unresolved_egress = true;
+  facts.write_paths = facts.write_paths.filter(path => path.length <= 200 && (!long || !/[\r\n]/.test(path)));
+  if (facts.write_paths.length < paths.length) facts.opaque_dispatch = true;
+  summary.canonical_action = compact(summary.canonical_action);
+  summary.tool_name = summary.canonical_action.executable;
+  if (long && summary.canonical_actions) {
+    summary.canonical_actions_total = actions.length;
+    summary.canonical_actions_sha256 = sha256(canonicalJson(actions));
+  }
+  if (!overflow) {
+    if (summary.canonical_actions) summary.canonical_actions = actions.map(compact);
+    const serialized = JSON.stringify(summary);
+    if (serialized.length <= 4000) return serialized;
+  }
+
+  delete summary.tool_input_summary;
+  delete summary.git_publication;
+  Object.assign(summary, { canonical_actions: [], canonical_actions_total: actions.length,
+    canonical_actions_sha256: summary.canonical_actions_sha256 || sha256(canonicalJson(actions)),
+    canonical_actions_truncated: true, classification_status: 'incomplete' });
+
+  // Paths yield space to segments first. Once the segment count is fixed,
+  // use spare space for paths so a small list need not become opaque.
+  const candidates = facts.write_paths;
+  const opaque = facts.opaque_dispatch;
+  facts.write_paths = [];
+  if (candidates.length) facts.opaque_dispatch = true;
+  function fitPaths(target) {
+    if (!candidates.length) return JSON.stringify(target);
+    facts.write_paths = candidates;
+    if (!opaque) delete facts.opaque_dispatch;
+    while (facts.write_paths.length && JSON.stringify(target).length > 4000) {
+      facts.write_paths.pop();
+      facts.opaque_dispatch = true;
+    }
+    return JSON.stringify(target);
+  }
+  let available = 4000 - JSON.stringify(summary).length;
+  const keep = action => {
+    const item = compact(action);
+    const cost = JSON.stringify(item).length + Number(summary.canonical_actions.length > 0);
+    if (cost > available) return false;
+    summary.canonical_actions.push(item);
+    available -= cost;
+    return true;
+  };
+  if (!keep(actions[primaryIndex])) {
+    const { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class } = summary;
+    const executable = summary.canonical_action.executable.slice(0, 64);
+    const first = { executable, tool_category: summary.tool_category };
+    const minimal = { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class,
+      coding_agent_facts: facts, classification_status: 'incomplete', canonical_actions_total: actions.length,
+      canonical_actions_truncated: true, canonical_actions_sha256: summary.canonical_actions_sha256 };
+    const withPrimary = { ...minimal, tool_name: executable, tool_category: first.tool_category,
+      classification_source: summary.classification_source, canonical_action: first, canonical_actions: [first],
+      compound_command_commitment: summary.compound_command_commitment, action_fingerprint: summary.action_fingerprint };
+    const serialized = fitPaths(withPrimary);
+    if (serialized.length <= 4000) return serialized;
+    // 32 maximal DNS names alone can exceed the entire wire budget.
+    while (facts.egress_domains.length && JSON.stringify(minimal).length > 4000) {
+      facts.unresolved_egress = true;
+      facts.egress_domains.pop();
+    }
+    return JSON.stringify(minimal);
+  }
+  for (let i = 0; i < actions.length && available > 0; i++) {
+    if (i !== primaryIndex && !keep(actions[i])) break;
+  }
+  return fitPaths(summary);
 }

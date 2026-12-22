@@ -1,10 +1,57 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { deriveToolUseId } from './context.mjs';
 
 const pending = reason => ({ recorded: false, reason });
+const SESSION_TAIL_BYTES = 8 * 1024 * 1024;
+const SESSION_SOURCE = 'codex_session_record';
+
+function sessionTail(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) return null;
+  try {
+    if (!lstatSync(path).isFile()) return null;
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const tail = Buffer.alloc(Math.min(stat.size, SESSION_TAIL_BYTES));
+      const start = stat.size - tail.length;
+      if (readSync(fd, tail, 0, tail.length, start) !== tail.length) return null;
+      if (!start) return tail;
+      // A suffix of a truncated first line must never count as a standalone event.
+      const newline = tail.indexOf('\n');
+      return newline < 0 ? null : tail.subarray(newline + 1);
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+function sessionExitCode(path, toolId) {
+  if (!safeId(toolId)) return null;
+  const tail = sessionTail(path);
+  if (!tail) return null;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let code = null;
+  for (let offset = 0; offset < tail.length;) {
+    const newline = tail.indexOf('\n', offset);
+    const line = tail.subarray(offset, newline < 0 ? tail.length : newline);
+    offset += line.length + 1;
+    if (!line.length) continue;
+    let row;
+    try { row = JSON.parse(decoder.decode(line)); } catch { continue; }
+    const item = row?.payload?.item;
+    if (row?.type !== 'event_msg' || row.payload?.type !== 'item_completed'
+        || item?.type !== 'CommandExecution' || item.id !== toolId) continue;
+    if (code !== null || !Number.isSafeInteger(item.exit_code)
+        || item.status !== (item.exit_code === 0 ? 'completed' : 'failed')) return null;
+    code = item.exit_code;
+  }
+  return code;
+}
 
 export function terminalOutcome(config, data, now = Date.now()) {
   const response = data.tool_response;
+  const claudePost = config.host === 'claude' && data.hook_event_name === 'PostToolUse';
   let status;
   let summary;
   if (config.host === 'claude' && data.hook_event_name === 'PostToolUseFailure' && typeof data.error === 'string') {
@@ -26,12 +73,18 @@ export function terminalOutcome(config, data, now = Date.now()) {
     } else if (Number.isSafeInteger(exitCode)) {
       status = exitCode === 0 ? 'completed' : 'failed';
       summary = `Runtime reported exit_code=${exitCode}; output omitted.`;
-    } else if (config.host === 'claude' && data.hook_event_name === 'PostToolUse'
-        && !response.backgroundTaskId && !response.background_task_id && !response.session_id
-        && data.tool_input?.run_in_background !== true) {
-      status = 'completed';
-      summary = 'Claude Code emitted a successful PostToolUse event; output omitted.';
     }
+  } else if (claudePost && Array.isArray(response)
+      && response.some(block => block?.isError === true || block?.is_error === true)) {
+    status = 'failed';
+    summary = 'Runtime reported a tool error; details omitted.';
+  }
+  // Claude separates failure events. Content blocks and strings are opaque output.
+  if (!status && claudePost && data.tool_input?.run_in_background !== true
+      && (Array.isArray(response) || typeof response === 'string'
+        || (isObject(response) && !response.backgroundTaskId && !response.background_task_id && !response.session_id))) {
+    status = 'completed';
+    summary = 'Claude Code emitted a successful PostToolUse event; output omitted.';
   }
   // Codex may return stdout verbatim. Even JSON-looking strings are not metadata.
   return status ? { status, output_summary: summary, timestamp_end: new Date(now).toISOString() } : null;
@@ -61,15 +114,34 @@ export async function recordOutcome(config, data, { api, store, now = Date.now, 
       || (data.tool_input !== undefined && toolInputDigest(data.tool_name || state.tool_name, data.tool_input) !== state.tool_input_digest)) {
     return pending('state_binding_mismatch');
   }
+  if (config.host === 'cursor' && data.tool_output_redacted === true) {
+    // Keep the bound receipt. Redaction cannot create or resend a terminal report.
+    if (state.outcome_report === undefined) {
+      try { store.write(key, { ...state, outcome_unavailable: 'host_result_redacted' }); }
+      catch { return pending('state_persistence_failed'); }
+    }
+    return pending('host_result_redacted');
+  }
   if (state.require_signature && !config.privateKeyBase64) return pending('signing_unavailable');
   const provenance = { schema: state.install_check ? 'osuite.diagnostic_terminal_report.v1' : 'osuite.structured_terminal_report.v1', action_id: state.action_id, tool_use_id: toolId };
+  const codexShell = config.host === 'codex' && state.tool_name === 'Bash' && !state.install_check;
   let report = state.outcome_report;
+  if (codexShell && report?.provenance?.source === SESSION_SOURCE) provenance.source = SESSION_SOURCE;
   if (report !== undefined && !validReport(report, provenance)) return pending('untrusted_outcome_state');
   if (report === undefined) {
-    const outcome = state.install_check ? { status: 'cancelled', timestamp_end: new Date(now()).toISOString(),
+    const endedAt = now();
+    let outcome = state.install_check ? { status: 'cancelled', timestamp_end: new Date(endedAt).toISOString(),
       output_summary: 'Inert diagnostic hook probe; the tool was not executed.' } : nativeOutcome
-      ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(now()).toISOString() }
-      : terminalOutcome(config, data, now());
+      ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(endedAt).toISOString() }
+      : terminalOutcome(config, data, endedAt);
+    if (!outcome && codexShell && data.hook_event_name === 'PostToolUse' && data.tool_name === 'Bash') {
+      const code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      if (code !== null) {
+        provenance.source = SESSION_SOURCE;
+        outcome = { status: code === 0 ? 'completed' : 'failed', timestamp_end: new Date(endedAt).toISOString(),
+          output_summary: `Codex session record reported exit_code=${code}; output omitted.` };
+      }
+    }
     if (!outcome) return pending('terminal_evidence_missing');
     report = { outcome, action_reported: false, provenance };
     state.outcome_report = report;
@@ -96,7 +168,8 @@ export async function recordOutcome(config, data, { api, store, now = Date.now, 
       event_type: outcome.status === 'cancelled' ? 'turn_stopped' : outcome.status === 'completed' ? 'tool_completed' : 'tool_failed',
       tool_name: state.tool_name, tool_use_id: toolId, action_id: state.action_id,
       timestamp: outcome.timestamp_end,
-      payload: { status: outcome.status, output_summary: outcome.output_summary, ...(state.install_check ? { install_check: true } : {}) },
+      payload: { status: outcome.status, output_summary: outcome.output_summary, ...(state.install_check ? { install_check: true } : {}),
+        ...(provenance.source ? { provenance: { source: provenance.source } } : {}) },
     };
     const response = await api.request('POST', `/api/runtime-sessions/${encodeURIComponent(state.runtime_session_id)}/events`, event, { timeoutMs: 2000 });
     const acknowledged = response.body?.event;

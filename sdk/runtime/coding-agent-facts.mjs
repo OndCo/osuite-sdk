@@ -165,7 +165,7 @@ function shellFacts(command, scope, facts, depth = 0) {
   if (parsed.errors.includes('unsupported_expansion') && /\$\(|`|<\(|>\(/.test(command)) facts.opaque_dispatch = true;
 }
 
-export function extractCodingAgentFacts({ tool_name: tool, tool_input: value, cwd }, workspaceRoot) {
+export function extractCodingAgentFacts({ tool_name: tool, tool_input: value, cwd }, workspaceRoot, { completeLists = false } = {}) {
   const input = isObject(value) ? value : {};
   const facts = { schema_version: 'osuite.coding_agent_facts.v1', egress_domains: new Set(), write_paths: new Set() };
   const scope = { root: typeof workspaceRoot === 'string' && path.isAbsolute(workspaceRoot) ? path.normalize(workspaceRoot) : '', cwd };
@@ -188,5 +188,6 @@ export function extractCodingAgentFacts({ tool_name: tool, tool_input: value, cw
   }
   if (facts.egress_domains.size > 32) facts.unresolved_egress = true;
   if (facts.write_paths.size > 32) facts.opaque_dispatch = true;
+  if (completeLists) return { ...facts, egress_domains: [...facts.egress_domains], write_paths: [...facts.write_paths] };
   return { ...facts, egress_domains: [...facts.egress_domains].sort().slice(0, 32), write_paths: [...facts.write_paths].sort().slice(0, 32) };
 }

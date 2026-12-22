@@ -49,6 +49,20 @@ test('rejects cycles, sparse arrays, symbols, prototype keys and bounded overflo
   }
 });
 
+test('snapshot budgets count repeated keys and strings, UTF-8 bytes and every nested value', async () => {
+  const { jsonSnapshot } = await contract();
+  const shared = { text: '😀' };
+  const input = [shared, shared];
+  const bytes = Buffer.byteLength(canonicalJson(input));
+  assert.deepEqual(jsonSnapshot(input, bytes, 5), input);
+  assert.throws(() => jsonSnapshot(input, bytes - 1), { code: 'INVALID_INPUT' });
+  assert.throws(() => jsonSnapshot(input, bytes, 4), { code: 'INVALID_INPUT' });
+  assert.throws(() => jsonSnapshot({ ['\ud800']: 1 }), { code: 'INVALID_INPUT' });
+  assert.throws(() => jsonSnapshot(Array(8192).fill(null)), { code: 'INVALID_INPUT' });
+  // Each individual string fits. Their combined size exceeds the default budget.
+  assert.throws(() => jsonSnapshot(Array(128).fill('x'.repeat(65536))), { code: 'INVALID_INPUT' });
+});
+
 test('same operation is stable while identical input under a different ID has a distinct session', async () => {
   const { makeInvocation } = await contract();
   const params = { name: 'ledger.append', arguments: { target: 'ledger-A', amount: 3 } };

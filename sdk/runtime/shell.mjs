@@ -88,10 +88,10 @@ function result(type, risk, reversible, canonical) {
       classification_status: canonical.classification_status || 'complete' } };
 }
 
-function incomplete(argv, cwd, reasons) {
+function incomplete(argv, cwd, reasons, commitment = argv) {
   return result('review', 40, null, { runtime: 'bash', executable: basename(argv[0]) || 'shell', operation: argv.slice(1).join(' '),
     tool_category: 'other', cwd, systems_touched: ['shell'], classification_status: 'incomplete',
-    uncertainty_reasons: reasons, command_commitment: sha256(canonicalJson(argv)).slice(0, 32) });
+    uncertainty_reasons: reasons, command_commitment: sha256(canonicalJson(commitment)).slice(0, 32) });
 }
 
 function boundedObservation(exe, args) {
@@ -189,7 +189,12 @@ function classifyArgv(tokens, cwd, depth) {
 export function classifyShell(command, cwd = '', depth = 0) {
   const parsed = parseShell(command);
   const results = parsed.segments.map(argv => classifyArgv(argv, cwd, depth));
-  if (parsed.errors.length || !results.length) results.push(incomplete([command], cwd, parsed.errors.length ? parsed.errors : ['empty_command']));
+  if (parsed.errors.length || !results.length) {
+    // Commit to the entire input without treating its body as an executable.
+    const word = command.trimStart().split(/\s/, 1)[0];
+    results.push(incomplete([basename(word).slice(0, 200)], cwd,
+      parsed.errors.length ? parsed.errors : ['empty_command'], [command]));
+  }
   if (results.length === 1) return results[0];
   const primary = [...results].sort((a, b) => b.risk_score - a.risk_score || Number(b.reversible === false) - Number(a.reversible === false))[0];
   return { ...primary, reversible: results.some(value => value.reversible === false) ? false : results.some(value => value.reversible === null) ? null : true,

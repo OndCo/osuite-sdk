@@ -1,8 +1,26 @@
+import { targetConnectors } from './target-verification.mjs';
 import { createPublicKey, verify } from 'node:crypto';
 import { canonicalJson, isObject, safeId, sha256 } from '../runtime/protocol.mjs';
 
 export const OWNER_RECEIPT_SCHEMA = 'osuite.native_owner_receipt.v1';
 export const OWNER_CLOSURE_RECEIPT_SCHEMA = 'osuite.native_owner_receipt.v2';
+export const KEYED_READBACK_SCHEMA = 'osuite.keyed_readback_receipt.v1';
+export const CUSTOM_RECEIPT_SCHEMA = 'osuite.keyed_readback_receipt.v2';
+export const CUSTOM_UNSUPPORTED = 'CUSTOM_TARGET_RECEIPT_UNSUPPORTED';
+export const isClosureSchema = schema => schema === OWNER_CLOSURE_RECEIPT_SCHEMA
+  || schema === KEYED_READBACK_SCHEMA || schema === CUSTOM_RECEIPT_SCHEMA;
+export const evidenceClass = schema => schema === KEYED_READBACK_SCHEMA || schema === CUSTOM_RECEIPT_SCHEMA
+  ? 'keyed_readback' : schema === undefined || schema === OWNER_RECEIPT_SCHEMA || schema === OWNER_CLOSURE_RECEIPT_SCHEMA
+    ? 'resource_signed' : null;
+export const customEvidence = (resource, receipt) => resource?.receipt_schema === CUSTOM_RECEIPT_SCHEMA
+  || receipt?.claims?.schema_version === CUSTOM_RECEIPT_SCHEMA;
+// Preserve legacy exports unless a caller requests explicit classes.
+// Reader evidence never has an unclassified representation.
+export function exportReceiptClass(receipt, includeClasses) {
+  const schema = receipt?.claims?.schema_version;
+  return schema && (includeClasses || evidenceClass(schema) === 'keyed_readback') ? { evidence_class: evidenceClass(schema) } : {};
+}
+
 const closureSchema = 'osuite.native_owner_closure.v1';
 const digest = /^[a-f0-9]{64}$/;
 const proofDigest = /^sha256:[a-f0-9]{64}$/;
@@ -36,6 +54,53 @@ export function ownerReceiptKey(value) {
   } catch { return null; }
 }
 
+// A public key cannot carry different signing roles under different resource IDs.
+export function receiptPin(keys, resource) {
+  if (!Array.isArray(keys) || !resource?.key_id) return null;
+  const role = evidenceClass(resource.receipt_schema);
+  if (!role) return null;
+  const matches = keys.filter(entry => entry?.resource_id === resource.resource_id
+    && ownerReceiptKey(entry?.public_key)?.id === resource.key_id);
+  if (matches.length !== 1) return null;
+  const [pin] = matches;
+  if (keys.some(entry => entry?.public_key === pin.public_key
+      && (entry.evidence_class === undefined ? 'resource_signed' : entry.evidence_class) !== role)) return null;
+  return pin;
+}
+
+// Optional UTC bounds apply to the signed observation, never to export time.
+export function readerKeyValidAt(pin, observedMs) {
+  function bound(value, fallback) {
+    if (value === undefined) return fallback;
+    if (!matches(value, timestamp)) return NaN;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === value.slice(0, 19) ? ms : NaN;
+  }
+  if (pin?.valid_from === undefined && pin?.valid_until === undefined) return true;
+  return Number.isFinite(observedMs) && bound(pin.valid_from, -Infinity) <= observedMs
+    && observedMs < bound(pin.valid_until, Infinity);
+}
+
+const readbackFields = ['system', 'object', 'id', 'status', 'amount', 'currency', 'operation_id', 'request_id', 'livemode'];
+export const validRequestId = value => matches(value, /^req_[A-Za-z0-9_]{1,196}$/);
+
+export function validReadback(claims, expected) {
+  const row = claims.readback;
+  const profile = Object.values(targetConnectors).find(item => item.validate && item.system === row?.system);
+  if (profile) return profile.validate(claims, expected);
+  const field = isObject(row) && Object.hasOwn(row, 'payment_intent') ? 'payment_intent' : 'charge';
+  return claims.evidence_class === 'keyed_readback' && exactFields(row, [...readbackFields, field])
+    && row.system === 'stripe' && row.object === 'refund' && matches(row.id, /^re_[A-Za-z0-9_]{1,197}$/)
+    && (claims.outcome === 'committed' ? row.status === 'succeeded' && claims.resource_reference === row.id
+      : ['failed', 'canceled'].includes(row.status))
+    && Number.isSafeInteger(row.amount) && row.amount > 0 && matches(row.currency, /^[a-z]{3}$/)
+    && matches(row[field], field === 'payment_intent' ? /^pi_[A-Za-z0-9_]{1,125}$/ : /^ch_[A-Za-z0-9_]{1,125}$/)
+    && safeId(row.operation_id) && row.operation_id.length <= 128 && validRequestId(row.request_id)
+    && typeof row.livemode === 'boolean'
+    && (!expected.operation_digest || expected.operation_digest === sha256(row.operation_id))
+    && (!expected.lookupKey || Object.entries(expected.lookupKey).every(([k, v]) => row[k] === v));
+}
+
 export function ownerReceiptPayload(claims) {
   return Buffer.from(`${claims.schema_version}\n${canonicalJson(claims)}`);
 }
@@ -43,9 +108,13 @@ export function ownerReceiptPayload(claims) {
 export function verifyOwnerReceipt(receipt, expected, publicKey, { startedAt, now = Date.now() } = {}) {
   const { claims, signature } = receipt || {};
   const schema = expected.schema_version ?? OWNER_RECEIPT_SCHEMA;
-  const closure = schema === OWNER_CLOSURE_RECEIPT_SCHEMA;
+  if (schema === CUSTOM_RECEIPT_SCHEMA) return false;
+  const closure = isClosureSchema(schema);
+  const keyed = schema === KEYED_READBACK_SCHEMA;
+  const fields = closure ? [...receiptFields, ...closureFields] : receiptFields;
   if ((!closure && schema !== OWNER_RECEIPT_SCHEMA) || !exactFields(receipt, ['claims', 'signature'])
-      || !exactFields(claims, closure ? [...receiptFields, ...closureFields] : receiptFields)
+      || !exactFields(claims, keyed ? [...fields, 'evidence_class', 'readback'] : fields)
+      || (keyed && !validReadback(claims, expected))
       || claims.schema_version !== schema || claims.complete !== true || claims.final !== true
       || !['committed', 'absent'].includes(claims.outcome) || !safeId(claims.receipt_id)
       || !scopeIds.every(key => safeId(claims[key]) && claims[key] === expected[key])
@@ -86,7 +155,7 @@ export function ownerClosureContext(previousProofDigest, original) {
 export function buildOwnerClosure(claims, original) {
   return {
     schema_version: closureSchema,
-    source: 'resource_owner',
+    source: evidenceClass(claims.schema_version) === 'keyed_readback' ? 'keyed_readback' : 'resource_owner',
     closed_by: { resource_id: claims.resource_id },
     authentication: { method: 'ed25519', key_id: claims.key_id },
     previous_proof_digest: claims.previous_proof_digest,
@@ -102,7 +171,8 @@ export function verifyOwnerClosure(closure, receipt, scope, publicKey) {
       || (original.error_message !== null && typeof original.error_message !== 'string')
       || canonicalJson(original) !== canonicalJson(ownerClosureObservation(original, original.route_decision))) return false;
   const context = ownerClosureContext(closure.previous_proof_digest, original);
-  return verifyOwnerReceipt(receipt, { ...scope, ...context, schema_version: OWNER_CLOSURE_RECEIPT_SCHEMA }, publicKey,
+  const schema = scope.receipt_schema ?? OWNER_CLOSURE_RECEIPT_SCHEMA;
+  return isClosureSchema(schema) && verifyOwnerReceipt(receipt, { ...scope, ...context, schema_version: schema }, publicKey,
     { startedAt: original.timestamp_start })
     && canonicalJson(closure) === canonicalJson(buildOwnerClosure(receipt.claims, original));
 }

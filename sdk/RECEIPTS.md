@@ -168,8 +168,8 @@ osuite receipt verify --file receipt.json --digest "$TRUSTED_STUDIO_DIGEST"
 
 This checks the tamper-evident file's exact original bytes. For an older signed native receipt,
 pass `--keys` with a JSON object containing the trusted Ed25519 PIN as
-`{"proof":"<SPKI PEM or base64 DER>"}`. A single native receipt check verifies
-Studio issuance and statement integrity. Assess independent runtime and resource
+`{"proof":"<SPKI PEM or base64 DER>"}`. For older schemas, a single native receipt
+check verifies Studio issuance and statement integrity. Assess independent runtime and resource
 owner evidence and range completeness with the full native package, its
 checkpoint and the applicable trust inputs. The historical sample’s bundle
 manifest digest identifies a separate artifact. Its simulated readback covers the demo outcome.
@@ -186,6 +186,56 @@ const result = verifyReceipt(readFileSync('receipt.hybrid.json'), {
 });
 if (!result.verified) process.exitCode = 1;
 ```
+
+## Custom targets
+
+Keep these exports private. The signed statement contains the normalized
+spec and reference, the Studio approval record and the revocation record
+or null. It includes the original proof, receipt, closure, observation
+and approval redemption time. Studio attests to the recorded actor, time
+and reason. The archive contains no personal signature from that actor.
+
+Obtain the Studio proof key, reviewed version pins and reader keys independently.
+Use base64 DER SPKI public keys. Supply this object as `roots` in JavaScript
+or as the contents of the CLI keys file.
+
+```js
+const roots = {
+  proof: studioPublicKey,
+  customTargets: [{ org_id, template_id, version, digest }],
+  owners: [{
+    resource_id, public_key: readerPublicKey, evidence_class: 'keyed_readback',
+    valid_from: '2026-01-01T00:00:00Z', valid_until: '2027-01-01T00:00:00Z',
+  }],
+};
+```
+
+Optional UTC bounds apply to both reader keys (`keyed_readback`) and
+resource signing keys (`resource_signed`, also the default if omitted).
+The signed observation must be at or after `valid_from` and before
+`valid_until`. Malformed, empty or reversed intervals fail verification.
+Omit both fields for an unbounded key. Keep one entry per resource and key.
+Use `verifyNativeReceipt(record, roots)` or
+`verifyNativeOwnerClosure(privateExport, roots)` from `osuite/native-proof`.
+Basic Receipt v3 uses `verifyReceipt(file, { keys: roots, expectedDigest })`.
+For hybrid files add your trusted pair manifest as `roots.hybrid`.
+A hybrid Basic Receipt needs no file digest.
+
+The verifier checks the plan digest and pin, rebuilds the action, checks
+the reader signature and replays the decision from signed facts. It runs
+no code from the file. Embedded keys and pins confer no authority.
+Inspect `customTarget.revoked_at` for the status at export time.
+A later revocation preserves historical results. A read after revocation fails.
+A frozen file cannot report subsequent changes.
+
+Keep each batch together. The first occurrence carries the archive for its
+digest. Time cohorts also require a checkpoint key. Position ranges still
+need runtime pins, a checkpoint and an independent witness. For hourly
+windows put these custom receipt roots in `trust.native` alongside the
+trusted checkpoint pairs. Check `customTargets.verified` and
+`customTargets.unverified`. A failed record keeps its position and reason.
+A failed batch cannot establish complete verification. Upgrade older
+verifiers before accepting these records.
 
 ## Try with synthetic receipts
 

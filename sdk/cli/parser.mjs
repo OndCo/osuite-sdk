@@ -96,7 +96,8 @@ export function parse(argv) {
     const { name, type } = spec;
     const next = tokens[i + 1];
     let value = at < 0 ? undefined : token.slice(at + 1);
-    const forwarded = !globals.includes(spec) || (name === 'json' && entry?.path === 'codex exec');
+    const forwarded = !globals.includes(spec)
+      || (name === 'json' && ['codex exec', 'checkpoint verify-workspace'].includes(entry?.path));
     if (type === 'fields') {
       if (value === undefined && next && /^[\w.,-]+$/.test(next) && !next.startsWith('-')
           && !paths.has([...words, next].join(' ')) && !(helpPrefix && Object.hasOwn(topics, next))

@@ -37,7 +37,7 @@ for (const connector of Object.keys(targetConnectors)) {
       await assert.rejects(run(again), { code: 'OUTCOME_UNKNOWN' });
     } finally { again.close(); }
     assert.equal(change.sends, 1);
-    assert.equal(change.reads, 2);
+    assert.equal(change.reads, targetConnectors[connector].recheckStored ? 3 : 2);
   });
 
   test(connector + ' keeps conflicts assigned until review and a matching single signed result', async t => {
