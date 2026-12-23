@@ -130,9 +130,9 @@
     {
       "path": "__tests__/unit/cli-parser.test.js",
       "source": "__tests__/unit/cli-parser.test.js",
-      "size": 5294,
+      "size": 5552,
       "mode": 420,
-      "sha256": "e269cbe6c2d2ef56f737b7e8c23a22a1869ec0ce5a54380a484b9d9b1aafb4a5"
+      "sha256": "5d8ffd3d066463cbd9784e03792003d22ac1daa18fcf7c8d9f601e57bbc4dc00"
     },
     {
       "path": "__tests__/unit/cli-personal.test.js",
@@ -326,9 +326,9 @@
     {
       "path": "__tests__/unit/sdk-custom-target-package.test.js",
       "source": "__tests__/unit/sdk-custom-target-package.test.js",
-      "size": 2615,
+      "size": 2870,
       "mode": 420,
-      "sha256": "ce0186ebda20b68b7282b50047c3e35938b19d0c6e37735e01611ff4a64360c2"
+      "sha256": "7b5c9f574588209a26ee4a285bec87f2f9fcf780f44ac1132c802da918c219b5"
     },
     {
       "path": "__tests__/unit/sdk-device-connect-recovery.test.js",
