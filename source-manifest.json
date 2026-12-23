@@ -46,9 +46,9 @@
     {
       "path": "Formula/osuite.rb",
       "source": "scripts/sdk-release/template/Formula/osuite.rb",
-      "size": 578,
+      "size": 585,
       "mode": 420,
-      "sha256": "01d46f881bea2611aa7c87b6e6a395e3cd676499f20e41230f2489439b1d0f54"
+      "sha256": "26258d7cf6a32b2ff5d18838426e167cedf94fa725d34e5c04a762718e3de588"
     },
     {
       "path": "LICENSE",
@@ -67,9 +67,9 @@
     {
       "path": "RELEASING.md",
       "source": "scripts/sdk-release/template/RELEASING.md",
-      "size": 4583,
+      "size": 4743,
       "mode": 420,
-      "sha256": "4847e58518bb658609418cf3a238dc31818cd16de700599d6304ced24df62c8c"
+      "sha256": "6302c47f64ef04853deb5e64dce687fbb277b41eb2d86e6aa9522f1ee646c3e8"
     },
     {
       "path": "SECURITY.md",

@@ -66,7 +66,9 @@ The version-pinned formula uses the GitHub release's reviewed npm-format tarball
 not a mutable branch archive or a `latest` URL. It installs the files directly;
 it does not run install scripts, enroll a workspace or enable a Hook.
 
-Once that release asset and formula have been verified:
+The formula names one version, so every release has to update `url` and `sha256`
+in `Formula/osuite.rb` to that release's asset, after the asset's digest has been
+compared with the registry tarball. Then install it:
 
 ```sh
 brew tap ondco/osuite-sdk https://github.com/OndCo/osuite-sdk.git
