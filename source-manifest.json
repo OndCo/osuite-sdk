@@ -60,9 +60,9 @@
     {
       "path": "README.md",
       "source": "scripts/sdk-release/template/README.md",
-      "size": 7153,
+      "size": 3495,
       "mode": 420,
-      "sha256": "c2af755e6a5c45bf2481f27ece47919957cd4c9c57aade6861a8612a9f3905dc"
+      "sha256": "a068800d19c9db49353bc17c1bf98109fb4e859cd42e1bef0a42ea50f7d13918"
     },
     {
       "path": "RELEASING.md",
