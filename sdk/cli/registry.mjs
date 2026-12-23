@@ -79,6 +79,12 @@ const flags = {
   doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.'),
     bool('imports', 'Resolve all public SDK imports offline without credentials.'), value('from', 'Resolve imports from this directory.', '.')],
   mcp: [controlled],
+  'mcp-proxy': [value('label', 'Identify the upstream in reviews.'),
+    value('wait', 'Seconds to wait for approval (0–300, default 45).', '45'),
+    value('timeout', 'Seconds to wait for a result (up to 3600, default 600). Progress restarts it.', '600'),
+    value('listen', 'Listen on HOST:PORT or PORT (default host 127.0.0.1). Requires --url.'),
+    bool('allow-http-upstream', 'With --listen, allow plain HTTP to a trusted internal upstream.'),
+    value('url', 'Streamable HTTP endpoint. Set OSUITE_MCP_UPSTREAM_AUTHORIZATION for authentication.')],
   try: [number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
   approvals: page,
   'adapter init': [value('name', 'Name of the adapter.', 'enterprise-runtime'), force],
@@ -127,6 +133,7 @@ const examples = {
   'logs export': 'logs export --since 7d --format csv', 'logs tail': 'logs tail --json',
   api: 'api /api/actions --query limit=5',
   help: 'help doctor', explain: 'explain "git status"',
+  'mcp-proxy': 'mcp-proxy -- npx -y some-mcp-server --flag',
   'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
   'receipts verify': 'receipts verify receipt.json --trust trust.json', 'receipts emit': 'receipts emit --out samples --synthetic refund',
   'receipts sample': 'receipts sample --out samples', 'external configure': 'external configure --dry-run',
@@ -139,7 +146,7 @@ export const sections = {
   Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
-  More: 'api adapters adapter external init codex mcp try explain demo completion help version',
+  More: 'api adapters adapter external init codex mcp mcp-proxy try explain demo completion help version',
 };
 export const management = new Set([
   ...confirmable, 'approvals deny', 'agents identities revoke', 'keys revoke',
@@ -154,7 +161,7 @@ function identity(path, handler) {
   if (['status', 'doctor'].includes(handler)) return 'both';
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
       || ['receipts get', 'external', 'external status', 'external providers'].includes(path)) return 'personal or project';
-  if (['test', 'try', 'external', 'mcp', 'login', 'connect', 'codex'].includes(handler)) return 'project credentials';
+  if (['test', 'try', 'external', 'mcp', 'mcp-proxy', 'login', 'connect', 'codex'].includes(handler)) return 'project credentials';
   return 'none';
 }
 
@@ -191,6 +198,8 @@ add('doctor', 'Check credentials, Studio and project hooks, or diagnose imports 
 add('ids', 'Build or check governed operation IDs offline.', '<command>');
 add('ids build', 'Derive a stable operation ID from a business intent.', '--intent TEXT --version V --sequence N');
 add('ids check', 'Validate a governed operation ID.', '<id>');
+add('mcp-proxy', 'Review MCP tool calls over stdio or serve HTTP with --listen HOST:PORT --url URL.',
+  '[--label NAME] [--wait SECONDS] [--timeout SECONDS] (-- COMMAND [ARGS...] | --url URL [--listen HOST:PORT [--allow-http-upstream]])');
 add('mcp', 'Serve controlled transfer tools over stdio on Node 24.', '--controlled-transfers');
 add('try', 'Rehearse a fixed terminal acknowledgement.', '[--timeout-ms N]');
 add('status', 'Show project and personal identities separately.');

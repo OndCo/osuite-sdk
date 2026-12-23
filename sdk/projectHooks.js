@@ -207,7 +207,7 @@ export function mergeCursorHookSettings(existingText, templateText) {
 
 function packagedRuntimeFiles(directory) {
   const source = fileURLToPath(new URL('./runtime/', import.meta.url));
-  return Object.fromEntries(fs.readdirSync(source).sort().filter(name => /^[a-zA-Z0-9-]+\.mjs$/.test(name))
+  return Object.fromEntries(fs.readdirSync(source).sort().filter(name => !['mcp-proxy.mjs', 'mcp-proxy-http.mjs'].includes(name) && /^[a-zA-Z0-9-]+\.mjs$/.test(name))
     .map(name => [`${directory}/runtime/${name}`, fs.readFileSync(path.join(source, name), 'utf8')]));
 }
 

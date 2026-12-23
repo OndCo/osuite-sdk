@@ -641,9 +641,9 @@
     {
       "path": "sdk/README.md",
       "source": "sdk/README.md",
-      "size": 53267,
+      "size": 56274,
       "mode": 420,
-      "sha256": "a9edbc638cca002ef187d05c8ec9a3e233207c7767609d27c917b3ff744fefb2"
+      "sha256": "0d70b0349b8b5da6ad07897ac296fc5a212125b16a73f9216d648d1e8725b63a"
     },
     {
       "path": "sdk/RECEIPTS.md",
@@ -655,9 +655,9 @@
     {
       "path": "sdk/RELEASE_NOTES.md",
       "source": "sdk/RELEASE_NOTES.md",
-      "size": 20768,
+      "size": 21639,
       "mode": 420,
-      "sha256": "1753a21eebe67f06f792efb74ac98b9d6dea2c631cb7f5052d30e60dfef9f851"
+      "sha256": "b4abf33715bb1c227f5b521747d08988ba9cc744f00b71c532e800456acecb21"
     },
     {
       "path": "sdk/SHOPIFY_REFUND_READBACK.md",
@@ -732,9 +732,9 @@
     {
       "path": "sdk/cli.js",
       "source": "sdk/cli.js",
-      "size": 101348,
+      "size": 102193,
       "mode": 493,
-      "sha256": "0ed3317304998af1c22daec308666d0a6b7d629915ce743960f7f92582df6016"
+      "sha256": "6a0df814846d1a8bdeb0435c35899089fd7f7735c9822af2f386988012b1d1ba"
     },
     {
       "path": "sdk/cli/actions.mjs",
@@ -851,9 +851,9 @@
     {
       "path": "sdk/cli/registry.mjs",
       "source": "sdk/cli/registry.mjs",
-      "size": 27338,
+      "size": 28221,
       "mode": 420,
-      "sha256": "ff9f047be9b8ce87f99a392f4cee8d79b3cde814d5c38f6b7922c3089c7e353e"
+      "sha256": "31bad35a3a575ba2b310fd8a38b510cdadfd18afe089033dbf16e0862605ee84"
     },
     {
       "path": "sdk/cli/status.mjs",
@@ -1607,9 +1607,9 @@
     {
       "path": "sdk/projectHooks.js",
       "source": "sdk/projectHooks.js",
-      "size": 60952,
+      "size": 61011,
       "mode": 420,
-      "sha256": "42bbff6faaa540eb53d16fb96117582ec9fdb231366c8ad1852da44e0534c24d"
+      "sha256": "9b242d176a04ade76c4f2ca56bfb0b491fbb32c40c99db97d21fc609c90da515"
     },
     {
       "path": "sdk/receipt-crypto.mjs",
@@ -1729,6 +1729,20 @@
       "size": 15225,
       "mode": 420,
       "sha256": "c4731d7f21969575014484cbc4f53b2c2b4f8d2386ce2ad927399caed3c40f0e"
+    },
+    {
+      "path": "sdk/runtime/mcp-proxy-http.mjs",
+      "source": "sdk/runtime/mcp-proxy-http.mjs",
+      "size": 13264,
+      "mode": 420,
+      "sha256": "d4f90f3db656269cbb6a27bb3a34896aad81b9d164a1e995d80d21d022ce4016"
+    },
+    {
+      "path": "sdk/runtime/mcp-proxy.mjs",
+      "source": "sdk/runtime/mcp-proxy.mjs",
+      "size": 26509,
+      "mode": 420,
+      "sha256": "3aaba2556a90dd0616732d201a6dada0632407de1c0942e0945b51faf203a932"
     },
     {
       "path": "sdk/runtime/mcp-toml.mjs",

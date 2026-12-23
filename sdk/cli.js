@@ -1717,7 +1717,9 @@ async function connectProject(target = 'auto', args = {}) {
     if (!PROJECT_BOOTSTRAPS[runtime]) {
       write(c('Connected to OSuite', ANSI.green));
       write(`  Run osuite doctor --runtime ${runtime} to check this connection without invoking project Hooks.`);
-      write('  Connection readiness is not business-workflow qualification. Integrate and test the actual consequential tool path.');
+      write(runtime === 'mcp'
+        ? "  Next, put osuite mcp-proxy in front of your MCP server's command: https://docs.osuite.ai/docs/api-sdk/mcp-servers"
+        : '  This checks only the connection. Test a real tool call in your app next.');
     } else if (!install?.ok) {
       write(c('Not connected: OSuite hook setup is not ready, so this agent is not governed.', ANSI.red));
       (install?.blockers || []).forEach((blocker) => write(`  ${blocker}`));
@@ -2028,6 +2030,17 @@ async function main() {
   }
   if (opts.project) {
     try { process.chdir(opts.project); } catch { throw usage('Cannot open the selected project directory.'); }
+  }
+  if (command === 'mcp-proxy') {
+    const separator = parsed.raw.indexOf('--');
+    if (args.url ? separator >= 0 || args._.length : separator < 0 || !args._[0] || parsed.raw.length - separator - 1 !== args._.length) {
+      throw usage(entry.usage);
+    }
+    if ((args.listen && !args.url) || (args['allow-http-upstream'] && !args.listen)) throw usage(entry.usage);
+    const { runMcpProxy } = args.listen ? await import('./runtime/mcp-proxy-http.mjs') : await import('./runtime/mcp-proxy.mjs');
+    const read = file => readCredentialFile(process.cwd(), file, { maxBytes: 65536 });
+    const project = read(MCP_ENV_PATH) ?? read(SDK_ENV_PATH);
+    return runMcpProxy(args, { ...parseEnvBody(project ?? ''), ...SHELL_ENV });
   }
   if (opts.json || opts.quiet || opts['no-input'] || opts['no-color'] || !process.stdin.isTTY || !process.stderr.isTTY) process.env.NO_COLOR = '1';
   if (!command) {

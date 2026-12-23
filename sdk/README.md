@@ -976,6 +976,68 @@ osuite adapters coverage
 
 The generated mapping file lives under `.osuite/adapters/`. It is intentionally reviewable JSON: the runtime owner can see which fields become actor, operation, target, data boundary, authority boundary, and reversibility before the mapping is registered in Studio.
 
+## Review calls to an existing MCP server
+
+Run `osuite connect mcp` in your project, then start the server through `osuite mcp-proxy`. The proxy checks every `tools/call` with OSuite and forwards approved calls with the original names and parameters. No prompt changes are needed. It waits up to 45 seconds for a reviewer (`--wait 0` to `--wait 300`). If a review link comes back, open it and retry with the same arguments after approval. If a result never arrives, the outcome is reported as unknown and the call is not sent again. Check the target system. Repeating the same call asks a reviewer to settle the earlier one first.
+
+**Claude Desktop** — replace the server entry in `claude_desktop_config.json`. Set `--project` to the directory where you connected.
+
+Before
+
+```json
+{ "mcpServers": { "orders": { "command": "npx", "args": ["-y", "some-mcp-server", "--flag"] } } }
+```
+
+After
+
+```json
+{ "mcpServers": { "orders": {
+  "command": "npx",
+  "args": ["-y", "osuite", "mcp-proxy", "--project", "/path/to/project", "--", "npx", "-y", "some-mcp-server", "--flag"]
+} } }
+```
+
+**Claude Code** — change the corresponding stdio entry in the project's `.mcp.json`.
+
+Before
+
+```json
+{ "mcpServers": { "orders": { "type": "stdio", "command": "npx", "args": ["-y", "some-mcp-server", "--flag"] } } }
+```
+
+After
+
+```json
+{ "mcpServers": { "orders": {
+  "type": "stdio", "command": "npx",
+  "args": ["-y", "osuite", "mcp-proxy", "--", "npx", "-y", "some-mcp-server", "--flag"]
+} } }
+```
+
+For a remote server, replace `-- npx -y some-mcp-server --flag` with `--url https://example.org/mcp` and supply the full Authorization header value through `OSUITE_MCP_UPSTREAM_AUTHORIZATION`. Use `--label orders` to identify the server in reviews. Only tool calls routed through this proxy are covered. Other tools, direct connections, resources and prompts are outside its scope. The proxy records the upstream reply without independently verifying the target system.
+
+### Put a remote MCP server behind your gateway
+
+Use `--listen` for web clients such as ChatGPT or Claude. Run the proxy on your server after `osuite connect mcp`. Keep the public URL and OAuth setup. Route the whole origin through the proxy so discovery and login still reach your server.
+
+```sh
+osuite mcp-proxy --listen 127.0.0.1:8787 --url http://127.0.0.1:9000/mcp --label orders
+```
+
+Point your existing Caddy site at the listener.
+
+```caddyfile
+mcp.example.org {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+A port alone binds to `127.0.0.1`. For another host, use HTTPS upstream or explicitly opt in to HTTP on a trusted private network with `--allow-http-upstream`.
+
+- Block direct client access to the upstream. Tool calls sent to any other path are refused, including the older HTTP with SSE transport.
+- Run a single proxy instance because pending approvals and receipts live on local disk.
+- A refreshed Authorization token needs fresh approval. The proxy binds approvals to a digest of the header and forwards the header to your server.
+
 ## Claude Code Hooks
 
 Govern Claude Code tool calls without any SDK instrumentation. The preferred path is the project-root installer:

@@ -1,5 +1,11 @@
 # SDK 2.29.0 release candidate
 
+## Review calls to an existing MCP server
+
+- Start any MCP server through `osuite mcp-proxy`, and OSuite reviews each tool call before the server receives it. Nobody has to mention OSuite in a prompt, and the model keeps the original tools. It works with stdio and Streamable HTTP servers in Claude Desktop, Claude Code, Codex and other MCP clients.
+- A call that needs approval waits up to 45 seconds for a reviewer, then returns the review link. The approval covers that tool with those exact arguments. If a result never arrives, repeating the call asks a reviewer to settle the earlier one first.
+- For ChatGPT and other web clients, add `--listen` and run the proxy between your gateway and your own remote MCP server. The public URL and login stay the same, sign-in requests pass through unchanged, and an approval belongs to the signed-in user who made the call.
+
 ## Confirm payments by reading the provider
 
 - Refund and transfer templates now read the outcome back from the provider on connected tool paths. Use `createStripeRefundTools`, `createShopifyRefundTools` and `createMollieRefundTools` for refunds, `createModernTreasuryPaymentTools` for payment orders, and `createDwollaTransferTools` and `createPaystackTransferTools` for transfers. After a lost reply, the reader looks up the same operation and does not resend it. An unclear result stays in the queue for a reviewer.
