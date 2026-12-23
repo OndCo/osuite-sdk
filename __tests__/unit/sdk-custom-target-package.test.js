@@ -5,8 +5,13 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { beforeAll, expect, it } from 'vitest';
 
+// osuite/governed-tools needs Node 24. sdk-governed-tools-package.test.js checks
+// that older versions refuse to load it.
+const supported = Number(process.versions.node.split('.')[0]) === 24;
+
 let api;
 beforeAll(async () => {
+  if (!supported) return;
   // The standalone source tree already contains the exported SDK, without
   // the repository's export script. Exercise package self-resolution in both.
   const exporter = resolve('scripts/sdk-release/export-source.mjs');
@@ -31,13 +36,13 @@ beforeAll(async () => {
   }
 });
 
-it('exports compileTarget and previewTarget from osuite/governed-tools', () => {
+it.runIf(supported)('exports compileTarget and previewTarget from osuite/governed-tools', () => {
   expect(api.names).toEqual(expect.arrayContaining(['compileTarget', 'previewTarget']));
   expect(api.executor).toBe('function');
   expect(api.previews).toEqual(['committed', 'absent'].map(proposed => ({ kind: 'candidate', proposed, id: 'pay_17' })));
 });
 
-it('exposes the experimental reader and verifier without production registration or a signing helper', () => {
+it.runIf(supported)('exposes the experimental reader and verifier without production registration or a signing helper', () => {
   expect(api.custom).toEqual(['compileTarget', 'previewTarget']);
   expect(api.names.filter(name => /target/i.test(name))).toEqual(['compileTarget', 'createTargetReader', 'previewTarget', 'targetConnectors', 'testTarget', 'verifyTargetReceipt']);
   expect(api.connectors).toEqual(['vendor_master', 'release', 'stripe_refund', 'modern_treasury_payment_order', 'dwolla_transfer', 'shopify_refund', 'paystack_transfer', 'mollie_refund']);

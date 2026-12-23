@@ -4,6 +4,7 @@ import { parse } from '../../sdk/cli/parser.mjs';
 import { registry, sections, helpText } from '../../sdk/cli/registry.mjs';
 import { completion } from '../../sdk/cli/completion.mjs';
 import { selectFields } from '../../sdk/cli/output.mjs';
+import { supportsHybridReceipts } from '../../sdk/receipt-crypto.mjs';
 
 it('resolves global flags, short names, negation, terminators and repeated values', () => {
   const request = parse(['--json', '-C', 'demo', 'connect', 'claude-code', '--no-force', '--agent-id=a', '-q', '--no-browser']);
@@ -21,8 +22,10 @@ it('resolves global flags, short names, negation, terminators and repeated value
 it('publishes registry metadata, structured errors and help topics', () => {
   const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
   expect(JSON.parse(run('help', '--json').stdout)).toEqual(registry);
+  // Offline window checks need Node 24. Older versions say so before reading any file.
   const absent = ['expected', 'keys', 'heads', 'index', 'files'].flatMap(name => ['--' + name, '/nonexistent']);
-  expect(JSON.parse(run('checkpoint', 'verify-workspace', ...absent, '--json').stdout)).toMatchObject({ verified: false, class: 'input', code: 'ENOENT' });
+  expect(JSON.parse(run('checkpoint', 'verify-workspace', ...absent, '--json').stdout)).toMatchObject({ verified: false,
+    ...(supportsHybridReceipts() ? { class: 'input', code: 'ENOENT' } : { class: 'runtime', code: 'ML_DSA_RUNTIME_UNAVAILABLE' }) });
   const metadata = Object.fromEntries(registry.map(entry => [entry.path, entry]));
   expect(metadata).toMatchObject({
     'ids build': { auth: 'none' }, 'ids check': { auth: 'none' },
