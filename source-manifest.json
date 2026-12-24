@@ -298,9 +298,9 @@
     {
       "path": "__tests__/unit/sdk-connection-scope.test.js",
       "source": "__tests__/unit/sdk-connection-scope.test.js",
-      "size": 33002,
+      "size": 33003,
       "mode": 420,
-      "sha256": "c358b8a724ab7b83c9aaeccafff0b1468950e2bde7ad8c191f3912aaec8a65ac"
+      "sha256": "284d711c1f4a9111509290d623fb076c51341583bd66f5d4e091f43de8375c73"
     },
     {
       "path": "__tests__/unit/sdk-credential-helper.test.js",
@@ -354,9 +354,9 @@
     {
       "path": "__tests__/unit/sdk-multidevice-enrollment.test.js",
       "source": "__tests__/unit/sdk-multidevice-enrollment.test.js",
-      "size": 4338,
+      "size": 4339,
       "mode": 420,
-      "sha256": "95cd925fb45ec8a5e4477f0f330cbded5eb1cb80f665e46910e55676f0601eb2"
+      "sha256": "02bd2d1ede27a35de3b3449250eae4c24801de6f0500613e175249653f678553"
     },
     {
       "path": "__tests__/unit/sdk-native-checkpoint.test.js",

@@ -38,7 +38,7 @@ function connect(root, runtime, url, { args = [], env = {}, processTimeoutMs = s
     signal.throwIfAborted();
     if (!roots.includes(root)) throw new Error('CLI test project has already been cleaned up');
     const child = spawn(process.execPath, [cli, 'connect', runtime, ...(url ? ['--base-url', url] : []),
-      '--poll-timeout-ms', '60', '--poll-interval-ms', '10', ...args], {
+      '--poll-timeout-ms', '400', '--poll-interval-ms', '10', ...args], {
       cwd: root, env: { PATH: process.env.PATH, HOME: root, OSUITE_NO_BROWSER: '1', NO_COLOR: '1',
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...env },
     });

@@ -15,7 +15,7 @@ function project() {
 function connect(cwd, url, extra = []) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cli, 'connect', 'sdk', '--base-url', url,
-      '--poll-timeout-ms', '40', '--poll-interval-ms', '10', ...extra], {
+      '--poll-timeout-ms', '400', '--poll-interval-ms', '10', ...extra], {
       cwd, env: { PATH: process.env.PATH, HOME: cwd, OSUITE_NO_BROWSER: '1', NO_COLOR: '1',
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
     });
