@@ -8,7 +8,7 @@ export const signIn = (code = 'NOT_SIGNED_IN') => Object.assign(new Error({
   CLI_SESSION_EXPIRED: 'The personal session expired.',
   REFRESH_UNCERTAIN: 'Could not confirm the session refresh. The previous token will not be reused.',
 }[code] || 'The personal session changed.'), {
-  code, exit: 3, hint: 'Sign in again with osuite auth login.', next: ['osuite auth login'],
+  code, exit: 3, hint: 'This command acts for a person. Project credentials are not enough. Sign in with osuite auth login.', next: ['osuite auth login'],
 });
 
 export function studioOrigin(input) {
@@ -74,7 +74,12 @@ async function startResponse(res) {
     throw unavailable();
   }
   const data = await res.json().catch(error => {
-    if (error instanceof SyntaxError) throw unavailable();
+    if (error instanceof SyntaxError) {
+      if (res.status === 429 || res.status >= 500) throw Object.assign(unavailable(), {
+        status: res.status, retryAfter: res.headers.get('retry-after'),
+      });
+      throw unavailable();
+    }
     throw error; // Preserve transport failures while reading the body.
   });
   if ((res.status === 401 || res.status === 403) && !authCodes.has(data?.code)) throw unavailable();
@@ -83,9 +88,9 @@ async function startResponse(res) {
   return data;
 }
 
-export async function authPost(origin, action, body) {
+export async function authPost(origin, action, body, timeout = 15000) {
   const res = await fetch(origin + '/api/cli/auth/' + action, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   if (action === 'start') return startResponse(res);
@@ -180,6 +185,7 @@ export async function personalClient(opts) {
         throw error;
       }
       let error = await failure(res);
+      if (options.method && !['GET', 'HEAD'].includes(options.method)) error.retryable = false;
       // HEAD has no error body. Only /me with the same access token can
       // distinguish an expired access token from a revoked session.
       if (options.method === 'HEAD' && res.status === 401) {
@@ -204,7 +210,7 @@ export async function personalClient(opts) {
         if (next && !attempt) { pair = next; continue; }
       }
       if (error.code === 'CLI_CONFIRMATIONS_DISABLED' && res.status === 503 && error.studioUrl == null) {
-        const page = url.pathname === '/api/keys' ? '/settings/keys'
+        const page = url.pathname.endsWith('/keys') ? '/settings/keys'
           : url.pathname === '/api/policies/export-preapprovals' ? '/policies#export-preapprovals'
           : url.pathname === '/api/policies' ? '/policies'
           : url.pathname.startsWith('/api/runtimes/') ? '/runtimes' : '/cli/sessions';

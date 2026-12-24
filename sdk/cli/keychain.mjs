@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 const service = 'ai.osuite.cli';
 const unavailable = () => Object.assign(new Error('Cannot access the system credential store.'), {
   code: 'SECURE_STORE_UNAVAILABLE', exit: 3,
-  hint: 'Unlock macOS Keychain or Windows Credential Manager, or install secret-tool and unlock Linux Secret Service.',
-  next: ['osuite auth login'],
+  hint: 'Unlock macOS Keychain or Windows Credential Manager, or install secret-tool and unlock Linux Secret Service. Without a store, use project credentials from the environment.',
+  next: ['osuite auth login', 'osuite help agents'],
 });
 
 function run(file, args, input = '') {

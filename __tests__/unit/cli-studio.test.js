@@ -71,7 +71,7 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
       expect(error).toMatchObject({ message: expect.any(String), hint: expect.any(String), next: expect.any(Array) });
       if (revoked) {
         expect(error.code).toBe('AGENT_IDENTITY_REVOKED');
-        expect(error.hint).toContain('osuite connect (needs confirmation in Studio)');
+        expect(error.hint).toContain('Never retry under another identity');
         expect(studio.requests).toHaveLength(1);
       }
     }
@@ -85,7 +85,8 @@ it('prints only the redeemed acknowledgement on stdout and all walkthrough messa
   expect(r.stdout).toBe(TRY_OUTPUT + '\n');
   const replayUrl = studio.url + '/replay/' + studio.requests[0].body.action_id;
   expect(r.stderr.split('\n')).toEqual([
-    expect.stringMatching(/^Synthetic walkthrough:/), 'Review and evidence: ' + replayUrl,
+    expect.stringMatching(/^Synthetic walkthrough:/),
+    'Waiting for a review. Open ' + studio.url + '/approvals?action=' + studio.requests[0].body.action_id,
     'Walkthrough completed. Evidence: ' + replayUrl, '',
   ]);
   expect(studio.requests.map(r => r.method)).toEqual(['POST', 'GET', 'POST', 'PATCH']);
@@ -95,7 +96,9 @@ it('prints only the redeemed acknowledgement on stdout and all walkthrough messa
 it('keeps the try result in quiet mode and in a single JSON document', async () => {
   studio.tryDecision = 'allow';
   expect(await run(['try', '--quiet'])).toEqual({ code: 0, stdout: TRY_OUTPUT + '\n', stderr: '' });
-  const r = await run(['try', '--json']);
+  const start = await run(['try', '--json']);
+  expect(start.code).toBe(5);
+  const r = await run(JSON.parse(start.stdout).resume.split(' ').slice(1));
   expect(r.code, r.stderr).toBe(0);
   expect(r.stderr).toBe('');
   const actionId = studio.requests.at(-1).path.split('/').at(-1);
@@ -106,7 +109,8 @@ it.each([['deny', 1], ['expired', 1], ['blocked', 6]])('does not print or redeem
   studio.tryDecision = decision;
   for (const flags of [[], ['--json']]) {
     studio.requests.length = 0;
-    const r = await run(['try', ...flags]);
+    const start = await run(['try', ...flags]);
+    const r = flags.length ? await run(JSON.parse(start.stdout).resume.split(' ').slice(1)) : start;
     expect(r.code).toBe(exit);
     expect(r.stdout).toBe('');
     expect(r.stderr).not.toContain(TRY_OUTPUT);
@@ -120,7 +124,7 @@ it.each(['HUMAN_APPROVER_REQUIRED', 'PASSKEY_REQUIRED'])('reports %s on SDK and 
   const hint = 'A person must review this action in Studio.';
   const json = await run(['decisions', 'explain', 'act_1', '--json']);
   expect(json.code).toBe(5);
-  expect(json.stdout).toBe('');
+  expect(JSON.parse(json.stdout)).toMatchObject({ status: 'needs_human', reason: code, url: studio.url + '/approvals' });
   expect(JSON.parse(json.stderr).error).toMatchObject({ code, hint, next: ['osuite approvals list'] });
   const text = await run(['api', path]);
   expect(text.code).toBe(5);
@@ -133,26 +137,37 @@ it('keeps both approval spellings link-only even when Studio would accept a proj
   for (const cmd of ['approve', 'approvals approve']) {
     const r = await run([...cmd.split(' '), 'act_1', '--reason=review', '--json']);
     expect(r.code).toBe(5);
-    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
+    expect(JSON.parse(r.stdout)).toMatchObject({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
     expect(r.stderr).toBe('');
   }
   const selected = await run(['approvals', 'approve', 'act_1', '--json=status']);
   expect(selected.code).toBe(5);
   expect(JSON.parse(selected.stdout).review_url).toBe(studio.url + '/approvals?action=act_1');
   const link = await run(['approve', 'act_1&org=other', '--base-url', 'https://studio.example/'], { connected: false });
-  expect(link.code).toBe(5);
-  expect(link.stdout).toContain('https://studio.example/approvals?action=act_1%26org%3Dother');
+  expect(link.code).toBe(3);
+  expect(link.stdout).toBe('');
   expect((await run(['approve', 'act_1', '--base-url', 'https://user:pass@studio.example'])).code).toBe(2);
-  expect(studio.requests).toHaveLength(0);
+  expect(studio.requests).toHaveLength(3);
+  expect(studio.requests.every(r => r.method === 'GET' && r.path.endsWith('/approval-status'))).toBe(true);
 });
 
 it('requires personal sign-in for management commands and explicit workspaces', async () => {
-  for (const cmd of ['deny act_1', 'approvals deny act_1', 'agents identities list', 'keys list',
+  for (const cmd of ['agents identities list', 'keys list',
     'policies export-preapprovals list', 'keys revoke key_1', 'agents identities revoke a', 'runtimes posture set codex strict',
     'policies export-preapprovals revoke exp_1', '-w org_mock decisions list']) {
     const r = await run([...cmd.split(' '), '--json']);
     expect(r.code, cmd).toBe(3);
-    expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'NOT_SIGNED_IN', next: ['osuite auth login'] });
+    expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'NOT_SIGNED_IN', next: ['osuite auth login --json'] });
+  }
+  expect(studio.requests).toHaveLength(0);
+});
+
+it('reports a wrong argument before a missing sign-in', async () => {
+  for (const [cmd, text] of [['keys create reporting', 'Usage: osuite keys create'], ['keys create --label reporting', 'Choose a key role'],
+    ['policies delete', 'Usage: osuite policies delete']]) {
+    const r = await run([...cmd.split(' '), '--json']);
+    expect(r.code, cmd).toBe(2);
+    expect(JSON.parse(r.stderr).error.message).toContain(text);
   }
   expect(studio.requests).toHaveLength(0);
 });
@@ -165,7 +180,7 @@ it('keeps the review and approvals aliases', async () => {
 it('filters decisions, selects fields, exports CSV, saves and verifies exact receipt bytes', async () => {
   const rows = await run(['decisions', 'list', '--since', '1h', '--status=pending_approval', '--agent', 'mock-agent',
     '--offset=0', '--limit', '2', '--json', 'id,agent,summary,verdict']);
-  expect(JSON.parse(rows.stdout)).toEqual([{ id: 'act_1', agent: 'mock-agent', summary: 'npm test', verdict: 'pending_approval' }]);
+  expect(JSON.parse(rows.stdout).items).toEqual([{ id: 'act_1', agent: 'mock-agent', summary: 'npm test', verdict: 'pending_approval' }]);
   expect(Object.fromEntries(studio.requests[0].query)).toEqual({ status: 'pending_approval', agent_id: 'mock-agent', limit: '2', offset: '0' });
   const csv = await run(['logs', 'export', '--since=7d', '--format', 'csv', '-o', 'activity.csv']);
   expect(csv.code).toBe(0);
@@ -209,7 +224,7 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   const first = await run(cmd, { connected: false });
   expect(first.code).toBe(4);
   expect(first.stderr).toContain('AGENT_IDENTITY_REVOKED');
-  expect(first.stderr).toContain('osuite connect (needs confirmation in Studio)');
+  expect(first.stderr).toContain('Never retry under another identity');
   expect(studio.requests.filter(r => r.path.endsWith('/poll'))).toHaveLength(1);
   expect(fs.existsSync(path.join(root, '.' + runtime, 'hooks'))).toBe(false);
   studio.failure = null;
@@ -224,7 +239,11 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   expect(second.stderr).toMatch(/Approve this terminal[\s\S]*Approved in Studio[\s\S]*Install hooks[\s\S]*3\/3  Test/);
   expect(second.stderr).toMatch(/#code=OS-K7QP2M/);
   expect(second.stderr).not.toMatch(/[?&]code=/);
-  expect(second.stderr).toContain('expires in 7 min');
+  // The recovered journal retains its original deadline across both commands.
+  const [, amount, unit] = second.stderr.match(/expires in (\d+) (min|sec)/);
+  const remaining = Number(amount) * (unit === 'min' ? 60 : 1);
+  expect(remaining).toBeGreaterThan(410);
+  expect(remaining).toBeLessThanOrEqual(420);
   const mode = loadRuntimeConfig({ host: runtime, env: {}, installDir: path.join(root, '.' + runtime) }).mode;
   expect(mode).toBe(runtime === 'cursor' ? 'observe' : 'enforce');
   if (runtime === 'cursor') expect(second.stderr).toContain(OBSERVE_WARNING);
@@ -251,7 +270,7 @@ it('handles revoked ACK and signed terminal test without a second attempt', asyn
   const refused = await run(login, { connected: false });
   expect(refused.code).toBe(4);
   expect(refused.stderr).toContain('AGENT_IDENTITY_REVOKED');
-  expect(refused.stderr).toContain('osuite connect (needs confirmation in Studio)');
+  expect(refused.stderr).toContain('Never retry under another identity');
   expect(studio.requests.filter(r => r.path.endsWith('/ack'))).toHaveLength(1);
   studio.failure = null;
   const success = await run(login, { connected: false });
@@ -266,7 +285,7 @@ it('handles revoked ACK and signed terminal test without a second attempt', asyn
   studio.failAt = '/first-decision';
   const r = await run(['test', '--json'], { connected: false });
   expect(r.code).toBe(4);
-  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'] });
+  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite help identities'] });
 });
 
 
@@ -280,8 +299,8 @@ it.each([
   studio.requests.length = 0;
   const result = await run(['doctor', '--json'], { connected: false });
   expect(result.code, result.stdout + result.stderr).toBe(4);
-  expect(JSON.parse(result.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'],
-    hint: expect.stringContaining('needs confirmation in Studio') });
+  expect(JSON.parse(result.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite help identities'],
+    hint: expect.stringContaining('Never retry under another identity') });
   expect(studio.requests.filter(item => item.path.endsWith(endpoint))).toHaveLength(1);
   expect(studio.requests.at(-1).path.endsWith(endpoint)).toBe(true);
   if (endpoint === '/posture') expect(studio.requests.map(item => item.path)).toEqual(['/api/health', '/api/runtimes/claude_code_hooks/posture']);
@@ -294,7 +313,7 @@ it('reports HTTP 200 Guard refusals in plain output', async () => {
   expect(response.code).toBe(4);
   expect(response.stdout).toBe('');
   expect(response.stderr).toContain('AGENT_IDENTITY_REVOKED');
-  expect(response.stderr).toContain('osuite connect (needs confirmation in Studio)');
+  expect(response.stderr).toContain('Never retry under another identity');
   expect(studio.requests.map(item => item.path)).toEqual(['/api/guard']);
 });
 
@@ -302,7 +321,7 @@ it('stops on revocation before filtering or reconnecting an event stream', async
   studio.failure = 'stream-revoked';
   const stream = await run(['logs', 'tail', '--type=action.created', '--json']);
   expect(stream.code).toBe(4);
-  expect(JSON.parse(stream.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite connect'] });
+  expect(JSON.parse(stream.stderr).error).toMatchObject({ code: 'AGENT_IDENTITY_REVOKED', next: ['osuite help identities'] });
   expect(studio.requests.map(item => item.path)).toEqual(['/api/stream']);
 });
 
@@ -358,4 +377,90 @@ it('sends only the amount preview request and preserves the server answer', asyn
   expect(studio.requests).toHaveLength(1);
   expect((await run(args, { connected: false })).code).toBe(3);
   expect((await run([...args, '--kind', 'invalid'])).code).toBe(2);
+});
+
+it.each([['login'], ['connect', 'sdk']])('saves %s before returning, then polls and acknowledges once', async (...cmd) => {
+  const start = await run([...cmd, '--json'], { connected: false });
+  expect(start.code, start.stderr).toBe(5);
+  const step = JSON.parse(start.stdout);
+  expect(step.url).toContain('#code=' + step.code);
+  expect(studio.requests.map(r => r.path.split('/').at(-1))).toEqual(['start']);
+  const done = await run(step.resume.split(' ').slice(1), { connected: false });
+  expect(done.code, done.stderr).toBe(0);
+  expect(JSON.parse(done.stdout).status).toBe('connected');
+  expect(studio.requests.map(r => r.path.split('/').at(-1)).slice(0, 3)).toEqual(['start', 'poll', 'ack']);
+});
+
+it('checks both review actions without casting a vote', async () => {
+  for (const verb of ['approve', 'deny']) {
+    const result = await run(['approvals', verb, 'act_1', '--no-wait']);
+    expect(result.code).toBe(5);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'needs_human', url: studio.url + '/approvals?action=act_1',
+      expires_at: expect.any(String), resume: expect.stringContaining('osuite approvals') });
+    const missing = await run(['approvals', verb, 'act_missing', '--json']);
+    expect(missing.stdout).toBe('');
+    expect([0, 5]).not.toContain(missing.code);
+    expect(JSON.parse(missing.stderr).error.retryable).toBe(false);
+  }
+  expect(studio.requests).toHaveLength(4);
+  expect(studio.requests.every(r => r.method === 'GET')).toBe(true);
+});
+
+it('reads a denial as the outcome that was asked for', async () => {
+  const verdict = (state, decision) => ({ approval: { state, expires_at: null }, business: { decision } });
+  studio.approvalPolls = [verdict('denied', 'deny'), verdict('approved', 'allow'), verdict('denied', 'deny')];
+  const denied = await run(['approvals', 'deny', 'act_1', '--json']);
+  expect([denied.code, JSON.parse(denied.stdout)]).toEqual([0, { action_id: 'act_1', status: 'denied', decision: 'deny' }]);
+  const allowed = await run(['approvals', 'deny', 'act_1', '--json']);
+  expect([allowed.code, JSON.parse(allowed.stderr).error.code]).toEqual([1, 'APPROVAL_APPROVED']);
+  const refused = await run(['approvals', 'approve', 'act_1', '--json']);
+  expect([refused.code, JSON.parse(refused.stderr).error.code]).toEqual([1, 'APPROVAL_DENIED']);
+});
+
+it('prints the fields to act on, names the rest and says which rule stopped an action', async () => {
+  const snapshot = { effective_rule_metadata: [
+    { rule_id: 'pol_1', rule_name: 'High risk', outcome_action: 'require_approval', source: 'policy' },
+    { rule_id: 'pol_2', rule_name: 'No deletes', outcome_action: 'block', source: 'policy' },
+    { rule_id: 'builtin:x', rule_name: 'Trust', outcome_action: 'require_approval', source: 'builtin' }] };
+  studio.actions = [{ action_id: 'act_1', agent_id: 'bot', declared_goal: 'Drop a table', status: 'blocked', reversible: 0,
+    output_summary: null, policy_snapshot: snapshot, proof_bundle: { blob: 'x'.repeat(5000) } }];
+  const show = await run(['decisions', 'show', 'act_1', '--json']);
+  const brief = JSON.parse(show.stdout);
+  expect(brief).toMatchObject({ id: 'act_1', verdict: 'blocked', agent: 'bot', summary: 'Drop a table',
+    rules: [{ id: 'pol_2', name: 'No deletes', effect: 'block', built_in: false }, { id: 'pol_1' }, { id: 'builtin:x', built_in: true }],
+    omitted: { full: 'osuite decisions show act_1 --full --json' } });
+  expect(brief.omitted.fields).toEqual(expect.arrayContaining(['policy_snapshot', 'proof_bundle']));
+  expect(brief).not.toHaveProperty('proof_bundle');
+  expect(show.stdout.length).toBeLessThan(1500);
+  // The printed command, a selected field and the text form all lead to the same record.
+  expect(JSON.parse((await run(brief.omitted.full.split(' ').slice(1))).stdout).proof_bundle.blob).toHaveLength(5000);
+  expect(JSON.parse((await run(['decisions', 'show', 'act_1', '--json=policy_snapshot'])).stdout)).toEqual({ policy_snapshot: snapshot });
+  const text = (await run(['decisions', 'show', 'act_1'])).stdout;
+  expect(text).toContain('Stopped by  No deletes (pol_2)');
+  expect(text).toContain('Asked for a review  High risk (pol_1) · Trust (built in)');
+  expect(text.split('\n').length).toBeLessThan(12);
+  const list = JSON.parse((await run(['decisions', 'list', '--json'])).stdout);
+  expect(list.items[0]).toMatchObject({ id: 'act_1', agent: 'bot', summary: 'Drop a table' });
+  expect(list.items[0]).not.toHaveProperty('proof_bundle');
+  expect(list.omitted.fields).toContain('proof_bundle');
+  // The next page keeps the choice made for this one.
+  studio.actions = [...studio.actions, { ...studio.actions[0], action_id: 'act_2' }];
+  expect(JSON.parse((await run(['decisions', 'list', '--limit', '1', '--full', '--json'])).stdout).next)
+    .toBe('osuite decisions list --limit 1 --offset 1 --full --json');
+  expect(JSON.parse((await run(list.omitted.full.split(' ').slice(1))).stdout).items[0].proof_bundle.blob).toBeDefined();
+});
+
+it('marks long list values, keeps Unicode intact and accepts any field on an empty page', async () => {
+  studio.actions = [{ action_id: 'act_1', declared_goal: 'x' + '😀'.repeat(300) }];
+  const page = JSON.parse((await run(['decisions', 'list', '--json=summary'])).stdout);
+  expect(page.truncated).toEqual([{ index: 0, fields: ['summary'], full: 'osuite decisions show act_1 --full --json' }]);
+  expect(JSON.parse((await run(['decisions', 'list', '--json', '--full'])).stdout).items[0].summary).toHaveLength(601);
+  expect(page.items[0].summary).toBe('x' + '😀'.repeat(255) + '…');
+  const invalid = await run(['decisions', 'list', '--json=verdct']);
+  expect([invalid.code, invalid.stdout]).toEqual([2, '']);
+  expect(JSON.parse(invalid.stderr).error.available_fields).toContain('verdict');
+  // With no rows there is nothing to compare a field with, so a poll must not fail.
+  studio.actions = [];
+  const empty = await run(['approvals', 'list', '--json=action_id,tool_name']);
+  expect([empty.code, JSON.parse(empty.stdout)]).toEqual([0, { items: [], has_more: false, next: null }]);
 });

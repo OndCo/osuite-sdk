@@ -61,7 +61,7 @@ it('uses the device handoff and stores only account-scoped metadata outside the 
   await login();
   expect(studio.requests.map(r => r.path.split('/').at(-1))).toEqual(['start', 'poll', 'poll', 'poll']);
   expect((await run('decisions list')).code).toBe(2);
-  expect(JSON.parse((await run('workspace list --json')).stdout)).toEqual(studio.workspaces);
+  expect(JSON.parse((await run('workspace list --json')).stdout).items).toEqual(studio.workspaces);
   expect((await run('workspace use org_missing')).code).toBe(4);
   expect((await run('workspace use org_mock')).code).toBe(0);
   expect((await run('workspace show --workspace=org_other')).stdout).toContain('Other');
@@ -100,11 +100,19 @@ function expectStoreUntouched() {
 
 async function expectStartFailure(error, code = 1) {
   const cmd = 'auth login --no-browser --base-url ' + studio.url;
-  await expect(start()).rejects.toThrow(error.message);
+  await expect(start()).rejects.toThrow(error.code === 'NETWORK' ? 'fetch failed' : error.message);
   expect(await run(cmd)).toEqual({
     code, stdout: '', stderr: [error.message, error.hint, 'Next  ' + error.next.join(' · '), ''].join('\n'),
   });
-  expect(await run(cmd + ' --json')).toEqual({ code, stdout: '', stderr: JSON.stringify({ error }) + '\n' });
+  const result = await run(cmd + ' --json');
+  if (error.code === 'CLI_PERSONAL_AUTH_DISABLED') {
+    expect(result.code).toBe(5);
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: 'needs_human', reason: error.code, url: studio.url + '/settings' });
+  } else {
+    expect([result.code, result.stdout]).toEqual([code, '']);
+    expect(JSON.parse(result.stderr).error).toEqual({ ...error, retryable: error.code === 'NETWORK',
+      ...(error.code === 'NETWORK' && { retry_after_seconds: 2 }) });
+  }
   expectStoreUntouched();
 }
 
@@ -112,13 +120,21 @@ it.each([
   [404, '<html>Missing route</html>'], [404, { code: 'CLI_SESSION_REVOKED' }], [404, { code: 'AGENT_IDENTITY_REVOKED' }],
   [401, { error: 'Unauthorized' }], [403, { error: 'Forbidden' }], [403, { code: 'FORBIDDEN' }],
   [401, { code: 'CLI_UNKNOWN' }], [405, { code: 'ACCESS_DENIED' }],
-  [200, '<html>Sign in</html>'], [201, 'not JSON'], [502, 'Bad gateway'],
+  [200, '<html>Sign in</html>'], [201, 'not JSON'],
 ])('reports unavailable personal access for start HTTP %i with %j', async (status, body) => {
   studio.startResponse = res => typeof body === 'string'
     ? res.writeHead(status, { 'content-type': 'text/html' }).end(body)
     : res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
   await expectStartFailure(unavailable);
   expect(studio.requests.map(r => r.path)).toEqual(Array(3).fill('/api/cli/auth/start'));
+});
+
+it('does not discard retry guidance when a gateway returns plain text', async () => {
+  studio.startResponse = res => res.writeHead(502, { 'retry-after': '9' }).end('Bad gateway');
+  const failure = await run('auth login --base-url ' + studio.url + ' --json');
+  expect(failure.code).toBe(1);
+  expect(JSON.parse(failure.stderr).error).toMatchObject({ retryable: true, retry_after_seconds: 9 });
+  expectStoreUntouched();
 });
 
 it('preserves disabled access, recognised CLI refusals and connection failures before probing storage', async () => {
@@ -131,7 +147,7 @@ it('preserves disabled access, recognised CLI refusals and connection failures b
   studio.startResponse = res => res.writeHead(401).end(JSON.stringify({ code: 'CLI_SESSION_REVOKED' }));
   await expectStartFailure({
     code: 'CLI_SESSION_REVOKED', message: 'Studio revoked this personal session.',
-    hint: 'Sign in again with osuite auth login.', next: ['osuite auth login'],
+    hint: 'Stop and contact your administrator. Never retry under another identity.', next: ['osuite help identities'],
   }, 3);
   studio.startResponse = res => res.writeHead(403).end(JSON.stringify({ code: 'ACCESS_DENIED' }));
   await expectStartFailure({
@@ -140,8 +156,8 @@ it('preserves disabled access, recognised CLI refusals and connection failures b
   }, 4);
   await studio.close();
   await expectStartFailure({
-    code: 'NETWORK', message: 'fetch failed',
-    hint: 'Check the Studio URL and network connection.', next: ['osuite doctor'],
+    code: 'NETWORK', message: 'Could not reach Studio. Check the address and network connection.',
+    hint: 'Wait before repeating the read. Check the outcome before repeating a write.', next: ['osuite doctor'],
   });
 });
 
@@ -173,11 +189,19 @@ it('keeps signed-out personal commands away from the store and Studio', async ()
     'keys list', 'agents identities list', 'policies export-preapprovals list', 'approvals deny act_1', '-w org_mock decisions list']) {
     const result = await run(cmd + ' --json');
     expect(result.code, cmd).toBe(3);
-    expect(JSON.parse(result.stderr).error.code).toBe('NOT_SIGNED_IN');
+    expect(JSON.parse(result.stderr).error.code).toBe(cmd.startsWith('approvals deny') ? 'NOT_CONNECTED' : 'NOT_SIGNED_IN');
   }
   expect(studio.requests).toHaveLength(0);
   expect(shell.helpers).toBe(0);
   expect(fs.readdirSync(home)).toEqual(['project']);
+});
+
+it('denies directly for a signed-in person, also as JSON', async () => {
+  await select();
+  const count = studio.requests.length;
+  const result = await run('approvals deny act_1 --reason duplicate --json');
+  expect(result.code, result.stderr).toBe(0);
+  expect(studio.requests.slice(count)).toMatchObject([{ path: '/api/approvals/act_1', method: 'POST', body: { decision: 'deny' } }]);
 });
 
 it('leaves an interrupted refresh untouched and unusable until a new login succeeds', async () => {
@@ -198,16 +222,23 @@ it('leaves an interrupted refresh untouched and unusable until a new login succe
   expect((await run('auth status')).code).toBe(0);
 });
 
-it('abandons a valid start without showing or polling the code if the store is locked', async () => {
-  const cmd = 'auth login --no-browser --base-url ' + studio.url;
+it('checks the store before asking a person and reports a save that fails after approval', async () => {
   shell.locked = true;
-  const result = await run(cmd + ' --json');
+  const early = await run('auth login --base-url ' + studio.url + ' --json');
+  expect([early.code, early.stdout]).toEqual([3, '']);
+  expect(JSON.parse(early.stderr).error).toMatchObject({ code: 'SECURE_STORE_UNAVAILABLE', hint: expect.stringContaining('project credentials') });
+  expect(early.stderr).not.toContain('OS-K7QP2M');
+  studio.requests.length = 0;
+  shell.locked = false;
+  const start = await run('auth login --base-url ' + studio.url + ' --json');
+  expect(start.code).toBe(5);
+  shell.locked = true;
+  const result = await run(JSON.parse(start.stdout).resume.slice(7));
   expect(result.code).toBe(3);
   expect(result.stdout).toBe('');
-  expect(JSON.parse(result.stderr).error.hint).toContain('secret-tool');
-  expect(result.stderr).not.toContain('OS-K7QP2M');
-  expect(studio.requests.map(r => r.path)).toEqual(['/api/cli/auth/start']);
-  expect(shell.helpers).toBe(1);
+  expect(JSON.parse(result.stderr).error).toMatchObject({ code: 'SECURE_STORE_UNAVAILABLE', retryable: false });
+  expect(studio.requests.map(r => r.path)).toEqual(['/api/cli/auth/start', '/api/cli/auth/poll', '/api/cli/auth/logout']);
+  expect(shell.size()).toBe(0);
 });
 
 it('fails closed on invalid origins and rejected device codes', async () => {
@@ -219,7 +250,7 @@ it('fails closed on invalid origins and rejected device codes', async () => {
   expect(shell.helpers).toBe(0);
   studio.polls = ['deny', 'expired'];
   expect((await run(cmd)).stderr).toContain('ACCESS_DENIED');
-  expect((await run(cmd)).stderr).toContain('EXPIRED_TOKEN');
+  expect((await run(cmd)).stderr).toContain('sign-in code expired');
   expect(shell.size()).toBe(0);
 });
 
@@ -236,7 +267,7 @@ it('pins personal reads before loading project env, supports streams, and never 
       expect(r.code, cmd + ' ' + r.stderr).toBe(0);
     }
     expect(studio.requests.slice(start).every(r => r.personal && !r.project && r.org === 'org_other')).toBe(true);
-    expect(JSON.parse((await run('keys list --json')).stdout)).toEqual([{ id: 'k1', role: 'member' }]);
+    expect(JSON.parse((await run('keys list --json')).stdout).items).toEqual([{ id: 'k1', role: 'member' }]);
     expect((await run('logs tail --json', { stopAfter: 1 })).code).toBe(130);
     expect((await run('api actions -X POST')).code).toBe(2);
     expect((await run('api actions --base-url ' + other.url)).code).toBe(2);
@@ -340,17 +371,18 @@ it('sends precisely the five tightening payloads with a full posture and no proj
   expect(studio.requests.length).toBe(count);
 });
 
-it('only prints a review link when signed in, even with a locked store and a project key', async () => {
+it('refuses to guess a review link or downgrade to a project key with a locked store', async () => {
   await select();
   shell.locked = true;
   const helpers = shell.helpers;
   const count = studio.requests.length;
   for (const cmd of ['approvals approve act_1', 'approve act_1 -w org_other']) {
     const result = await run(cmd + ' --json', { env: projectEnv() });
-    expect(result.code, result.stderr).toBe(5);
-    expect(JSON.parse(result.stdout)).toEqual({ status: 'needs_human', review_url: studio.url + '/approvals?action=act_1' });
+    expect(result.code, result.stderr).toBe(3);
+    expect(result.stdout).toBe('');
+    expect(JSON.parse(result.stderr).error.code).toBe('SECURE_STORE_UNAVAILABLE');
   }
-  expect(shell.helpers).toBe(helpers);
+  expect(shell.helpers).toBe(helpers + 2);
   expect(studio.requests).toHaveLength(count);
 });
 
@@ -360,15 +392,16 @@ it('lets Studio decide loosenings, validates links, and re-reads conflicts witho
     agent_id: 'bot', credential_id: 'key_1', key_fingerprint: 'a'.repeat(64), expires_at: '2099-01-01T00:00:00Z' };
   for (const [cmd, method] of [['policies create --name Review --policy-type risk_threshold --rules {"threshold":52}', 'POST'],
     ['policies edit pol_1 --active 0', 'PATCH'], ['policies delete pol_1', 'DELETE'],
-    ['policies export-preapprovals add --body ' + JSON.stringify(scope), 'POST'], ['keys create', 'POST'],
+    ['policies export-preapprovals add --body ' + JSON.stringify(scope), 'POST'], ['keys create --role readonly', 'POST'],
     ['runtimes posture set codex observe', 'POST']]) {
     const r = await run(cmd + ' --json');
     expect(r.code, cmd + r.stderr).toBe(5);
-    expect(JSON.parse(r.stdout)).toEqual({ status: 'needs_human', studio_url: expect.stringContaining(studio.url + '/') });
+    expect(JSON.parse(r.stdout)).toMatchObject({ status: 'needs_human', studio_url: expect.stringContaining(studio.url + '/') });
     expect(studio.requests.at(-1).method).toBe(method);
   }
   studio.reviewLink = 'https://untrusted.example.test/';
-  const invalid = await run('keys create');
+  expect((await run('keys create')).stderr).toContain('Choose a key role');
+  const invalid = await run('keys create --role readonly');
   expect(invalid.code).toBe(1);
   expect(invalid.stdout + invalid.stderr).not.toContain('untrusted');
   studio.race = true;
@@ -411,12 +444,12 @@ it('clears a revoked family or reused refresh and preserves project revocation i
   studio.revoked = true;
   const r = await run('decisions list --json', { env: projectEnv() });
   expect(r.code).toBe(3);
-  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'CLI_SESSION_REVOKED', next: ['osuite auth login'] });
+  expect(JSON.parse(r.stderr).error).toMatchObject({ code: 'CLI_SESSION_REVOKED', next: ['osuite help identities'] });
   expect(studio.requests.at(-1).personal).toBe(true);
   expect(shell.size()).toBe(0);
   await login();
   studio.expired = studio.reuse = true;
-  expect((await run('workspace list')).stderr).toContain('osuite auth login');
+  expect((await run('workspace list')).stderr).toContain('Never retry under another identity');
   expect(shell.size()).toBe(0);
 });
 
@@ -475,4 +508,26 @@ it('classifies bodyless HEAD failures using the same session and redacts unexpec
   expect(JSON.parse(result.stderr).error.code).toBe('CLI_SESSION_REVOKED');
   expect(shell.size()).toBe(0);
   expect(studio.requests.some(r => r.project)).toBe(false);
+});
+
+it('resumes one saved personal sign-in without opening a browser or starting another request', async () => {
+  studio.polls = ['pending'];
+  const start = await run('auth login --no-wait', { tty: true, env: projectEnv() });
+  expect(start.code).toBe(5);
+  const info = JSON.parse(start.stdout);
+  expect(info).toMatchObject({ status: 'needs_human', code: 'OS-K7QP2M', url: studio.url + '/cli/login#code=OS-K7QP2M' });
+  expect(shell.opened).toEqual([]);
+  // The store was tried and left empty before the person was asked.
+  expect([shell.helpers, shell.size()]).toEqual([3, 0]);
+  const journal = fs.readdirSync(home, { recursive: true }).find(p => path.basename(p).startsWith('pending-'));
+  expect(fs.statSync(path.join(home, journal)).mode & 0o777).toBe(0o600);
+  const again = await run(info.resume.slice(7));
+  expect(again.code).toBe(5);
+  expect(JSON.parse(again.stdout)).toEqual(info);
+  const done = await run(info.resume.slice(7) + ' --wait 5');
+  expect(done.code, done.stderr).toBe(0);
+  expect(JSON.parse(done.stdout).status).toBe('signed_in');
+  expect(studio.requests.map(item => item.path.split('/').at(-1))).toEqual(['start', 'poll', 'poll']);
+  expect(fs.existsSync(path.join(home, journal))).toBe(false);
+  expect(shell.size()).toBe(1);
 });

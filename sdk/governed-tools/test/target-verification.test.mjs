@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 import { targetConnectors } from '../../governed-tools.mjs';
 import { targetFixture } from './target-verification.fixture.mjs';
 
@@ -63,9 +62,11 @@ for (const connector of Object.keys(targetConnectors)) {
 }
 
 test('an empty page or premature absence is never final, even with a signature', async t => {
+  // The clock moves only when the test says so, however slow the machine is.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { read, change, tools, run } = await prepare(t, 'vendor_master', 'not_written', { visibilityMs: 250 });
   assert.equal((await read()).verification.state, 'waiting_visibility');
-  await delay(255);
+  t.mock.timers.tick(255);
   change.adjust = result => { delete result.receipt; };
   assert.equal((await read()).outcome, 'unknown');
   assert.equal((await tools.listUnresolved())[0].manual, true);

@@ -1,6 +1,78 @@
 import { globals, paths, children, closest, resolvePath } from './registry.mjs';
 import { usage } from './errors.mjs';
 
+export const agentGuide = {
+  identity: [
+    'Run osuite status --json and check project.agent_id, project.identity, workspace and personal.',
+    'Use osuite login --json for this project or osuite connect sdk --json for a signed SDK connection.',
+    'For project reads, set OSUITE_BASE_URL, OSUITE_API_KEY and OSUITE_AGENT_ID in the environment.',
+    'For personal work, run osuite auth login --json, then osuite workspace list --json.',
+    'Select a membership with osuite workspace use ID or pass -w ID to one command.',
+    'Reads prefer the signed-in person. Project login, hooks and SDK calls use project credentials.',
+  ],
+  read_only: [
+    'Run osuite approvals list --json id,agent,summary,review_url and tell the owner what needs review.',
+    'Use osuite decisions list --status blocked --json id,agent,summary to find a blocked action.',
+    'Run osuite decisions explain ID --json to learn the reason. Its rules name what stopped the action or asked for a review.',
+    'Run osuite decisions list --agent ID --since 1d --json id,verdict,summary to inspect recent activity.',
+    'Run osuite runtimes list --json id,health_status and osuite coverage check --json to find gaps.',
+    'Use osuite agents list --json and osuite policies list --json to inspect the workspace.',
+  ],
+  receipts: [
+    'A download with osuite receipts get ID -o receipt.json counts against quota.',
+    'Verify a basic receipt offline with osuite receipts verify --file receipt.json --digest TRUSTED_DIGEST --json.',
+    'Obtain the digest independently. For an offline example on Node 24, run osuite receipts sample --out samples.',
+    'Then run osuite receipts verify --file samples/valid.json --keys samples/trust.json --json.',
+  ],
+  human_review: [
+    'Use osuite approvals approve ID --json to check an action and get a link for the reviewer.',
+    'Policy changes, new keys and weaker runtime settings need personal access and confirmation in Studio.',
+    `Propose a rule with osuite policies create --name Review --policy-type risk_threshold --rules '{"threshold":70}' --json.`,
+    'Request a key with osuite keys create --label reporting --role member --json.',
+    'Denial, revocation and tighter runtime settings take effect at once when a person is signed in.',
+    'On needs_human, privately send action, url, code if present and expires_at to the authorized reviewer.',
+    'Stop and save resume. Run it unchanged in the same home and project after review.',
+    'A resume checks once. Append --wait 20 to wait up to 20 seconds. Use --no-wait to get JSON immediately.',
+    'If a code expires, follow the error next command. Keep recovery files private and intact.',
+  ],
+  output: [
+    'Read one JSON document on stdout and error details on stderr. Streams emit one JSON object per line.',
+    'Select fields with --json id,verdict. Lists return items, has_more and next.',
+    'Run next unchanged while has_more is true. Use --limit 20 --offset 20 on decisions and approvals.',
+    'For long values, run the full command in each truncated entry. Its index starts at zero.',
+    'Decisions and approvals print the main fields. omitted names the others and the command that prints them.',
+  ],
+  exit_codes: {
+    0: 'Use the result. Check the outcome before acting.',
+    1: 'Inspect the error. Retry a read only if retryable is true and wait retry_after_seconds first.',
+    2: 'Correct the input using the suggestion or osuite help COMMAND.',
+    3: 'Check the connection or personal login. Stop if credentials were revoked.',
+    4: 'Stop and ask the administrator about access or revocation.',
+    5: 'Send the private handoff to a person and wait for review before resuming.',
+    6: 'Stop. Inspect the blocking policy and propose a permitted change.',
+    130: 'Waiting stopped. Use the saved resume command to check the original request.',
+  },
+  receipt_verification_exit_codes: {
+    0: 'Verification passed. Check the outcome separately.',
+    1: 'Reject the invalid signature.',
+    2: 'Check the receipt, file path and command arguments.',
+    3: 'Stop. The digest does not match.',
+    4: 'Obtain a trusted issuer key independently.',
+    5: 'Request the missing evidence from its issuer.',
+    6: 'The outcome is unknown. Check it before taking further action.',
+    7: 'Use a verifier that supports the signing algorithm.',
+  },
+  safety: [
+    'Codex preserves host exit codes.',
+    'Never approve for a human, switch identities after revocation, bypass a block or share secrets.',
+    'Never repeat a write with an unknown outcome. Check the original action and the resource first.',
+  ],
+};
+const guide = Object.entries(agentGuide).flatMap(([section, lines]) => [
+  section.replaceAll('_', ' ').toUpperCase(),
+  ...(Array.isArray(lines) ? lines : Object.entries(lines).map(([code, text]) => code + '  ' + text)),
+]);
+
 export const topics = {
   identities: `OSuite identities
 Use osuite auth login, then osuite workspace list and osuite workspace use ID.
@@ -9,16 +81,10 @@ Reads, including decisions explain and connected policies preview-amount, prefer
 Admin reads, denial, revocation, posture changes and confirmations require it.
 Review each proposal in the same Studio account and workspace. Confirm with your passkey.
 ids build, ids check, doctor --imports and policies preview-amount --local work offline without credentials.
-approvals approve never votes. In a connected terminal it reads approval status. Use --no-wait for just the link.
+approvals approve never votes. In a connected terminal it reads approval status. Use --no-wait to check the action and return its link.
 Project login, connect, test, hooks, the SDK and MCP use only project credentials.
 A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
-  agents: `OSuite for agents
-Use osuite status --json, then osuite decisions list --json.
-Project credentials identify a runtime. Agents cannot approve their own actions.
-Use --no-wait for proposals and approvals. Give the link to the person and stop at exit 5.
-Never retry a revoked identity.
-Data goes to stdout. Messages and errors go to stderr. Use --no-input for unattended work.
-See osuite help json and osuite help exit-codes.`,
+  agents: ['OSuite for agents', ...guide].join('\n'),
   'exit-codes': `OSuite exit codes
 0  Success
 1  Error, failed diagnosis, denied approval or unsuccessful confirmation
@@ -32,12 +98,15 @@ Offline receipt verification retains its format-specific codes (0–7). Codex ex
   json: `OSuite JSON
 --json writes one document to stdout. Streams use NDJSON, one document per line.
 --json id,verdict selects top-level fields per item. Use --json=field to avoid positional ambiguity.
-Errors on stderr have the shape {"error":{"code":"USAGE","message":"…","hint":"…","next":["osuite help"]}}.
+Errors include retryable and may include retry_after_seconds. An example is {"error":{"code":"USAGE","message":"…","hint":"…","next":["osuite help"],"retryable":false}}.
 ID validation errors can include error.path. Successful ID commands return {"ok":true,"operationId":"…"}.
 doctor --imports reports ok and checks on stdout, with a diagnostic on stderr if a check fails.
 decisions explain reports source, approval and execution separately. A fallback action read has source "local".
 policies preview-amount returns the Studio preview or a local mapping report with --local.
-Without a terminal or with --no-wait or --no-input, proposals exit 5 with
+Read items, has_more and next on list results. Truncated entries include a full command.
+omitted names the fields left out of a decision or approval. Select one with --json name or add --full.
+The needs_human result includes action, url, expires_at, resume and any public code.
+Proposals exit 5 with --json or --no-wait and also include these compatibility fields
 {"status":"needs_human","confirmation_id":"…","confirm_url":"…","expires_in":600,"summary":"…"}.
 With confirmations disabled, the Studio handoff uses studio_url and exits 5.
 When not waiting, approvals approve returns {"status":"needs_human","review_url":"…"} and exits 5.
@@ -109,7 +178,7 @@ export function parse(argv) {
       if (value !== undefined && !/^[\w.-]+(,[\w.-]+)*$/.test(value)) throw usage('Use --json or --json field,field.');
       value ??= true;
     } else if (type === 'boolean') {
-      if (value !== undefined && !['true', 'false'].includes(value)) throw usage(`Invalid boolean for ${key}.`);
+      if (value !== undefined && !['true', 'false'].includes(value)) choice(key, value, ['true', 'false']);
       value = negated ? false : value !== 'false';
     } else {
       if (value === undefined && next && !next.startsWith('-')) value = tokens[++i];
@@ -137,5 +206,34 @@ export function parse(argv) {
   if (entry?.handler === 'codex' && opts.json && !raw.includes('--json')) {
     raw.splice(Number(['--strict', '--osuite-observe'].includes(raw[0])), 0, '--json');
   }
+  if (!help && entry) validateChoices(entry, args);
   return { command, entry, opts, args, sub, raw, help, topic };
+}
+
+export const policyTypes = ['risk_threshold', 'amount_threshold', 'require_approval', 'block_action_type', 'rate_limit',
+  'webhook_check', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
+
+export function choice(label, input, values) {
+  if (input === undefined || values.includes(input)) return;
+  throw usage(`Invalid ${label}. Did you mean "${closest(String(input), values)}"? Choose from ${values.join(', ')}.`);
+}
+
+function validateChoices(entry, args) {
+  const enums = {
+    status: ['pending_approval', 'pending', 'running', 'completed', 'failed', 'blocked', 'denied', 'expired', 'cancelled', 'approved'],
+    role: ['member', 'readonly', 'admin'], 'policy-type': policyTypes,
+    enabled: ['true', 'false'], mode: ['off', 'shadow', 'advisory', 'enforced'],
+    'account-model': ['customer_managed', 'osuite_managed', 'self_hosted'],
+    kind: ['effect', 'record'], sandbox: ['read-only', 'workspace-write'],
+    'on-guard-unavailable': ['block', 'allow'],
+    runtime: entry.handler === 'doctor' ? ['sdk', 'mcp'] : ['auto', 'codex', 'cursor', 'claude', 'sdk', 'mcp'],
+    // Receipt commands check --format and --signature themselves: a mistake there is one fixed JSON result on stdout.
+    ...(entry.handler === 'logs' && { format: ['csv', 'json'] }),
+  };
+  for (const [name, values] of Object.entries(enums)) choice('--' + name, args[name], values);
+  choice('--accountModel', args.accountModel, enums['account-model']);
+  if (args.runtimes) for (const name of args.runtimes.split(',')) choice('--runtimes', name, ['claude', 'codex', 'sdk']);
+  if (args.method) choice('--method', args.method.toUpperCase(), ['GET', 'HEAD']);
+  if (entry.path === 'runtimes posture set') choice('mode', args._[1], ['observe', 'enforce', 'strict']);
+  if (entry.handler !== 'mcp-proxy' && Number(args.wait) > 2147483) throw usage('Use at most 2147483 seconds for --wait.');
 }

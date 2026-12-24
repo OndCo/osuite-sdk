@@ -58,6 +58,23 @@ export interface OSuiteOptions {
   requestTimeoutMs?: number;
 }
 
+export interface OSuiteError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly retryAfterSeconds?: number;
+  readonly reviewUrl?: string;
+  readonly status?: number;
+}
+
+export interface ApprovalWaitOptions {
+  /** Maximum wait in milliseconds, including active requests. */
+  timeout?: number;
+  interval?: number;
+  print?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface InputSummaryError extends OSuiteError {}
 export class InputSummaryError extends TypeError {
   constructor(reason: string);
   readonly code: 'INVALID_INPUT_SUMMARY';
@@ -65,17 +82,20 @@ export class InputSummaryError extends TypeError {
   readonly limit: 4000;
 }
 
+export interface StudioActionIdError extends OSuiteError {}
 export class StudioActionIdError extends Error {
   constructor(phase: 'create' | 'readback', options?: { cause?: unknown });
   readonly code: 'STUDIO_ACTION_ID_UNCONFIRMED';
   readonly phase: 'create' | 'readback';
 }
 
+export interface GuardBlockedError extends OSuiteError {}
 export class GuardBlockedError extends Error {
   constructor(decision: { reason?: string; [field: string]: unknown });
   decision: { reason?: string; [field: string]: unknown };
 }
 
+export interface ApprovalDeniedError extends OSuiteError {}
 export class ApprovalDeniedError extends Error {
   constructor(message: string, decision: string);
   decision: string;
@@ -112,14 +132,14 @@ type AsyncMethods = Record<OtherAsyncMethod, (...args: any[]) => Promise<any>>;
 interface CoreClient extends AsyncMethods {
   createAction(action?: CreateActionInput): Promise<StudioActionResponse>;
   confirmActionId(created: StudioActionResponse): Promise<string>;
-  getAction(actionId: string): Promise<StudioActionResponse>;
+  getAction(actionId: string, options?: { signal?: AbortSignal }): Promise<StudioActionResponse>;
   getApprovalStatus(actionId: string): Promise<ApprovalStatus>;
   updateOutcome(actionId: string, outcome?: Fields): Promise<StudioActionResponse>;
   guard(context?: Fields): Promise<any>;
   getActions(filters?: Fields): Promise<any>;
   getPendingApprovals(limit?: number, offset?: number): Promise<any>;
   approveAction(actionId: string, decision: string, reasoning?: string | null): Promise<any>;
-  waitForApproval(actionId: string, options?: { timeout?: number; interval?: number; print?: boolean }): Promise<StudioAction>;
+  waitForApproval(actionId: string, options?: ApprovalWaitOptions): Promise<StudioAction>;
 }
 
 export interface OSuiteClient extends CoreClient {

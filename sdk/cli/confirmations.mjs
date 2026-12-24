@@ -1,3 +1,5 @@
+import { pending } from './workspace.mjs';
+import { handoff, scoped, waitMs } from './handoff.mjs';
 import { http } from './api.mjs';
 import { redactTokens, usage } from './errors.mjs';
 
@@ -11,7 +13,7 @@ const outcomeError = (code, message, next) => Object.assign(new Error(code + '  
 });
 
 export function shouldWait(args, opts) {
-  return process.stdin.isTTY && process.stdout.isTTY && !args['no-wait'] && !opts['no-input'];
+  return !opts.json && process.stdin.isTTY && process.stdout.isTTY && !args['no-wait'] && !opts['no-input'];
 }
 
 // Compare the entire wire string. URL parsing alone normalizes aliases such
@@ -56,16 +58,17 @@ function retryDelay(header) {
 
 // Only GETs are retried. A server deadline may shorten the original wait,
 // never extend it. Retry-After is a lower bound even above the backoff cap.
-async function poll(client, path, inspect, expired, { deadline = Infinity, retryAfter } = {}) {
+async function poll(client, path, inspect, expired, { deadline = Infinity, retryAfter, maxWait = Infinity, onTimeout } = {}) {
   let interval = 2000;
   let delay = deadline === Infinity ? 0 : Math.max(interval, retryDelay(retryAfter));
-  while (Date.now() < deadline) {
+  const limit = maxWait === 0 && deadline === Infinity ? Infinity : Date.now() + maxWait;
+  while (Date.now() < Math.min(deadline, limit)) {
     // A timer can fire early. Honor both the next poll time and the expiry.
-    const wakeAt = Math.min(deadline, Date.now() + delay);
+    const wakeAt = Math.min(limit, deadline, Date.now() + delay);
     for (let wait = wakeAt - Date.now(); wait > 0; wait = wakeAt - Date.now()) {
       await new Promise(resolve => setTimeout(resolve, wait));
     }
-    const remaining = deadline - Date.now();
+    const remaining = Math.min(limit, deadline) - Date.now();
     if (remaining <= 0) break;
     let result;
     try {
@@ -75,8 +78,9 @@ async function poll(client, path, inspect, expired, { deadline = Infinity, retry
       result = inspect(data);
       retryAfter = response.headers.get('retry-after');
     } catch (error) {
-      if (error.name === 'TimeoutError' && Date.now() >= deadline) break;
       if (error instanceof SyntaxError) throw new Error('Studio returned invalid status data.');
+      if (maxWait === 0) throw error;
+      if (error.name === 'TimeoutError' && Date.now() >= Math.min(limit, deadline)) break;
       if (error.status !== 429 && !(error.status === 503 && error.retryAfter && !error.handoff)) throw error;
       retryAfter = error.retryAfter;
     }
@@ -86,18 +90,22 @@ async function poll(client, path, inspect, expired, { deadline = Infinity, retry
       if (!Number.isFinite(end)) throw invalid();
       deadline = Math.min(deadline, end);
     }
+    if (maxWait === 0) break;
     if (delay) interval = Math.min(interval * 2, 10000);
     delay = Math.max(interval, retryDelay(retryAfter));
     if (Math.min(delay, deadline - Date.now()) > 2 ** 31 - 1) throw new Error('Studio requested an invalid retry interval.');
   }
+  if (onTimeout && Date.now() < deadline) return onTimeout();
   throw expired();
 }
 
 export async function waitForConfirmation(client, id, io, onWait, options) {
   onWait(`osuite confirmations wait ${id} -w ${client.workspace}`);
   const failed = code => outcomeError(code, 'Confirmation ' + id + ' did not complete.', 'osuite confirmations show ' + id);
+  let latest;
+  const key = confirmationKey(client, id);
   const row = await poll(client, root + '/' + id, data => {
-    const current = record(data, id);
+    const current = latest = record(data, id);
     if (['pending', 'executing'].includes(current.state)) {
       if (!current.expires_at) throw invalid();
       return { expires: current.expires_at };
@@ -105,25 +113,43 @@ export async function waitForConfirmation(client, id, io, onWait, options) {
     if (current.state === 'done') return { done: current };
     if (current.state === 'failed') throw failed(current.result?.code || 'CONFIRMATION_FAILED');
     throw failed('CONFIRMATION_' + current.state.toUpperCase());
-  }, () => failed('CONFIRMATION_EXPIRED'), options);
+  }, () => failed('CONFIRMATION_EXPIRED'), { ...options, onTimeout() {
+    const saved = pending(key);
+    if (!saved) throw outcomeError('CONFIRMATION_LINK_UNAVAILABLE',
+      'Use the original private confirmation link. Studio cannot issue it again.', confirmationResume(client, id));
+    const info = proposal(client.baseUrl, saved);
+    if (info.confirmation_id !== id) throw invalid();
+    return handoff('Review the proposed change in Studio.', info.confirm_url,
+      confirmationResume(client, id), latest?.expires_at ?? saved.expires_at, info);
+  } });
+  if (row.status === 'needs_human') return io.handoff(row);
+  if (client.baseUrl) pending(key, null);
   const resource_id = row.result?.resource_id;
   io.data({ status: 'done', confirmation_id: id, resource_id }, 'Confirmed  ' + (resource_id || id));
 }
 
+const confirmationKey = (client, id) => [client.baseUrl, client.userId, client.workspace, id].join('/');
+const confirmationResume = (client, id) => scoped({ workspace: client.workspace, 'base-url': client.baseUrl },
+  'confirmations', 'wait', id);
+
 export async function handleProposal(client, error, { entry, args, opts, onWait, openBrowser }, io) {
-  const info = proposal(client.baseUrl, error.confirmation);
+  const fields = proposal(client.baseUrl, error.confirmation);
+  const deadline = Date.now() + fields.expires_in * 1000;
+  const info = handoff('Review the proposed change in Studio.', fields.confirm_url,
+    confirmationResume(client, fields.confirmation_id), deadline, fields);
+  // The status endpoint does not return the private fragment a second time.
+  // A read-only home must not cost the person the only copy of the link.
+  try { pending(confirmationKey(client, fields.confirmation_id), info); }
+  catch { process.stderr.write('Could not save this link locally. Keep it until the review is done.\n'); }
   if (entry.path === 'keys create') process.stderr.write('The key secret is shown once in the confirming browser only.\n');
-  if (!shouldWait(args, opts)) {
-    process.exitCode = 5;
-    return io.handoff(info);
-  }
-  const deadline = Date.now() + info.expires_in * 1000;
-  process.stderr.write(redactTokens(clean(info.summary) + '\nOpen  ' + info.confirm_url + '\nWaiting for confirmation with your passkey…\n'));
+  if (!shouldWait(args, opts)) return io.handoff(info);
+
+  process.stderr.write(redactTokens(clean(info.summary) + '\nOpen  ' + info.confirm_url + '\nResume with ' + info.resume + '\nWaiting for confirmation with your passkey…\n'));
   openBrowser(info.confirm_url);
-  return waitForConfirmation(client, info.confirmation_id, io, onWait, { deadline, retryAfter: error.retryAfter });
+  return waitForConfirmation(client, info.confirmation_id, io, onWait, { deadline, retryAfter: error.retryAfter, maxWait: waitMs(args, Infinity) });
 }
 
-export async function confirmations(client, op, id, io, onWait) {
+export async function confirmations(client, op, id, io, onWait, args, opts) {
   if (op === 'list') {
     const data = await client._request(root);
     const rows = data?.confirmations ?? data;
@@ -131,23 +157,40 @@ export async function confirmations(client, op, id, io, onWait) {
     return io.data(rows.map(row => record(row)));
   }
   if (!validId(id)) throw usage('Use a confirmation ID from osuite confirmations list.');
-  if (op === 'wait') return waitForConfirmation(client, id, io, onWait);
+  if (op === 'wait') return waitForConfirmation(client, id, io, onWait, { maxWait: waitMs(args, opts.json ? 0 : Infinity) });
   const data = await client._request(root + '/' + id, op === 'cancel' ? 'DELETE' : 'GET');
   const row = record(op === 'cancel' ? { id, ...data } : data, id);
   if (op === 'cancel' && row.state !== 'cancelled') throw invalid();
+  if (op === 'cancel') pending(confirmationKey(client, id), null);
   return io.data(row);
 }
 
-export async function waitForApproval(client, id, io) {
+export async function waitForApproval(client, id, io, args, opts, deny) {
+  const url = client.baseUrl + '/approvals?action=' + encodeURIComponent(id);
+  const resume = scoped({ ...opts, workspace: client.workspace, 'base-url': client.baseUrl }, 'approvals', deny ? 'deny' : 'approve', id);
+  let info;
+  const maxWait = waitMs(args, shouldWait(args, opts) ? Infinity : 0);
   const failed = state => outcomeError('APPROVAL_' + state.toUpperCase(), 'Review ' + state + '.', 'osuite approvals list');
-  await poll(client, '/api/actions/' + encodeURIComponent(id) + '/approval-status', data => {
+  const result = await poll(client, '/api/actions/' + encodeURIComponent(id) + '/approval-status', data => {
     if (data?.action_id !== id) throw new Error('Studio returned a different approval.');
     const state = data.approval?.state;
-    if (['expired', 'denied', 'cancelled'].includes(state)) throw failed(state);
-    if (data.business?.decision === 'deny') throw failed('denied');
-    if (state === 'approved' && data.business?.decision === 'allow') return { done: true };
-    if (!['pending', 'open'].includes(state)) throw new Error('Studio returned an unknown approval status.');
+    const denied = state === 'denied' || data.business?.decision === 'deny';
+    if (denied && deny) return { done: 'deny' };
+    if (denied) throw failed('denied');
+    if (['expired', 'cancelled'].includes(state)) throw failed(state);
+    if (state === 'approved' && data.business?.decision === 'allow') {
+      if (deny) throw failed('approved');
+      return { done: 'allow' };
+    }
+    if (!['pending', 'open'].includes(state)) throw failed(state === 'not_required' ? 'not_required' : 'unknown');
+    if (!info && !opts.json) process.stderr.write('Open  ' + url + '\nResume with ' + resume + '\n');
+    info = handoff(deny ? 'Review the request for denial in Studio.' : 'Review this action and decide in Studio.',
+      url, resume, data.approval.expires_at, { review_url: url });
     return { expires: data.approval.expires_at };
-  }, () => failed('expired'));
-  io.data({ action_id: id, decision: 'allow' }, 'Approved  ' + id);
+  }, () => failed('expired'), { maxWait, onTimeout() {
+    if (!info) throw failed('unavailable');
+    return info;
+  } });
+  if (result.status === 'needs_human') return io.handoff(result);
+  io.data({ action_id: id, status: result === 'deny' ? 'denied' : 'approved', decision: result }, (deny ? 'Denied  ' : 'Approved  ') + id);
 }

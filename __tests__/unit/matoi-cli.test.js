@@ -247,7 +247,8 @@ it('ordinary doctor does not fail an otherwise healthy old SDK for missing stric
   const result = await run(root, ['doctor']);
   expect(result.code).toBe(0);
   expect(result.stdout).toContain('Your OSuite CLI is ready.');
-  expect(result.stdout).toContain('Matoi Controlled Transfers');
+  expect(result.stdout).toContain('Controlled transfers  not set up');
+  expect(result.stdout).not.toContain('INVALID_CONFIGURATION');
   expect(f.requests).toMatchObject([{ method: 'GET', url: '/api/health' }]);
   expect(f.requests).toHaveLength(1);
 });
@@ -359,7 +360,8 @@ it('malformed strict option spellings cannot fall back to ordinary doctor or dot
   write(root, '.env', Object.entries(envFor(f.baseUrl)).map(([key, value]) => `${key}=${value}`).join('\n'));
   for (const flags of [['--controlled-transfers=false'], ['--controlled-transfers', 'false'], ['--require-controlled-transfers', '--runtime', 'codex']]) {
     const result = await run(root, ['doctor', ...flags]);
-    expect(result.code).toBe(1);
+    // An unknown runtime is a usage error, the others fail the strict check.
+    expect(result.code).toBe(flags.includes('codex') ? 2 : 1);
     expect(result.stdout).toBe('');
     noSecrets(result);
   }

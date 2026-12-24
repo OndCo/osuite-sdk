@@ -65,7 +65,7 @@ async function withTerminal(run) {
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', value => { output += redact(String(value)); });
     const exit = new Promise(resolve => child.once('close', code => resolve({ code, output })));
-    const waiting = new Promise(resolve => child.stderr.on('data', value => { if (String(value).includes('Ctrl+C to pause')) resolve(); }));
+    const waiting = new Promise(resolve => child.stderr.on('data', () => { if (/Resume with osuite login .*--resume /.test(output)) resolve(); }));
     return { child, exit, waiting };
   }
   const login = (...args) => launch('login', '--base-url', baseUrl, '--no-browser', ...args);

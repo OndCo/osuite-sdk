@@ -1,8 +1,21 @@
-# OSuite SDK (v2.14.0)
+# osuite
 
-**Governed action SDK for AI agents.**
+An AI agent asks before it acts. You approve one exact action, it runs once, and you get a receipt anyone can check offline.
 
-The OSuite SDK helps teams route approvals, record governed decisions, and produce replayable evidence for AI agent activity.
+This package holds the OSuite SDK, the command line and the hooks for Claude Code, Codex and Cursor. It has no runtime dependencies. [OSuite Studio](https://studio.osuite.ai), where people set the rules and approve, is a separate service.
+
+Run this in your project:
+
+```bash
+npx osuite@latest connect claude
+npx osuite@latest doctor
+```
+
+Use `codex`, `cursor`, `sdk` or `mcp` in place of `claude`. Your browser opens once so you can approve the connection. `doctor` then says whether everything is in place.
+
+- To put OSuite in front of an MCP server you already use, see [Review calls to an existing MCP server](#review-calls-to-an-existing-mcp-server).
+- To let an agent run the command line by itself, see [Working without a terminal](#working-without-a-terminal).
+- Moving from 2.x? Some JSON output changed. See [the release notes](RELEASE_NOTES.md).
 
 ## Quick Path For Coding Agents
 
@@ -44,7 +57,7 @@ The opt-in Node 24 `osuite/governed-tools` entry preserves native tool calls
 and adds durable approval recovery. See [Native Tool Compatibility](GOVERNED_TOOLS.md).
 It was introduced in 2.11.0 and does not enable Hook or a gateway.
 
-Version 2.14.0 adds explicit [evidence-bound native recovery](GOVERNED_RECOVERY.md).
+It also supports [evidence-bound native recovery](GOVERNED_RECOVERY.md).
 With a trusted resource adapter installed before execution, applications can
 recover a settled uncertain call under fresh authorization and the original
 business ID. Ordinary calls still never automatically resend an uncertain
@@ -692,7 +705,14 @@ Messages sent through the context are automatically correlated with the action i
 
 ## Error Handling
 
-OSuite uses standard HTTP status codes and custom error classes:
+Node SDK errors carry a stable `code` and a boolean `retryable`. Check
+`retryAfterSeconds` for a delay and `reviewUrl` for a Studio handoff when
+available. Check the resource before repeating a write with an uncertain
+outcome. Use `waitForApproval(id, { signal, timeout: 20000, print: false })`
+to bound the wait in milliseconds. Cancellation stops the local request
+and leaves the review in Studio. The existing action return value is unchanged.
+
+OSuite uses standard HTTP status codes and custom error classes.
 
 - `GuardBlockedError` -- Thrown when `osuite.guard()` returns a `block` decision.
 - `ApprovalDeniedError` -- Thrown when an operator denies an action during `waitForApproval()`.
@@ -719,6 +739,30 @@ shell completions. See `osuite help identities`, `help agents`, `help json`,
 | Account | auth, workspace |
 | More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |
 
+### Working without a terminal
+
+Start with `osuite help agents --json` and `osuite status --json`. Project
+reads can use just `OSUITE_BASE_URL`, `OSUITE_API_KEY` and `OSUITE_AGENT_ID`.
+Use `--json` or `--no-wait` for a single handoff on stdout and exit 5.
+Send the authorized reviewer the action, URL, public code if present and
+expiry. Keep the private handoff and local recovery files out of logs.
+Run the returned `resume` command in the same home and project. It checks
+once by default. Append `--wait 20` for a bounded wait. Keep the original
+flags for local installation choices. Review hook changes before using
+`--yes`. Older servers without acknowledged enrollment require an upgrade
+for resumable connections.
+
+List JSON contains `items`, `has_more` and `next`. Apply selectors such as
+`--json id,agent,verdict` to the rows. Run `next` for the next page. A
+`truncated` entry gives the row index, field paths and a `full` command.
+Detail reads preserve the full text. Decisions and approvals print the
+main fields by default. `omitted` names the others and the command that
+prints them. Select one with `--json policy_snapshot` or add `--full`.
+`decisions explain ID --json` names the rules that stopped an action or
+asked for a review. JSON errors on stderr include
+`error.code`, `message`, `next`, `retryable` and a delay in
+`retry_after_seconds` for transient errors.
+
 ### Personal sign-in
 
 Use a Studio with personal CLI access enabled. Check the short code and the
@@ -735,8 +779,11 @@ osuite -w org_456 decisions list --since 1h --json id,verdict,agent,summary
 ```
 
 For another Studio, supply `--base-url https://studio.example.com` when
-signing in. The session stays bound to that exact origin. Project settings and
-`OSUITE_BASE_URL` cannot redirect it. `workspace use` saves a default per
+signing in. Otherwise the command uses the shell's `OSUITE_BASE_URL` or
+the default Studio. A saved session stays bound to its original origin.
+If personal CLI access is disabled, JSON reports the administrator step
+without a device code. A local review window indicates when to recheck a
+page for which Studio provides no expiry. `workspace use` saves a default per
 account and origin in your user configuration directory. `-w` or
 `--workspace` selects a workspace for one command. Choose explicitly when
 project credentials point to another workspace or their scope is unclear.
@@ -744,9 +791,11 @@ project credentials point to another workspace or their scope is unclear.
 The CLI stores the access and rotating refresh tokens together in macOS
 Keychain, Linux Secret Service (install `secret-tool`), or Windows Credential
 Manager through Windows PowerShell. Unlock the store first. If unavailable,
-personal sign-in exits 3. A lost refresh response or revoked session requires
-`osuite auth login`. Use `osuite auth logout` to revoke this session. Review
-other sessions in Studio at `/cli/sessions`.
+sign-in exits 3 before it asks anyone to approve. On a machine without a
+store, use project credentials from the environment. Stop and
+consult the administrator on revocation. Never switch identities to retry.
+Use `osuite auth logout` to revoke this session. Review other sessions in
+Studio at `/cli/sessions`.
 
 ### Governance
 
@@ -793,16 +842,12 @@ workspace or project connection. It exits 0 when allowed and 1 on denial
 or expiry. A vote still requires a reviewer in Studio. The CLI submits
 neither a vote nor a reason, and creates no proposal.
 
-Use `osuite approve act_123 --no-wait --json` to get just the link.
-Without a terminal, with `--no-input` or without a connection, the CLI also
-hands off and exits 5. JSON output includes
-`{"status":"needs_human","review_url":"…"}` even when selecting fields.
-Link-only mode uses `--base-url`, the project Studio URL or the default Studio,
-in that order. For a custom Studio without a project connection, pass its
-origin explicitly. Waiting with a personal session uses its login origin.
-If an API request returns `HUMAN_APPROVER_REQUIRED` or `PASSKEY_REQUIRED`,
-the CLI exits 5 and directs the reviewer to Studio. In JSON mode, stderr
-preserves the original error code.
+Use `osuite approve act_123 --no-wait --json` to check the action and get
+its review link. `approvals deny` records the denial when a person is signed
+in with `osuite auth login`. With only project credentials it checks the
+action and returns the link instead. An offline or missing action produces an
+error. A project credential stays on its configured origin. Human review
+errors retain the Studio error code on stderr.
 
 ### Confirming changes in Studio
 
@@ -841,7 +886,7 @@ in `Z`. Only the tenant ID is optional. Wildcards are forbidden.
 Instead of field flags, `--body` accepts a JSON object with the Studio field
 names `destination`, `tool_name`, `data_classification`, `agent_id`,
 `credential_id`, `key_fingerprint`, `destination_tenant_id` and `expires_at`.
-Key creation also accepts `--body`. Studio validates the request before
+Key creation needs a role and also accepts `--body`. Studio validates the request before
 creating a proposal. The body limit is 16 KiB.
 
 In a terminal, check the summary and open the link if the browser does not
@@ -850,11 +895,11 @@ in Studio with the same account and workspace and use your passkey to
 confirm. Each proposal expires after ten minutes. A new API key's secret
 appears once in the confirming browser. The CLI never prints or saves it.
 
-Without a terminal, with `--no-wait` or with `--no-input`, the CLI exits 5
+Without a terminal, with `--json`, `--no-wait` or `--no-input`, the CLI exits 5
 and writes a single JSON object to stdout even without `--json`.
 
 ```json
-{"status":"needs_human","confirmation_id":"clc_…","confirm_url":"https://studio.osuite.ai/cli/confirm#code=…","expires_in":600,"summary":"…"}
+{"status":"needs_human","action":"Review the proposed change in Studio.","url":"https://studio.osuite.ai/cli/confirm#code=…","expires_at":"2030-01-01T00:10:00.000Z","resume":"osuite confirmations wait clc_… -w org_123 --json","confirmation_id":"clc_…","confirm_url":"https://studio.osuite.ai/cli/confirm#code=…","expires_in":600,"summary":"…"}
 ```
 
 Keep the link private. Use the returned confirmation ID to check the
@@ -868,13 +913,13 @@ osuite confirmations wait "$ID" --json
 osuite confirmations cancel "$ID"
 ```
 
-An explicit `wait` works in scripts. Success exits 0 with the affected
+Use `confirmations wait ID --json --wait 30` to poll for up to 30 seconds in scripts. Success exits 0 with the affected
 resource ID when available. Decline, failure, expiry and cancellation exit
 1. On failure the CLI reports the route's error code. A malformed handoff
 exits 1 with `CONFIRMATION_LINK_INVALID`. When Studio returns
 `CLI_CONFIRMATIONS_DISABLED` or `HUMAN_IN_STUDIO_REQUIRED`, follow the
-Studio link to complete the change there. The CLI exits 5 with
-`{"status":"needs_human","studio_url":"…"}` in JSON mode.
+Studio link to complete the change there. The CLI exits 5 and includes
+`studio_url` alongside the standard handoff fields in JSON mode.
 
 ### Project connection
 
@@ -954,7 +999,7 @@ activate the separate native-tool execution wrapper.
 
 Onboarding diagnostics are opt-in: `OSUITE_ONBOARDING_METRICS=1 osuite doctor` reports only the first diagnostic pass/fail result and, when supplied by the installer, its start timestamp. It sends no command text, filesystem paths or diagnostic log. Reconnection or a later passing check does not erase the first failure. Without the opt-in, no diagnostic measurement is sent. Reporting failure never changes the doctor result. Aggregate dashboards distinguish reported samples from all connected agents.
 
-When an agent calls `waitForApproval()`, it prints the action ID and replay link to stdout. Approval is rechecked on the next poll; dashboard access and approval authority are still required. An approval does not override a later policy denial or revocation.
+When an agent calls `waitForApproval()`, it prints the action ID and replay link to stderr by default. Approval is rechecked on the next poll; dashboard access and approval authority are still required. An approval does not override a later policy denial or revocation.
 
 ### Runtime Coverage tiers
 

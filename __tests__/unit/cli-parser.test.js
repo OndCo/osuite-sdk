@@ -19,8 +19,9 @@ it('resolves global flags, short names, negation, terminators and repeated value
   expect(selectFields([{ a: 0, b: 1, c: 2 }, { b: 4 }], 'a,b')).toEqual([{ a: 0, b: 1 }, { b: 4 }]);
 });
 
+const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
+
 it('publishes registry metadata, structured errors and help topics', () => {
-  const run = (...args) => spawnSync(process.execPath, ['sdk/cli.js', ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: '/nonexistent/osuite-test' } });
   expect(JSON.parse(run('help', '--json').stdout)).toEqual(registry);
   // Offline window checks need Node 24. Older versions say so before reading any file.
   const absent = ['expected', 'keys', 'heads', 'index', 'files'].flatMap(name => ['--' + name, '/nonexistent']);
@@ -31,7 +32,7 @@ it('publishes registry metadata, structured errors and help topics', () => {
     'ids build': { auth: 'none' }, 'ids check': { auth: 'none' },
     'decisions explain': { auth: 'personal or project' },
     'policies preview-amount': { auth: 'personal or project', offlineFlag: 'local' },
-    'approvals approve': { auth: 'none' }, 'approvals deny': { auth: 'personal' },
+    'approvals approve': { auth: 'personal or project' }, 'approvals deny': { auth: 'personal' },
     'confirmations wait': { auth: 'personal', positional: 'id' }, 'confirmations list': { auth: 'personal' },
     doctor: { auth: 'both', offlineFlag: 'imports' },
   });
@@ -41,7 +42,14 @@ it('publishes registry metadata, structured errors and help topics', () => {
   expect(JSON.parse(invalid.stderr).error.message).toContain('Did you mean "--no-browser"?');
   const missing = run('approvals', '--json');
   expect([missing.status, missing.stdout]).toEqual([3, '']);
-  expect(JSON.parse(missing.stderr).error).toMatchObject({ code: 'NOT_CONNECTED', next: ['osuite login'] });
+  expect(JSON.parse(missing.stderr).error).toMatchObject({ code: 'NOT_CONNECTED', next: ['osuite login --json'], retryable: false });
+});
+
+it('distinguishes receipt verification from a human handoff in a short agent guide', () => {
+  const guide = JSON.parse(run('help', 'agents', '--json').stdout);
+  expect(guide.exit_codes[5]).toContain('handoff');
+  expect(guide.receipt_verification_exit_codes[5]).toContain('evidence');
+  expect(run('help', 'agents').stdout.trim().split('\n').length).toBeLessThanOrEqual(60);
 });
 
 for (const shell of ['bash', 'zsh', 'fish', 'powershell']) {

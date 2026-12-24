@@ -1,3 +1,4 @@
+import { errorInfo } from './errorInfo.mjs';
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, InputSummaryError, StudioActionIdError, reservedSummaryField } from './action-contract.cjs';
 import { approvalExplanation, checkActionId } from './approvalStatus.mjs';
@@ -69,6 +70,8 @@ function studioActionId(response) {
 class ApprovalDeniedError extends Error {
   constructor(message, decision) {
     super(message);
+    this.code = 'APPROVAL_DENIED';
+    this.retryable = false;
     this.name = 'ApprovalDeniedError';
     this.decision = decision;
   }
@@ -77,18 +80,37 @@ class ApprovalDeniedError extends Error {
 class GuardBlockedError extends Error {
   constructor(decision) {
     super(decision?.reason || 'Action blocked by policy');
+    this.code = 'POLICY_BLOCKED';
+    this.retryable = false;
     this.name = 'GuardBlockedError';
     this.decision = decision;
   }
 }
 
+// The global timer, so that callers can run a wait under fake timers.
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, ms);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+}
+
+const invalid = message => Object.assign(new TypeError(message), { code: 'INVALID_INPUT', retryable: false });
+
+function requestError(error, origin, method, retryAfter) {
+  error.retryAfter = retryAfter;
+  return Object.assign(error, errorInfo(error, { origin, read: ['GET', 'HEAD'].includes(method) }));
+}
+
 class OSuite {
   constructor({ baseUrl, apiKey, agentId, agentKeyId = null, provenanceVersion = 'osuite-prov-v1', requestTimeoutMs = 30000 } = {}) {
-    if (!baseUrl) throw new Error('baseUrl is required');
-    if (!apiKey) throw new Error('apiKey is required');
-    if (!agentId) throw new Error('agentId is required');
+    if (!baseUrl) throw invalid('baseUrl is required');
+    if (!apiKey) throw invalid('apiKey is required');
+    if (!agentId) throw invalid('agentId is required');
     if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs <= 0 || requestTimeoutMs > 900000) {
-      throw new Error('requestTimeoutMs must be a positive integer no greater than 900000');
+      throw invalid('requestTimeoutMs must be a positive integer no greater than 900000');
     }
 
     this.baseUrl = String(baseUrl).replace(/\/$/, '');
@@ -113,7 +135,7 @@ class OSuite {
     return body;
   }
 
-  async _request(path, method = 'GET', body = null, params = null) {
+  async _request(path, method = 'GET', body = null, params = null, signal) {
     let url = `${this.baseUrl}${path}`;
     if (params) {
       const query = new URLSearchParams();
@@ -125,7 +147,10 @@ class OSuite {
     }
 
     const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const abort = () => controller.abort();
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    const deadline = setTimeout(abort, this.requestTimeoutMs);
     let response;
     let text;
     try {
@@ -142,13 +167,16 @@ class OSuite {
       // Keep the deadline active until the response body is read, not just its headers.
       text = await response.text();
     } catch (cause) {
+      if (cause?.code === 'AGENT_IDENTITY_REVOKED') throw cause;
+      if (signal?.aborted) throw Object.assign(new Error('The request was cancelled.'), { name: 'AbortError', code: 'ABORTED', retryable: false });
       if (controller.signal.aborted) {
         const error = new Error('Request timed out; the remote outcome may be unknown. Inspect the existing action before retrying.');
         error.code = 'OSUITE_REQUEST_TIMEOUT';
-        throw error;
+        throw requestError(error, this.baseUrl, method);
       }
-      throw cause;
+      throw requestError(Object.assign(new Error('Could not reach Studio.', { cause }), { code: 'NETWORK' }), this.baseUrl, method);
     } finally {
+      signal?.removeEventListener('abort', abort);
       clearTimeout(deadline);
     }
     let data = {};
@@ -161,14 +189,14 @@ class OSuite {
     }
 
     if (!response.ok) {
-      if (response.status === 403 && data.decision?.decision === 'block') {
-        throw new GuardBlockedError(data.decision);
-      }
-      const error = new Error(data.reason || data.error || `Request failed with status ${response.status}`);
+      const error = response.status === 403 && data?.decision?.decision === 'block'
+        ? new GuardBlockedError(data.decision)
+        : new Error([data?.reason, data?.error?.message, data?.error].find(value => typeof value === 'string')
+          || `Studio returned HTTP ${response.status}.`);
       error.status = response.status;
-      error.details = data.details;
+      error.details = data?.details;
       error.response = data;
-      throw error;
+      throw requestError(error, this.baseUrl, method, response.headers?.get?.('retry-after'));
     }
 
     return data;
@@ -225,12 +253,12 @@ class OSuite {
     return this._request('/api/actions', 'GET', null, filters);
   }
 
-  async getAction(actionId) {
-    return this._request(`/api/actions/${encodeURIComponent(actionId)}`, 'GET');
+  async getAction(actionId, { signal } = {}) {
+    return this._request(`/api/actions/${encodeURIComponent(actionId)}`, 'GET', null, null, signal);
   }
 
   async getApprovalStatus(actionId) {
-    checkActionId(actionId);
+    try { checkActionId(actionId); } catch (err) { throw invalid(err.message); }
     return this._request(`/api/actions/${encodeURIComponent(actionId)}/approval-status`, 'GET');
   }
 
@@ -245,18 +273,52 @@ class OSuite {
     });
   }
 
-  async waitForApproval(actionId, { timeout = 300000, interval = 5000, print = true } = {}) {
-    const startedAt = Date.now();
+  async waitForApproval(actionId, { timeout = 300000, interval = 5000, print = true, signal } = {}) {
+    if (![timeout, interval].every(ms => Number.isFinite(ms) && ms >= 0 && ms <= 2147483647) && !(timeout === Infinity && interval >= 0 && interval <= 2147483647)) {
+      throw invalid('Use a non-negative timeout and interval in milliseconds.');
+    }
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const reviewUrl = this.baseUrl + '/approvals?action=' + encodeURIComponent(actionId);
+    const deadline = Date.now() + timeout;
+    const timer = timeout === Infinity ? undefined : setTimeout(cancel, timeout);
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      if (signal?.aborted || !timeout) cancel();
+      return await this._pollApproval(actionId, interval, print, controller.signal, deadline);
+    } catch (cause) {
+      if (signal?.aborted) throw Object.assign(new Error('Approval wait cancelled.'), {
+        name: 'AbortError', code: 'ABORTED', retryable: false, reviewUrl,
+      });
+      if (controller.signal.aborted || Date.now() >= deadline || cause.code === 'APPROVAL_TIMEOUT') {
+        throw Object.assign(new Error(`Timed out waiting for approval of action ${actionId}`), {
+          code: 'APPROVAL_TIMEOUT', retryable: true, retryAfterSeconds: 1, reviewUrl,
+        });
+      }
+      cause.code ??= 'APPROVAL_FAILED';
+      cause.retryable ??= false;
+      cause.reviewUrl ??= reviewUrl;
+      throw cause;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  async _pollApproval(actionId, interval, print, signal, deadline) {
     let wasPending = false;
     let printed = false;
 
-    while (Date.now() - startedAt < timeout) {
-      const payload = await this.getAction(actionId);
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      const payload = await this.getAction(actionId, { signal });
+      signal.throwIfAborted();
+      if (Date.now() >= deadline) break;
       const action = payload.action || payload;
 
       if (print && !printed) {
         printed = true;
-        process.stdout.write(`\n${buildReviewSurface(action, { baseUrl: this.baseUrl })}\n\nWaiting for approval... Ctrl+C to abort.\n\n`);
+        process.stderr.write(`\n${buildReviewSurface(action, { baseUrl: this.baseUrl })}\n\nWaiting for approval... Ctrl+C to abort.\n\n`);
       }
 
       if (action.status === 'pending_approval') wasPending = true;
@@ -278,10 +340,13 @@ class OSuite {
       }
       if (!wasPending && action.status === 'running') return action;
 
-      await new Promise((resolve) => setTimeout(resolve, interval));
+      const left = deadline - Date.now();
+      await sleep(Math.min(interval, left), signal);
+      // A timer can wake a millisecond early. No time is left for another request.
+      if (interval >= left) break;
     }
 
-    throw new Error(`Timed out waiting for approval of action ${actionId}`);
+    throw Object.assign(new Error(`Timed out waiting for approval of action ${actionId}`), { code: 'APPROVAL_TIMEOUT' });
   }
 
   async recordAssumption(assumption = {}) {
@@ -401,11 +466,20 @@ class OSuite {
   }
 
   async events({ signal } = {}) {
-    const response = await fetch(`${this.baseUrl}/api/stream`, {
-      headers: { 'x-api-key': this.apiKey },
-      signal,
-    });
-    if (!response.ok) throw new Error(`Event stream failed with status ${response.status}`);
+    let response;
+    try {
+      response = await fetch(`${this.baseUrl}/api/stream`, {
+        headers: { 'x-api-key': this.apiKey }, signal, redirect: 'error',
+      });
+    } catch (cause) {
+      if (signal?.aborted) throw Object.assign(new Error('Stream cancelled.'), { name: 'AbortError', code: 'ABORTED', retryable: false });
+      throw requestError(Object.assign(new Error('The event stream disconnected.', { cause }), { code: 'NETWORK' }), this.baseUrl, 'GET');
+    }
+    if (!response.ok) {
+      const error = Object.assign(new Error(`Event stream failed with status ${response.status}`),
+        { status: response.status, response: await response.json().catch(() => null) });
+      throw requestError(error, this.baseUrl, 'GET', response.headers.get('retry-after'));
+    }
     return response;
   }
 

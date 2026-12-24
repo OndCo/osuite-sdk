@@ -17,7 +17,9 @@ export function setupText(print) {
       const duration = seconds % 60 ? `${seconds} sec` : `${seconds / 60} min`;
       print(`  Code   ${clean(code)}`);
       print(`  Open   ${clean(link)}`);
-      print(`⧗ Waiting for approval… (expires in ${duration} · Ctrl+C to pause)`);
+      const pause = process.stdin.isTTY && process.stdout.isTTY ? ' · Ctrl+C to pause' : '';
+      print(`⧗ Waiting for approval… (expires in ${duration}${pause})`);
+      if (!pause) print('  With --no-wait this command prints the link and a resume command, then stops.');
     },
     approved(workspace) {
       print('✓ Approved in Studio' + (workspace ? ` · ${clean(workspace)}` : ''));

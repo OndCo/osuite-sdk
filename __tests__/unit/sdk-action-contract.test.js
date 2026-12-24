@@ -109,3 +109,58 @@ describe('confirmActionId', () => {
     expect(request.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET', 'GET']);
   });
 });
+
+describe('agent error metadata and cancellation', () => {
+  it('keeps the server code and delay and accepts only same-origin review URLs', async () => {
+    request.mockImplementationOnce(async () => Response.json({ code: 'RATE_LIMITED', review_url: '/approvals' },
+      { status: 429, headers: { 'retry-after': '12' } }));
+    await expect(client.getActions()).rejects.toMatchObject({
+      code: 'RATE_LIMITED', retryable: true, retryAfterSeconds: 12, reviewUrl: options.baseUrl + '/approvals',
+    });
+    request.mockResolvedValueOnce(reply({ review_url: 'https://elsewhere.invalid/' }, 503));
+    await expect(client.createAction({})).rejects.toMatchObject({
+      code: 'STUDIO_UNAVAILABLE', retryable: false, retryAfterSeconds: 2, reviewUrl: undefined,
+    });
+  });
+
+  it('stops a request in flight and a long sleep without waiting for a second poll', async () => {
+    const controller = new AbortController();
+    request.mockImplementationOnce((_, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }));
+    const result = client.waitForApproval('act_1', { signal: controller.signal, print: false });
+    controller.abort();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError', code: 'ABORTED', retryable: false });
+    request.mockResolvedValueOnce(reply({ action: { action_id: 'act_1', status: 'pending_approval' } }));
+    await expect(client.waitForApproval('act_1', { timeout: 50, interval: 60000, print: false }))
+      .rejects.toMatchObject({ code: 'APPROVAL_TIMEOUT', reviewUrl: options.baseUrl + '/approvals?action=act_1' });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not ask again when the last sleep wakes before the deadline', async () => {
+    let now = 1000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      request.mockImplementationOnce(async () => {
+        now = 1990;
+        return reply({ action: { action_id: 'act_1', status: 'pending_approval' } });
+      });
+      await expect(client.waitForApproval('act_1', { timeout: 1000, interval: 60000, print: false }))
+        .rejects.toMatchObject({ code: 'APPROVAL_TIMEOUT', retryable: true });
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('still accepts a wait without a limit', async () => {
+    request.mockResolvedValueOnce(reply({ action: { action_id: 'act_1', status: 'running', approved_by: 'usr_1' } }));
+    await expect(client.waitForApproval('act_1', { timeout: Infinity, print: false })).resolves.toMatchObject({ action_id: 'act_1' });
+    await expect(client.waitForApproval('act_1', { timeout: -1 })).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  });
+
+  it('does not contact Studio with a pre-aborted signal', async () => {
+    await expect(client.waitForApproval('act_1', { signal: AbortSignal.abort() })).rejects.toMatchObject({ code: 'ABORTED' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});

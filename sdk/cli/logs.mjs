@@ -28,7 +28,7 @@ async function* events(body) {
   }
 }
 
-export async function tail(client, args, io) {
+export async function tail(client, args, io, signal) {
   let cursor, connected = false, retries = 0;
   while (true) {
     try {
@@ -61,11 +61,11 @@ export async function tail(client, args, io) {
         io.data(item, line);
       }
     } catch (error) {
-      if (!connected || error.status || error.code === 'AGENT_IDENTITY_REVOKED' || !(error instanceof TypeError || error.name === 'AbortError')) throw error;
+      if (signal?.aborted || !connected || error.status || error.code === 'AGENT_IDENTITY_REVOKED' || !(error instanceof TypeError || error.name === 'AbortError')) throw error;
     }
     if (++retries > 5) throw new Error('Studio stream disconnected repeatedly.');
     io.progress('Stream disconnected. Resuming…');
-    await wait(Math.min(500 * 2 ** (retries - 1), 5000));
+    await wait(Math.min(500 * 2 ** (retries - 1), 5000), undefined, { signal });
   }
 }
 

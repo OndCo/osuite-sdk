@@ -104,7 +104,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       const result = await shell.run(['policies', 'export-preapprovals', 'add', ...args], { tty });
       expect(result.code, result.stderr).toBe(5);
       const info = JSON.parse(result.stdout);
-      expect(info).toEqual({ status: 'needs_human', confirmation_id: expect.stringMatching(/^clc_[\w-]{22}$/),
+      expect(info).toMatchObject({ status: 'needs_human', confirmation_id: expect.stringMatching(/^clc_[\w-]{22}$/),
         confirm_url: studio.url + '/cli/confirm#code=' + info.confirm_url.split('#code=')[1],
         expires_in: 600, summary: 'Review export_preapproval.create in org_mock' });
       expect(info.confirm_url.split('#code=')[1]).toMatch(/^[\w-]{43}$/);
@@ -153,11 +153,12 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     expect(studio.requests).toMatchObject([
       { path: '/api/policies', method: 'POST', body: { name: body.name, policy_type: body.policyType, rules: '{"threshold":40}', agent_ids: '["bot"]' } },
       { path: '/api/policies', method: 'PATCH', body: { name: 'test', id: 'pol_1', rules: '{"threshold":70}' } },
+      { path: '/api/policies', method: 'GET' },
       { path: '/api/policies', method: 'DELETE', hasBody: false },
       { path: '/api/runtimes/codex_hooks/posture', method: 'GET' },
       { path: '/api/runtimes/codex_hooks/posture', method: 'POST', revision: expect.any(String) },
     ]);
-    expect([...studio.requests[2].query]).toEqual([['id', 'pol_1']]);
+    expect([...studio.requests[3].query]).toEqual([['id', 'pol_1']]);
     const target = { agent_id: 'agent_2', provider: 'local' };
     for (const request of studio.requests.slice(-2)) expect(Object.fromEntries(request.query)).toEqual(target);
     expect(studio.requests.at(-1).body).toEqual({ ...target, posture: { ...studio.posture, mode: 'observe',
@@ -218,7 +219,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
 
   it('lists, shows and cancels only a pending proposal and never issues a browser request', async () => {
     const id = await propose();
-    expect(JSON.parse((await run('confirmations list --json')).stdout)).toMatchObject([{ id, state: 'pending' }]);
+    expect(JSON.parse((await run('confirmations list --json')).stdout).items).toMatchObject([{ id, state: 'pending' }]);
     expect(JSON.parse((await run('confirmations show ' + id + ' --json')).stdout)).toMatchObject({ id, state: 'pending' });
     expect((await run('confirmations show ' + id + ' -w org_other')).code).toBe(1);
     const cancel = await run('confirmations cancel ' + id + ' --json');
@@ -228,25 +229,27 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     const again = await run('confirmations cancel ' + id + ' --json');
     expect([again.code, errorCode(again)]).toEqual([1, 'CONFIRMATION_NOT_PENDING']);
     expect((await run('confirmations wait ' + id)).code).toBe(1);
-    expect(studio.requests.slice(1).every(r => [base, base + '/' + id].includes(r.path) && r.personal && !r.project)).toBe(true);
+    expect(studio.requests.slice(2).every(r => [base, base + '/' + id].includes(r.path) && r.personal && !r.project)).toBe(true);
   });
 
-  it('opens only the validated fragment, polls through execution and never prints or persists key material', async () => {
+  it('returns only the validated fragment, polls through execution and never prints or persists key material', async () => {
     const secret = 'secret-marker-never-log';
     const writes = shell.writes;
     studio.confirmationPolls = [{ state: 'executing' }, { state: 'done', secret,
       result: { status: 201, resource_id: 'key_2', api_key: secret, secret, response: { value: secret } } }];
-    const result = await run('keys create --role member --label reporting --json', { tty: true });
+    const proposal = await run('keys create --role member --label reporting --json', { tty: true });
+    expect(proposal.code).toBe(5);
+    const handoff = JSON.parse(proposal.stdout);
+    expect(handoff.url).toContain(studio.url + '/cli/confirm#code=');
+    expect(handoff.summary).toContain('Review key.create');
+    expect(shell.opened).toHaveLength(0);
+    expect(proposal.stderr).toContain('browser only');
+    const result = await run(handoff.resume.slice(7) + ' --wait 10');
     expect(result.code, result.stderr).toBe(0);
     const info = JSON.parse(result.stdout);
-    expect(info).toEqual({ status: 'done', confirmation_id: expect.any(String), resource_id: 'key_2' });
-    expect(shell.opened).toHaveLength(1);
-    expect(shell.opened[0]).toContain(studio.url + '/cli/confirm#code=');
-    expect(result.stderr).toContain('Review key.create');
-    expect(result.stderr).toContain('browser only');
-    expect(result.stderr).toContain(shell.opened[0]);
+    expect(info).toEqual({ status: 'done', confirmation_id: handoff.confirmation_id, resource_id: 'key_2' });
     const statusPath = base + '/' + info.confirmation_id;
-    expect(studio.requests).toMatchObject([{ path: '/api/keys', method: 'POST', body: { label: 'reporting', role: 'member' } },
+    expect(studio.requests).toMatchObject([{ path: '/api/orgs/org_mock/keys', method: 'POST', body: { label: 'reporting', role: 'member' } },
       { method: 'GET', path: statusPath }, { method: 'GET', path: statusPath }]);
     expect(studio.requests.every(r => !r.query.size && r.personal && !r.project)).toBe(true);
     expect(result.stdout + result.stderr).not.toContain(secret);
@@ -257,7 +260,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     }
     expect(shell.writes).toBe(writes);
     studio.proposalResponse = res => res.writeHead(201).end(JSON.stringify({ api_key: secret }));
-    const unexpected = await run('keys create --body {"label":"demo"} --debug');
+    const unexpected = await run('keys create --body {"label":"demo","role":"member"} --debug');
     expect(unexpected.code).toBe(1);
     expect(unexpected.stdout + unexpected.stderr).not.toContain(secret);
     expect(shell.writes).toBe(writes);
@@ -268,12 +271,12 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
   });
 
   it('keeps browser instructions off stdout for key creation without waiting', async () => {
-    const result = await run('keys create --body {"label":"reports"} --no-wait', { tty: true });
+    const result = await run('keys create --body {"label":"reports","role":"member"} --no-wait', { tty: true });
     expect(result.code).toBe(5);
     expect(JSON.parse(result.stdout)).toMatchObject({ status: 'needs_human', summary: 'Review key.create in org_mock' });
     expect(result.stderr).toContain('browser only');
     expect(shell.opened).toEqual([]);
-    expect(studio.requests).toMatchObject([{ method: 'POST', path: '/api/keys', body: { label: 'reports' } }]);
+    expect(studio.requests).toMatchObject([{ method: 'POST', path: '/api/orgs/org_mock/keys', body: { label: 'reports', role: 'member' } }]);
   });
 
   it('resumes explicitly in a pipe and returns route failures, declines, cancellation and expiry as exit 1', async () => {
@@ -293,7 +296,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
 
   it('obeys rate limiting on reads and rejects mismatched or malformed status responses', async () => {
     const id = await propose();
-    const cmd = 'confirmations wait ' + id + ' --json';
+    const cmd = 'confirmations wait ' + id + ' --json --wait 10';
     studio.confirmationPolls = [
       res => res.writeHead(429, { 'retry-after': '2' }).end('{"code":"SLOW_DOWN"}'),
       res => res.writeHead(200).end(JSON.stringify({ ...done, id: example })),
@@ -303,17 +306,18 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     const malformed = await run(cmd);
     expect(malformed.code).toBe(1);
     expect(malformed.stdout + malformed.stderr).not.toContain('secret-marker');
-    expect(studio.requests.map(r => r.method)).toEqual(['DELETE', 'GET', 'GET', 'GET']);
+    expect(studio.requests.map(r => r.method)).toEqual(['GET', 'DELETE', 'GET', 'GET', 'GET']);
   });
 
   it('stops at the 428 deadline without a late poll, and leaves an interrupted proposal pending with a resume command', async () => {
     studio.proposalLifetime = 1;
-    const expired = await run('policies delete pol_1 --no-browser --json', { tty: true });
-    expect([expired.code, errorCode(expired)]).toEqual([1, 'CONFIRMATION_EXPIRED']);
-    expect(studio.requests).toHaveLength(1);
+    const expired = await run('policies delete pol_1 --no-browser', { tty: true });
+    expect(expired.code).toBe(1);
+    expect(expired.stderr).toContain('CONFIRMATION_EXPIRED');
+    expect(studio.requests).toHaveLength(2);
     studio.proposalLifetime = 600;
     let sent = false;
-    const paused = await run('policies delete pol_2 --no-browser', { tty: true, onProgress(text, child) {
+    const paused = await run('policies delete pol_1 --no-browser', { tty: true, onProgress(text, child) {
       if (text.includes('Waiting for confirmation') && !sent) { sent = true; child.kill('SIGINT'); }
     } });
     const id = [...studio.confirmations.keys()].at(-1);
@@ -321,7 +325,7 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
     expect(paused.stderr).toContain('osuite confirmations wait ' + id);
     expect(studio.confirmations.get(id).state).toBe('pending');
     expect(shell.opened).toEqual([]);
-    expect(studio.requests).toHaveLength(2);
+    expect(studio.requests).toHaveLength(4);
   });
 
   it('uses the v1 link on 503 or 403 and never polls when the flag is off', async () => {
@@ -330,10 +334,10 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       studio.confirmationsEnabled = enabled;
       const result = await run('policies delete pol_1 --json', { tty: true });
       expect(result.code).toBe(5);
-      expect(JSON.parse(result.stdout)).toEqual({ status: 'needs_human', studio_url: studio.url + '/policies' });
+      expect(JSON.parse(result.stdout)).toMatchObject({ status: 'needs_human', studio_url: studio.url + '/policies' });
     }
     expect((await run('confirmations list --json')).code).toBe(5);
-    expect(studio.requests.map(r => r.method)).toEqual(['DELETE', 'DELETE', 'GET']);
+    expect(studio.requests.map(r => r.method)).toEqual(['GET', 'DELETE', 'GET', 'DELETE', 'GET']);
     expect(shell.opened).toEqual([]);
   });
 
@@ -343,39 +347,39 @@ describe('personal Studio confirmations', subprocessTestOptions(5), () => {
       expect(result.code).toBe(5);
       expect(JSON.parse(result.stdout).review_url).toBe(studio.url + '/approvals?action=act_1');
     }
-    expect(studio.requests).toHaveLength(0);
+    expect(studio.requests).toHaveLength(2);
     studio.approvalPolls = [
       { approval: { state: 'pending', review_url: 'https://other.example.com' } },
       { approval: { state: 'approved' }, business: { decision: 'allow' } },
       { approval: { state: 'denied' }, business: { decision: 'deny' } },
       { approval: { state: 'pending', expires_at: '2000-01-01T00:00:00Z' } },
     ];
-    const allowed = await run('approvals approve act_1 --json', { tty: true });
+    const allowed = await run('approvals approve act_1 --json --wait 10', { tty: true });
     expect(allowed.code, allowed.stderr).toBe(0);
-    expect(JSON.parse(allowed.stdout)).toEqual({ action_id: 'act_1', decision: 'allow' });
-    expect(allowed.stderr).toContain(studio.url + '/approvals?action=act_1');
+    expect(JSON.parse(allowed.stdout)).toEqual({ action_id: 'act_1', status: 'approved', decision: 'allow' });
+    expect(allowed.stderr).toBe('');
     expect(allowed.stderr).not.toContain('other.example.com');
     for (const code of ['APPROVAL_DENIED', 'APPROVAL_EXPIRED']) {
       const result = await run('approve act_1 --json', { tty: true });
       expect([result.code, errorCode(result)]).toEqual([1, code]);
     }
-    expect(studio.requests).toHaveLength(4);
+    expect(studio.requests).toHaveLength(6);
     expect(studio.requests.every(r => r.personal && !r.project && r.method === 'GET' && r.path === '/api/actions/act_1/approval-status')).toBe(true);
     expect(studio.confirmations.size).toBe(0);
   });
 
-  it('uses only the configured project origin for a project status read, and still supports a link without credentials', async () => {
+  it('uses only the configured project origin for a project status read, and refuses unverified links', async () => {
     expect((await run('auth logout')).code).toBe(0);
     studio.requests.length = 0;
     const env = { OSUITE_API_KEY: studio.key, OSUITE_BASE_URL: studio.url, OSUITE_AGENT_ID: 'mock-agent' };
     const other = await mockStudio();
     try {
       const link = await run('approve act_1 --json --base-url ' + other.url, { tty: true, env });
-      expect(link.code).toBe(5);
-      expect(JSON.parse(link.stdout).review_url).toBe(other.url + '/approvals?action=act_1');
+      expect(link.code).toBe(3);
+      expect(link.stdout).toBe('');
       expect(other.requests).toHaveLength(0);
     } finally { await other.close(); }
-    expect((await run('approve act_1', { tty: true })).code).toBe(5);
+    expect((await run('approve act_1', { tty: true })).code).toBe(3);
     studio.approvalPolls = [{ approval: { state: 'expired' } }];
     const expired = await run('approve act_1 --json', { tty: true, env });
     expect([expired.code, errorCode(expired)]).toEqual([1, 'APPROVAL_EXPIRED']);

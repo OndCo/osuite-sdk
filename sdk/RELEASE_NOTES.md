@@ -1,4 +1,35 @@
-# SDK 2.29.0 release candidate
+# SDK 3.0.0
+
+This release is for agents that run `osuite` with nobody at the terminal. Commands no longer wait for a key press, output fits in a model's context, and the step a person has to take comes back as a link. Some JSON output changed, so read the next section before you upgrade a script.
+
+## Update your scripts
+
+- **Lists are wrapped.** With `--json`, a list returns `items`, `has_more` and `next`. Loop over `.items` instead of the root, and follow `next` while `has_more` is true. Page sizes and field selectors work as before.
+- **Records are shorter.** Lists of decisions and approvals, `decisions show` and `approvals show` print the main fields, and `omitted` names the rest. Add `--full` for the complete record, or select a field by name. When a long value is shortened, `truncated` names it and gives the command that prints the full text.
+- **`keys create` needs a role.** Before, a call without one proposed an admin key.
+- **Waiting is opt-in.** With `--json`, a command that needs a confirmation in Studio checks once and returns. Add `--wait SECONDS`, or use the existing millisecond options, to keep waiting.
+- `approvals approve` also returns a `status`, and `waitForApproval` writes its progress to stderr.
+
+The signed formats, the receipts and the success values of the SDK have not changed.
+
+## Run without a person at the terminal
+
+- Start with `osuite help agents`, or add `--json` for a structured version. `osuite status --json` shows both identities. A fresh worker needs `OSUITE_BASE_URL`, `OSUITE_API_KEY` and `OSUITE_AGENT_ID` to read a project.
+- When a person has to act, login, enrollment and proposed changes print one JSON handoff and exit with code 5, with `--json` or `--no-wait`. It holds the action, the link, the expiry and any public code. Pass it to the reviewer privately, then run the returned `resume` command in the same project and home directory. Add `--wait 20` to wait a little.
+- The CLI checks that an approval exists before it shares the link. With `--json` or `--no-wait`, `approvals approve` and `approvals deny` read the status and do not vote.
+- JSON errors on stderr hold a code, a message, suggested commands and whether a retry is safe. Stop when access was revoked. If the outcome of a write is unknown, check the resource before you try again.
+
+## Know why something stopped
+
+- `decisions explain` names the rule that stopped an action or asked for a review. `decisions show` prints a short summary.
+- `osuite try` prints the approval link as soon as the review opens. `osuite doctor` no longer reports an unused feature as a fault. Closing a pipe early, as `| head` does, no longer ends in a stack trace.
+
+## In the Node SDK
+
+- Errors carry `code`, `retryable` and, where they apply, `retryAfterSeconds` and `reviewUrl`.
+- `waitForApproval` takes an AbortSignal as `signal`. Its timeout now includes the polling requests: the wait ends on time with the code `APPROVAL_TIMEOUT` and does not ask Studio once more.
+
+# SDK 2.29.0
 
 ## Review calls to an existing MCP server
 

@@ -46,6 +46,8 @@ class OSuiteProxy {
 class ApprovalDeniedError extends Error {
   constructor(message, decision) {
     super(message);
+    this.code = 'APPROVAL_DENIED';
+    this.retryable = false;
     this.name = 'ApprovalDeniedError';
     this.decision = decision;
   }
@@ -54,6 +56,8 @@ class ApprovalDeniedError extends Error {
 class GuardBlockedError extends Error {
   constructor(decision) {
     super((decision && decision.reason) || 'Action blocked by policy');
+    this.code = 'POLICY_BLOCKED';
+    this.retryable = false;
     this.name = 'GuardBlockedError';
     this.decision = decision;
   }

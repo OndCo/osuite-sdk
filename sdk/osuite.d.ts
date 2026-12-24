@@ -1,6 +1,6 @@
 import type { OSuiteClient, OSuiteOptions } from './index.cjs';
 
-export type { ApprovalStatus, CreateActionInput, JsonObject, JsonValue, OSuiteClient, OSuiteOptions,
+export type { OSuiteError, ApprovalWaitOptions, ApprovalStatus, CreateActionInput, JsonObject, JsonValue, OSuiteClient, OSuiteOptions,
   StudioAction, StudioActionResponse } from './index.cjs';
 export { ApprovalDeniedError, GuardBlockedError, InputSummaryError, StudioActionIdError } from './index.cjs';
 

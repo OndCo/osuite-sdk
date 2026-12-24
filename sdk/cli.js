@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 
 import { helpText, registry, management, confirmable } from './cli/registry.mjs';
-import { parse, topics } from './cli/parser.mjs';
+import { parse, topics, agentGuide } from './cli/parser.mjs';
+import { deviceStep, displayStep, missingSession, scoped, waitMs, handoff } from './cli/handoff.mjs';
 import { setupText } from './cli/text.mjs';
 import { status } from './cli/status.mjs';
-import { decisions, watch, receipt } from './cli/actions.mjs';
+import { decision, decisions, matchedRules, watch, receipt } from './cli/actions.mjs';
 import { inspectStudio, readPath } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
-import { confirmations, handleProposal, shouldWait, waitForApproval } from './cli/confirmations.mjs';
-import { usage, disconnected, nextSteps, reportError } from './cli/errors.mjs';
+import { confirmations, handleProposal, waitForApproval } from './cli/confirmations.mjs';
+import { usage, disconnected, nextSteps, reportError, requiresHumanReview } from './cli/errors.mjs';
 import { observeResponses } from './cli/transport.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -399,14 +400,15 @@ async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, inst
     ...(expectedOrgId ? { expected_org_id: expectedOrgId } : {}),
   });
   if (!response.ok) {
+    const failure = { status: response.status, code: payload.code, retryAfter: response.headers.get('retry-after') };
     if (onboarding) {
       const reasons = {
         DEVICE_CONNECT_V2_DISABLED: 'Studio has not enabled terminal enrollment. Check Setup Status or ask your workspace administrator.',
         LOCAL_DEMO_REQUIRED: 'Use osuite demo with a loopback Studio running in local Demo mode.',
       };
-      throw Object.assign(new Error(reasons[payload.code] || `Could not start terminal enrollment (HTTP ${response.status}).`), { publicOnboardingError: true });
+      throw Object.assign(new Error(reasons[payload.code] || `Could not start terminal enrollment (HTTP ${response.status}).`), { ...failure, publicOnboardingError: true });
     }
-    throw new Error(payload.error || `Unable to start browser handoff: HTTP ${response.status}`);
+    throw Object.assign(new Error(`Could not start the browser handoff (HTTP ${response.status}).`), failure);
   }
   if (!payload.device_code || !payload.poll_token || !payload.user_code) {
     throw new Error('Studio did not return a complete device-connect payload.');
@@ -418,7 +420,7 @@ async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, inst
 // --no-browser or OSUITE_NO_BROWSER=1, in CI, over SSH, without a terminal or
 // a Linux display: there the printed link is opened by hand.
 function shouldOpenBrowser(args = {}, env = process.env) {
-  if (opts['no-input'] || args['no-browser']) return false;
+  if (opts.json || opts['no-input'] || args['no-browser'] || !process.stdin.isTTY) return false;
   if (['1', 'true', 'yes'].includes(String(env.OSUITE_NO_BROWSER || '').trim().toLowerCase())) return false;
   if (env.CI || env.SSH_CONNECTION || env.SSH_TTY) return false;
   if (process.platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false;
@@ -442,18 +444,20 @@ function openInBrowser(url) {
 }
 
 async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, intervalMs, protocolVersion = 1, onboarding = false }) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() <= deadline) {
+  const once = timeoutMs === 0;
+  const deadline = Date.now() + (once ? 15000 : timeoutMs);
+  const pause = ms => sleep(Math.min(ms, Math.max(0, deadline - Date.now())));
+  while (Date.now() < deadline) {
     let result;
     try {
       result = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/poll`, {
         device_code: deviceCode,
         poll_token: pollToken,
-      }, onboarding ? Math.max(1, Math.min(15000, deadline - Date.now())) : 15000);
+      }, Math.max(1, Math.min(15000, deadline - Date.now())));
     } catch (error) {
       checkIdentity();
-      if (protocolVersion !== 2) throw error;
-      await sleep(Math.max(10, intervalMs));
+      if (once || opts.json || protocolVersion !== 2) throw error;
+      await pause(Math.max(10, intervalMs));
       continue;
     }
     const { response, payload } = result;
@@ -464,17 +468,22 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
       }
       return payload.credential;
     }
+    if (response.status === 429 || (response.status >= 500 && (once || opts.json))) {
+      throw Object.assign(new Error('Studio could not check the device code. Try the saved command later.'),
+        { status: response.status, retryAfter: response.headers.get('retry-after'), publicOnboardingError: true });
+    }
     if (protocolVersion === 2 && response.status >= 500) {
-      await sleep(Math.max(10, intervalMs));
+      await pause(Math.max(10, intervalMs));
       continue;
     }
     if (response.status === 202 || payload.status === 'pending') {
+      if (once) return null;
       const serverInterval = Number(payload.interval_seconds || 0) * 1000;
-      await sleep(serverInterval > 0 ? Math.max(intervalMs, serverInterval) : intervalMs);
+      await pause(serverInterval > 0 ? Math.max(intervalMs, serverInterval) : intervalMs);
       continue;
     }
     if (response.status === 410 || payload.status === 'expired') {
-      const error = new Error(onboarding ? 'The device code expired. Run the same command to get a new code.' : 'The connect code expired before it was approved. Run osuite connect again for a new code.');
+      const error = new Error(onboarding ? 'The device code expired. Request a new code with the next command.' : 'The connect code expired before it was approved. Run osuite connect again for a new code.');
       error.code = 'DEVICE_CONNECT_EXPIRED';
       error.publicOnboardingError = onboarding;
       throw error;
@@ -486,7 +495,7 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
       throw new Error(payload.error || 'Browser handoff was already consumed.');
     }
     if (response.status === 404) {
-      if (onboarding) throw Object.assign(new Error('Studio could not find the saved handoff. Rerun to request a new device code.'), { code: 'DEVICE_CONNECT_NOT_FOUND', publicOnboardingError: true });
+      if (onboarding || protocolVersion === 2) throw Object.assign(new Error('Studio could not find the saved handoff. Rerun to request a new device code.'), { code: 'DEVICE_CONNECT_NOT_FOUND', publicOnboardingError: true });
       throw new Error('Browser handoff was not found. Run osuite connect again.');
     }
     throw new Error(payload.error || `Unable to finish browser handoff: HTTP ${response.status}`);
@@ -515,7 +524,9 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
       }
       if (!result.payload.active) {
         if (journalPath) removeCredentialFile(process.cwd(), journalPath);
-        throw new Error('Saved connection was superseded or revoked. It was not installed over the current credentials. Run osuite connect again for a fresh connection.');
+        throw Object.assign(new Error('The saved connection was superseded or revoked. Stop and check access with the workspace owner.'), {
+          code: 'CONNECTION_INACTIVE', next: ['osuite help identities'], publicOnboardingError: true,
+        });
       }
       return;
     }
@@ -525,7 +536,9 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
         throw Object.assign(new Error(journalPath ? 'Saved connection expired before finalization. Existing credentials were not changed; run osuite connect again.'
           : 'The saved approval expired before confirmation. Rerun to obtain a new device code.'), { code: 'DEVICE_CONNECT_EXPIRED', publicOnboardingError: !journalPath });
       }
-      throw new Error(`Connection was not finalized (HTTP ${result.response.status}). The recovery journal is saved; rerun the same osuite connect command to resume.`);
+      throw Object.assign(new Error(`Connection was not finalized (HTTP ${result.response.status}). The recovery journal is saved.`), {
+        status: result.response.status, retryAfter: result.response.headers.get('retry-after'), publicOnboardingError: true,
+      });
     }
     await sleep(100 * (attempt + 1));
   }
@@ -1217,6 +1230,12 @@ async function controlledTransferDiagnosis({ strict = false, runtime = 'sdk' } =
     status = { ...await probeMatoiStatus(), code: error.code || 'INVALID_CONFIGURATION' };
   }
   diagnosisReport.controlled_transfers = status;
+  // An ordinary project never set these up. That is not a fault to report.
+  if (!strict && !status.configured && !Object.keys(SHELL_ENV).some(key => /^(?:OSUITE|DASHCLAW)_MATOI_/.test(key))) {
+    diagnosisReport.controlled_transfers = { configured: false, optional: true, state: 'not_set_up' };
+    write('Controlled transfers  not set up. Only Matoi receivers need them. Details  osuite doctor --controlled-transfers');
+    return false;
+  }
   write(formatMatoiStatus(status));
   if (strict && !status.configured) writeCheckLine('fail', 'Controlled transfers', status.code || 'not configured', 'osuite help environment');
   if (strict && !status.configured) process.exitCode = 1;
@@ -1318,7 +1337,8 @@ async function doctor() {
     }
   }
   const hookChecks = await verifyProjectHooks();
-  if (!hookChecks.length) writeCheckLine('miss', 'Agent hooks', 'none in this project (fine for SDK and MCP runtimes)');
+  if (!hookChecks.length && ['sdk', 'mcp'].includes(config.runtimeAdapterId)) writeCheckLine('ok', 'Agent hooks', `not needed for the ${config.runtimeAdapterId} runtime`);
+  else if (!hookChecks.length) writeCheckLine('miss', 'Agent hooks', 'none in this project');
   const hooksOk = hookChecks.every((check) => check.ok);
 
   write('');
@@ -1351,8 +1371,8 @@ async function doctor() {
 }
 
 async function tryWalkthrough(args) {
-  if (args._.length || Object.keys(args).some((key) => !['_', 'timeout-ms'].includes(key))) {
-    throw new Error('osuite try accepts no command arguments: its output is fixed. Only --timeout-ms may be set.');
+  if (args._.length || Object.keys(args).some((key) => !['_', 'timeout-ms', 'wait', 'no-wait', 'resume'].includes(key))) {
+    throw usage('Use osuite try without positional arguments.');
   }
   const migration = inspectCredentialFile(process.cwd(), MCP_MIGRATION_PATH);
   if (!migration.safe) throw new Error('Credential storage needs attention. Run osuite doctor before starting the walkthrough.');
@@ -1375,10 +1395,17 @@ async function tryWalkthrough(args) {
       if (opts.json) output = value;
       else write(value);
     },
-    timeoutMs: args['timeout-ms'] === undefined ? 300000 : Number(args['timeout-ms']),
+    resume: args.resume,
+    timeoutMs: opts.json && !args.resume ? 0 : waitMs(args, args.resume ? 0 : 300000),
+    onPending(action) {
+      const url = normalizedBaseUrl(config.baseUrl) + '/approvals?action=' + encodeURIComponent(action.action_id);
+      return handoff('Review the fixed walkthrough in Studio.', url, scoped(opts, 'try', '--resume', action.action_id),
+        action.approval_expires_at, { action_id: action.action_id, review_url: url });
+    },
     privateKeyBase64: envValue('OSUITE_PRIVATE_KEY_BASE64', 'DASHCLAW_PRIVATE_KEY_BASE64'),
     signatureRequired: config.signatureMode === 'required',
   });
+  if (result.status === 'needs_human') return io.handoff(result);
   if (opts.json) return io.data({ ...result, output });
   io.progress(`Walkthrough completed. Evidence: ${result.replayUrl}`);
 }
@@ -1398,7 +1425,9 @@ async function approvals(args, client) {
   const payload = await client.getPendingApprovals(limit, offset);
   const actions = payload.actions || [];
 
-  if (opts.json) return io.data(actions);
+  if (opts.json) return io.data(actions.map(row => ({ ...decision(row),
+    review_url: client.baseUrl + '/approvals?action=' + encodeURIComponent(row.action_id || row.id) })),
+    undefined, actions.length > 0 && offset + actions.length < Number(payload.total));
   write(c('OSuite Approval Inbox', `${ANSI.bold}${ANSI.cyan}`));
   write(c('Actions waiting for human authority.', ANSI.dim));
   write('');
@@ -1421,25 +1450,19 @@ async function review(actionId, client) {
   }
   const payload = await client.getAction(actionId);
   const action = payload.action || payload;
-  if (opts.json) return io.data(action);
+  if (opts.json) return io.data({ ...decision(action), rules: matchedRules(action) });
   write(buildReviewSurface(action, { baseUrl: client.baseUrl }));
 }
 
 // A CLI approval is always a handoff, even if a project key could cast a vote.
-function approvalLink(actionId, args, personal) {
+function approvalLink(actionId, args, personal, deny) {
   const project = readConfig();
   const baseUrl = validatedBaseUrl(personal?.baseUrl || opts['base-url'] || project.baseUrl || DEFAULT_BASE_URL);
   if (!baseUrl) throw usage('Use a valid Studio URL without credentials, query or fragment.');
-  const review_url = `${baseUrl}/approvals?action=${encodeURIComponent(actionId)}`;
-  // A link override never retargets a credential. The original handoff also
-  // works offline, without a login, workspace or readable credential store.
-  if (shouldWait(args, opts) && (personal ? personal.workspace : project.apiKey && validatedBaseUrl(project.baseUrl) === baseUrl)) {
-    process.stderr.write('Open  ' + review_url + '\nWaiting for a review in Studio…\n');
-    return waitForApproval(personal || requireClient(), actionId, io);
+  if (!personal && (!project.apiKey || validatedBaseUrl(project.baseUrl) !== baseUrl)) {
+    throw Object.assign(disconnected(), { message: 'Cannot check this action without a connection to that Studio.' });
   }
-  process.exitCode = 5;
-  return io.data({ status: 'needs_human', review_url },
-    `HUMAN_APPROVER_REQUIRED  ${nextSteps.HUMAN_APPROVER_REQUIRED[0]}\nOpen  ${review_url}`);
+  return waitForApproval(personal || requireClient(), actionId, io, args, opts, deny);
 }
 
 function printExternalVerifierProvider(provider = {}) {
@@ -1579,10 +1602,15 @@ async function connectProject(target = 'auto', args = {}) {
   const journalPath = `${envPath}.connect.json`;
   const liveEnv = args['dry-run'] ? null : readCredentialFile(process.cwd(), envPath);
   const config = connectionConfig(runtime, liveEnv, { dryRun: Boolean(args['dry-run']) });
-  const baseUrl = normalizedBaseUrl(args['base-url'] || config.baseUrl || DEFAULT_BASE_URL);
+  // The shell may name a Studio even when its key belongs to another adapter.
+  const baseUrl = validatedBaseUrl(args['base-url'] || config.baseUrl || readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL);
+  if (!baseUrl) throw usage('Use a Studio HTTPS URL or a loopback HTTP URL without credentials.');
   const saved = args['dry-run'] ? null : readCredentialFile(process.cwd(), journalPath);
   let storedJournal = saved;
   let journal = parseConnectionJournal(saved);
+  if (args.resume && args.resume !== journal?.session?.user_code) {
+    throw missingSession(scoped(args, 'connect', runtime));
+  }
   const existingInstallation = args['dry-run'] ? null : readInstallationIdentity(process.cwd(), envPath, runtime);
   if (journal) {
     assertRecoveryState(journal, { runtime, baseUrl, agentId: args['agent-id'], liveEnv, config, installation: existingInstallation });
@@ -1627,6 +1655,7 @@ async function connectProject(target = 'auto', args = {}) {
       connectPayload = await startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId: installation.installation_id });
       if (connectPayload.protocol_version === 2) {
         journal = { protocol_version: 2, base_url: baseUrl, runtime, agent_id: agentId, installation_id: installation.installation_id,
+          expires_at: Date.now() + Number(connectPayload.expires_in || 600) * 1000,
           live_env_sha256: credentialDigest(liveEnv), session: connectPayload };
         if (liveEnv === null && args['agent-id']) {
           journal.explicit_agent_selection = { agent_id: agentId, configured_agent_id: config.agentId };
@@ -1641,10 +1670,10 @@ async function connectProject(target = 'auto', args = {}) {
     }
     code = connectPayload.user_code;
     const link = new URL(connectPayload.verification_uri_complete || buildConnectHandoffUrl({ baseUrl, runtime, code }));
-    // Older Studio versions return code as a query parameter for source=cli.
-    link.searchParams.delete('code');
-    link.hash = new URLSearchParams({ code }).toString();
-    handoffUrl = link.href;
+    if (link.origin !== new URL(baseUrl).origin || link.username || link.password || link.pathname !== '/connect'
+        || !/^[A-Za-z0-9_-]+$/.test(code)) throw new Error('Studio returned an invalid device link.');
+    // Rebuild the public link without any private or unknown query fields.
+    handoffUrl = buildConnectHandoffUrl({ baseUrl, runtime, code });
   }
 
   if (args['dry-run']) {
@@ -1656,17 +1685,25 @@ async function connectProject(target = 'auto', args = {}) {
     } else write(`Dry run: would save credentials to ${envPath}.`);
     return;
   }
-  if (!connectPayload.verification_uri_complete) io.progress('Browser handoff');
-  ui.wait(code, handoffUrl, connectPayload.expires_in);
-  if (shouldOpenBrowser(args)) openInBrowser(handoffUrl);
-  // Fetch from the selected project origin while waiting. Installation is
-  // deferred until Studio approves and the credential is durably saved.
-  const prepared = PROJECT_BOOTSTRAPS[runtime]
-    ? await loadRuntimeBootstrap(PROJECT_BOOTSTRAPS[runtime], { ...args, 'base-url': baseUrl }, config)
+  const step = deviceStep(args, ['connect', runtime], baseUrl, code, handoffUrl,
+    journal?.expires_at ?? Date.now() + Number(connectPayload.expires_in || 600) * 1000);
+  if (connectPayload.expires_in == null) step.info.expiry_source = 'local_review_window';
+  if (!journal && step.immediate) throw new Error('Upgrade Studio to save a resumable connection.');
+  if (!journal?.credential && step.immediate && Date.parse(step.info.expires_at) > Date.now()) return step.info;
+  if (!args.json && !args['no-wait']) {
+    if (!connectPayload.verification_uri_complete) io.progress('Browser handoff');
+    if (journal) displayStep(ui, step.info);
+    else ui.wait(code, handoffUrl, connectPayload.expires_in);
+    if (shouldOpenBrowser(args)) openInBrowser(handoffUrl);
+  }
+  // Text sessions can prefetch once the code is visible. A JSON status
+  // check needs only the poll until Studio actually delivers a credential.
+  const prepare = () => PROJECT_BOOTSTRAPS[runtime]
+    ? loadRuntimeBootstrap(PROJECT_BOOTSTRAPS[runtime], { ...args, 'base-url': baseUrl }, config)
     : undefined;
-  // Wait as long as the code is valid, so approving late still connects.
-  const expiresInSeconds = Math.max(30, Number(connectPayload.expires_in || 600));
-  const timeoutMs = parsePositiveInt(args['poll-timeout-ms'], expiresInSeconds * 1000);
+  let prepared;
+  if (!args.json) prepared = await prepare();
+  const timeoutMs = step.timeout;
   const intervalMs = parsePositiveInt(
     args['poll-interval-ms'],
     Math.max(1000, Number(connectPayload.interval_seconds || 2) * 1000),
@@ -1684,7 +1721,9 @@ async function connectProject(target = 'auto', args = {}) {
         protocolVersion: connectPayload.protocol_version || 1,
       });
     } catch (error) {
-      if (journal && error.code === 'DEVICE_CONNECT_EXPIRED') {
+      error.next = [step.info.resume];
+      if (journal && ['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND'].includes(error.code)) {
+        error.next = [step.restart];
         validateLive();
         removeCredentialFile(process.cwd(), journalPath);
       }
@@ -1701,7 +1740,13 @@ async function connectProject(target = 'auto', args = {}) {
       // fsync both the file and its directory before telling the server to retire
       // the old key. The live env stays unchanged until that transaction commits.
       saveJournal();
-      await finalizeDeviceConnect(journal, journalPath, validateLive);
+      // Keep the old key active if the bootstrap cannot be loaded.
+      if (args.json) prepared = await prepare();
+      try { await finalizeDeviceConnect(journal, journalPath, validateLive); }
+      catch (error) {
+        error.next ??= [error.code === 'DEVICE_CONNECT_EXPIRED' ? step.restart : step.info.resume];
+        throw error;
+      }
       validateLive();
     }
     const result = writeCredentialFile(process.cwd(), envPath, formatEnvBody(credential.env));
@@ -1739,6 +1784,7 @@ async function connectProject(target = 'auto', args = {}) {
     }
   } else {
     write('');
+    if (args.resume || args.json) return step.info;
     write(c('Not connected: nobody approved this terminal in the browser in time.', ANSI.yellow));
     write(journal
       ? `  Run osuite connect ${runtime} again to resume this same pending connection; no new request is created while this code remains valid.`
@@ -1830,6 +1876,19 @@ function ambiguousProject(client) {
       || (env.OSUITE_BASE_URL || env.DASHCLAW_BASE_URL || '').replace(/\/$/, '') !== client.baseUrl));
 }
 
+const studioCommand = entry => ['decisions', 'approvals', 'confirmations', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(entry.handler)
+  || entry.path === 'receipts get';
+
+// Runs before any identity check. A missing login must not hide a wrong argument.
+function checkArguments({ entry, args }) {
+  if (!studioCommand(entry)) return;
+  const [id] = args._;
+  const required = entry.positional?.split(' ').length || 0;
+  if (args._.length !== required || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
+  if (Number(args.limit) === 0 || Number(args.limit) > 200) throw usage('Use --limit between 1 and 200.');
+  if (entry.path === 'keys create' && !args.role && args.body === undefined) throw usage('Choose a key role with --role member, readonly or admin.');
+}
+
 async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   const command = entry.handler;
   const [id] = args._;
@@ -1837,16 +1896,13 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'auth' || command === 'workspace') {
     const { accountCommand } = await import('./cli/personalAuth.mjs');
     return accountCommand({ entry, args, opts }, io, {
-      defaultOrigin: DEFAULT_BASE_URL, version: pkg.version, shouldOpenBrowser, openInBrowser,
+      defaultOrigin: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL, version: pkg.version, shouldOpenBrowser, openInBrowser,
     });
   }
   const selected = () => personal || requireClient();
-  if (['decisions', 'approvals', 'confirmations', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(command)
-      || entry.path === 'receipts get') {
-    const required = entry.positional?.split(' ').length || 0;
-    if (args._.length !== required || (required && (!id || id === '.' || id === '..'))) throw usage(`Usage: ${entry.usage}`);
-    if (Number(args.limit) === 0 || Number(args.limit) > 200) throw usage('Use --limit between 1 and 200.');
-    if (command === 'confirmations') return confirmations(personal, op, id, io, onWait);
+  if (studioCommand(entry)) {
+    if (command === 'confirmations') return confirmations(personal, op, id, io, onWait, args, opts);
+    if (entry.path === 'approvals deny' && !personal) return approvalLink(id, args, null, true);
     if (personal && management.has(entry.path)) {
       if (!personal.workspace) throw usage('Select a workspace ID with -w ID or osuite workspace use ID.');
       if (!opts.workspace && entry.path !== 'policies export-preapprovals list' && ambiguousProject(personal)) {
@@ -1868,12 +1924,12 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
     if (command === 'decisions') return decisions(selected(), op, args, io);
     if (command === 'approvals') {
       if (!op || op === 'list') return approvals(args, selected());
-      if (op === 'watch') return watch(selected(), args, io);
+      if (op === 'watch') return watch(selected(), args, io, opts.signal);
       if (op === 'show') return review(id, selected());
       if (op === 'approve') return approvalLink(id, args, personal);
       throw usage(entry.usage);
     }
-    if (command === 'logs') return op === 'tail' ? tail(selected(), args, io) : exportLogs(selected(), args, io, opts);
+    if (command === 'logs') return op === 'tail' ? tail(selected(), args, io, opts.signal) : exportLogs(selected(), args, io, opts);
     if (command === 'receipts') return receipt(selected(), args, io, opts);
     return inspectStudio({ entry, args }, selected, io);
   }
@@ -1883,7 +1939,7 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'explain' && !args._.length) throw usage(entry.usage);
   args._.unshift(...sub);
   if (['login', 'demo', 'connect', 'init', 'external'].includes(command)) {
-    for (const key of ['base-url', 'no-browser', 'no-input']) if (opts[key] !== undefined) args[key] = opts[key];
+    for (const key of ['base-url', 'no-browser', 'no-input', 'project', 'json']) if (opts[key] !== undefined) args[key] = opts[key];
   }
   if (command === 'completion') return io.data(completion(sub[0]));
   if (command === 'codex') return managedCodexExec([...sub, ...raw]);
@@ -1956,7 +2012,10 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'external') return external(args, personal || requireClient());
   if (command === 'connect') {
     opts.connecting = !args['dry-run'] && !args['migrate-legacy'];
-    await connect(args._[0] || 'auto', args);
+    if (args.runtime && args._.length) throw usage('Specify the runtime once.');
+    if (args.runtime) args._.push(args.runtime);
+    const result = await connect(args._[0] || 'auto', args);
+    if (result?.status === 'needs_human') return io.handoff(result);
     if (opts.json && opts.connecting) {
       if (process.exitCode) {
         const failure = diagnosisReport.checks.find(check => check.status === 'fail');
@@ -1976,11 +2035,13 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
     setOnboardingOutput(io.progress);
     try {
       const result = command === 'test' ? await runOnboardingTest(args, deps) : await runOnboardingLogin(args, deps, { sample });
+      if (result?.status === 'needs_human') return io.handoff(result);
       if (opts.json) io.data(result || { status: 'connected' });
     } catch (error) {
       checkIdentity();
       const message = error.publicOnboardingError ? error.message : 'Could not finish this step. Check the Studio address and local project files.';
-      throw Object.assign(new Error(message), { code: error.code, next: [`osuite ${error.code === 'NOT_CONNECTED' ? 'login' : command}`] });
+      throw Object.assign(new Error(message), { code: error.code ?? (error.name === 'TimeoutError' || error.message === 'fetch failed' ? 'NETWORK' : undefined), status: error.status, cause: error.cause, retryAfter: error.retryAfter,
+        next: error.next || [`osuite ${error.code === 'NOT_CONNECTED' ? 'login' : command}`] });
     }
     return;
   }
@@ -1999,16 +2060,16 @@ async function selectIdentity(parsed) {
     personalError = diagnosis.error;
     personalText = personalLine(diagnosisReport.personal);
     if (command === 'doctor') write(personalText);
-  } else if (entry.auth === 'personal' || entry.auth === 'personal or project'
-      || (entry.path === 'approvals approve' && shouldWait(args, opts))) {
+  } else if (entry.auth === 'personal' || entry.auth === 'personal or project') {
     const { personalClient, signedIn } = await import('./cli/personalClient.mjs');
-    if (entry.auth === 'personal' || opts.workspace || signedIn()) {
+    if ((entry.auth === 'personal' && !(entry.path === 'approvals deny' && opts.json)) || opts.workspace || signedIn()) {
       parsed.personal = await personalClient(opts);
+      if (parsed.personal.workspace && !management.has(entry.path) && (entry.path.endsWith(' list') || entry.path === 'approvals')) opts.workspace = parsed.personal.workspace;
       return;
     }
   } else if (opts.workspace && entry.path !== 'approvals approve') throw usage('This command does not use personal workspaces.');
   if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
-  if (opts['base-url'] && !['external configure', 'approvals approve'].includes(entry.path) && !['connect', 'login', 'demo'].includes(command)) {
+  if (opts['base-url'] && !['external configure', 'approvals approve', 'approvals deny'].includes(entry.path) && !['connect', 'login', 'demo'].includes(command)) {
     process.env.OSUITE_BASE_URL = opts['base-url'];
   }
 }
@@ -2017,14 +2078,13 @@ async function main() {
   const parsed = parse(process.argv.slice(2));
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
-  // Field selection must not hide the Studio review link.
-  if (!help && entry?.path === 'approvals approve' && opts.json) opts.json = true;
-  io = output(opts);
+  if (args['no-wait'] || (args.resume && !help)) opts.json = true;
+  opts.command = entry?.path;
+  io = output(opts, help ? null : entry, args);
   if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'confirmations', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
-      const extra = topic === 'agents' ? '\n\n' + helpText(registry.find(item => item.path === 'agents'), pkg.version) : '';
-      return io.data({ topic, text: topics[topic] }, topics[topic] + extra);
+      return io.data({ topic, text: topics[topic], ...(topic === 'agents' && agentGuide) }, topics[topic]);
     }
     return io.data(entry || registry, helpText(entry, pkg.version));
   }
@@ -2044,6 +2104,7 @@ async function main() {
   }
   if (opts.json || opts.quiet || opts['no-input'] || opts['no-color'] || !process.stdin.isTTY || !process.stderr.isTTY) process.env.NO_COLOR = '1';
   if (!command) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) write('Run osuite help agents for unattended use.');
     setOnboardingOutput(write);
     onboardingWelcome();
     return io.flush();
@@ -2057,11 +2118,15 @@ async function main() {
     const { ids } = await import('./cli/preflight.mjs');
     return ids(entry, args, io);
   }
+  checkArguments(parsed);
   if (entry.path === 'policies preview-amount' && args.local) return dispatch(parsed);
   CONTROLLED_TRANSFER_CLI = ['doctor', 'mcp'].includes(command)
     && ['controlled-transfers', 'require-controlled-transfers'].some(key => Object.hasOwn(args, key));
   NATIVE_RUNTIME_DOCTOR = command === 'doctor' && Object.hasOwn(args, 'runtime');
-  checkIdentity = observeResponses({ debug: opts.debug && !opts.json, onRevoked: command === 'mcp' ? () => process.stdin.destroy() : undefined });
+  if (['logs tail', 'approvals watch'].includes(entry.path) && args.wait !== undefined) {
+    opts.signal = AbortSignal.timeout(waitMs(args, Infinity));
+  }
+  checkIdentity = observeResponses({ signal: opts.signal, debug: opts.debug && !opts.json, onRevoked: command === 'mcp' ? () => process.stdin.destroy() : undefined });
   let resume;
   parsed.onWait = command => { resume = command; };
   const interrupt = () => {
@@ -2084,12 +2149,30 @@ async function main() {
       }
     }
     if (personalError && !process.exitCode) throw personalError;
-    if (!['codex', 'mcp'].includes(command)) io.flush(entry);
+    if (!['codex', 'mcp'].includes(command)) {
+      io.flush(entry);
+      if (opts.json && process.exitCode && (process.exitCode !== 5 || command === 'receipts')) {
+        throw Object.assign(new Error('The check failed. Inspect the reported result.'),
+          { code: 'CHECK_FAILED', exit: process.exitCode, next: ['osuite help ' + entry.path] });
+      }
+    }
   } catch (err) {
+    if (opts.signal?.aborted) { checkIdentity(); return; }
+    const reason = err.response?.code ?? err.response?.error?.code ?? err.code;
+    if (opts.json && !err.exit && requiresHumanReview(reason)) {
+      const origin = validatedBaseUrl(parsed.personal?.baseUrl || readConfig().baseUrl);
+      if (origin) {
+        const url = origin + '/approvals';
+        const resume = scoped({ ...opts, workspace: parsed.personal?.workspace }, 'approvals', 'list');
+        io.handoff(handoff('Open the approval inbox in Studio and check the request.', url, resume, null,
+          { studio_url: url, reason }));
+      }
+      throw err;
+    }
     if (err.handoff && parsed.personal) {
-      process.exitCode = 5;
-      return output({ ...opts, json: Boolean(opts.json) }).data({ status: 'needs_human', studio_url: err.handoff },
-        'HUMAN_IN_STUDIO_REQUIRED  A person must do this in Studio.\nOpen  ' + err.handoff);
+      const resume = scoped({ workspace: parsed.personal.workspace, 'base-url': parsed.personal.baseUrl },
+        ...(['keys', 'policies', 'runtimes', 'confirmations', 'agents'].includes(command) ? [command, 'list'] : ['status']));
+      return io.handoff(handoff('Complete this change in Studio and check the result.', err.handoff, resume, null, { studio_url: err.handoff }));
     }
     if (diagnosisReport.personal && !['NOT_CONNECTED', 'DIAGNOSIS_FAILED'].includes(err.code)
         && err !== personalError) {
@@ -2101,11 +2184,15 @@ async function main() {
   } finally { process.removeListener('SIGINT', interrupt); }
 }
 
+// `osuite … | head` closes the pipe early. That is not a failure.
+process.stdout.on('error', error => { if (error.code === 'EPIPE') process.exit(process.exitCode ?? 0); throw error; });
+
 main().catch(error => {
   try { checkIdentity(); }
   catch (fatal) { error = fatal; }
   if (CONTROLLED_TRANSFER_CLI && !['AGENT_IDENTITY_REVOKED', 'DIAGNOSIS_FAILED'].includes(error.code)) {
     error = new Error(/^[A-Z][A-Z0-9_]{0,63}$/.test(error?.code) ? `Matoi ${error.code}` : 'Matoi CONTROLLED_TRANSFER_COMMAND_FAILED');
   }
-  reportError(error, opts?.json ?? process.argv.slice(2).some(arg => /^--json(?:=|$)/.test(arg)));
+  if (opts?.command) error.command = opts.command;
+  reportError(error, opts?.json ?? process.argv.slice(2).some(arg => /^--(?:json|no-wait)(?:=|$)/.test(arg)));
 });

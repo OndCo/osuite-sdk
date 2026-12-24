@@ -27,15 +27,18 @@ const controlled = bool('controlled-transfers', 'Use only controlled transfers o
 const page = [number('limit', 'Maximum results.', 20), number('offset', 'Skip results.', 0)];
 const reason = [value('reason', 'Reason for the decision.'), value('reasoning', 'Alias for --reason.')];
 const out = value('output', 'Write a new file instead of printing the payload.', null, 'o');
-const since = value('since', 'ISO date or duration such as 1h or 7d.');
+const since = value('since', 'ISO date or duration such as 1h, 24h or 7d.');
 const agent = value('agent', 'Filter by agent ID.');
 const evaluator = value('evaluator', 'Studio evaluator ID.');
 const noWait = bool('no-wait', 'Return the Studio link and exit 5 without waiting for a person.');
+const wait = number('wait', 'Wait at most this many seconds. Use 0 for one check.');
+const resume = value('resume', 'Check the saved request with this code.');
 const body = value('body', 'Supply the Studio request as a JSON object instead of individual fields.');
 const policy = [body, value('name', 'Policy name (up to 256 characters).'),
   value('rules', 'Rules as a JSON object. The CLI sends JSON text to Studio.'),
   number('active', 'Use 1 to enable or 0 to disable.'),
   value('agent-ids', 'JSON array of agent IDs. Use [] for all agents.')];
+const full = bool('full', 'Include every recorded field, evidence envelopes too.');
 const exportFields = [
   value('destination', 'Explicit HTTPS destination URL including a path.'),
   value('tool-name', 'Exact tool_name.'), value('data-classification', 'Exact data_classification.'),
@@ -49,7 +52,7 @@ const flags = {
   'policies create': [...policy, value('policy-type', 'Required policy type.')],
   'policies edit': [...policy, value('policy-type', 'Optional check against the existing type. The type cannot change.')],
   'policies export-preapprovals add': [body, ...exportFields],
-  'keys create': [body, value('label', 'Key label.'), value('role', 'Key role.')],
+  'keys create': [body, value('label', 'Key label.'), value('role', 'Key role. Required, member, readonly or admin.')],
   'policies export-preapprovals revoke': [number('version', 'Expected version. Omit to read the active version.')],
   'runtimes posture set': [value('on-guard-unavailable', 'Set block or allow. Strict requires block.'),
     value('agent-id', 'Target this agent.'), value('provider', 'Target this provider.'),
@@ -62,20 +65,23 @@ const flags = {
     value('currency', 'Three-letter uppercase currency code.'), bool('signed', 'Model signed amount evidence.'),
     value('system', 'System touched by the tool.'), value('kind', 'Tool kind, effect or record.', 'effect'),
     value('local', 'Load trusted SDK bindings from a local ESM file without contacting Studio.')],
-  'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page],
-  'approvals watch': [number('interval', 'Polling interval in seconds.', 5)],
-  'approvals approve': [noWait, ...reason.map(flag => ({ ...flag, description: 'Accepted for compatibility. Enter the reason in Studio.' }))],
-  'approvals deny': reason,
-  'approvals list': page, 'approvals show': [],
+  'decisions list': [value('status', 'Filter by action status.'), agent, since, ...page, full],
+  'decisions show': [full],
+  'approvals watch': [wait, number('interval', 'Polling interval in seconds.', 5)],
+  'approvals approve': [wait, noWait, ...reason.map(flag => ({ ...flag, description: 'Accepted for compatibility. Enter the reason in Studio.' }))],
+  'approvals deny': [wait, noWait, ...reason],
+  'confirmations wait': [wait, noWait],
+  'auth login': [wait, noWait, resume, timeout],
+  'approvals list': [...page, full], 'approvals show': [full],
   'receipts get': [out],
-  'logs tail': [agent, value('type', 'Filter by SSE event type.')],
+  'logs tail': [wait, agent, value('type', 'Filter by SSE event type.')],
   'logs export': [since, value('until', 'ISO date or duration.'), value('format', 'csv or json.', 'csv'), out],
   'policies test': [evaluator],
   'policies simulate': [value('policy-type', 'Policy type.'), value('rules', 'Rules as a JSON object.'), number('days', 'History window.', 7), evaluator],
   api: [value('method', 'GET or HEAD.', 'GET', 'X'), option('query', 'repeat', 'Append a k=v query parameter.', [], 'f')],
-  login: [value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
+  login: [wait, noWait, resume, value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
     bool('yes', 'Accept eligible local changes.'), timeout, bool('test', 'Record a test decision.'), bool('no-test', 'Skip the test.')],
-  demo: [timeout],
+  demo: [timeout, wait, noWait, resume],
   doctor: [value('runtime', 'Check sdk or mcp in isolation.'), controlled, bool('require-controlled-transfers', 'Alias for --controlled-transfers.'),
     bool('imports', 'Resolve all public SDK imports offline without credentials.'), value('from', 'Resolve imports from this directory.', '.')],
   mcp: [controlled],
@@ -85,7 +91,7 @@ const flags = {
     value('listen', 'Listen on HOST:PORT or PORT (default host 127.0.0.1). Requires --url.'),
     bool('allow-http-upstream', 'With --listen, allow plain HTTP to a trusted internal upstream.'),
     value('url', 'Streamable HTTP endpoint. Set OSUITE_MCP_UPSTREAM_AUTHORIZATION for authentication.')],
-  try: [number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
+  try: [wait, noWait, value('resume', 'Resume this walkthrough action ID.'), number('timeout-ms', 'Maximum approval wait in milliseconds.', 300000)],
   approvals: page,
   'adapter init': [value('name', 'Name of the adapter.', 'enterprise-runtime'), force],
   'receipts emit': [value('out', 'New directory.'), value('signature', 'hybrid, ed25519 or ml-dsa-65.', 'hybrid'),
@@ -102,7 +108,7 @@ const flags = {
     value('account-model', 'Provider account model.', 'customer_managed'), value('accountModel', 'Alias for --account-model.'),
     value('api-key', 'Provider credential.'), value('account-id', 'Provider account.'), value('expected-source-class', 'Expected verifier class.'), dryRun],
   'external disable': [provider],
-  connect: [...init, timeout, number('poll-interval-ms', 'Time between polls in milliseconds.'),
+  connect: [wait, noWait, resume, value('runtime', 'Select auto, codex, claude, cursor, sdk or mcp.'), ...init, timeout, number('poll-interval-ms', 'Time between polls in milliseconds.'),
     value('agent-id', 'Select the project agent.'), dryRun, value('code', 'Preview code for dry runs.'), bool('migrate-legacy', 'Move legacy MCP files locally.')],
   init,
   'codex exec': [bool('strict', 'Require trusted hooks (default).'), bool('osuite-observe', 'Allow observation only.'),
@@ -155,7 +161,7 @@ export const management = new Set([
 
 function identity(path, handler) {
   if (path === 'adapters check') return 'project credentials';
-  if (path === 'approvals approve') return 'none';
+  if (path === 'approvals approve') return 'personal or project';
   if (['auth', 'workspace', 'confirmations'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
       || management.has(path)) return 'personal';
   if (['status', 'doctor'].includes(handler)) return 'both';
@@ -165,6 +171,15 @@ function identity(path, handler) {
   return 'none';
 }
 
+// The names worth knowing before the first call. A wrong name lists the rest.
+const fields = {
+  'approvals list': 'id agent summary action_type risk_score approval_expires_at review_url',
+  'decisions list': 'id verdict agent summary status action_type risk_score timestamp_start',
+  'decisions show': 'id verdict agent summary status rules error_message output_summary',
+  'decisions explain': 'summary rules business approval execution',
+  'policies list': 'id name policy_type rules active agent_ids',
+  'keys list': 'id key_prefix label role last_used_at revoked_at',
+};
 export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
   const handler = path.split(' ')[0];
@@ -181,8 +196,9 @@ function add(path, summary, usage = '', aliases = []) {
     'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
   }[path];
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
-  registry.push({ path, aliases, summary, ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...globals, ...(confirmable.has(path) ? [noWait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+  const person = confirmable.has(path) || ['login', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
+  registry.push({ path, aliases, summary, ...(person && { person }), ...(fields[path] && { fields: fields[path].split(' ') }), ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
+    flags: [...globals, ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -192,7 +208,7 @@ for (const shell of ['bash', 'zsh', 'fish', 'powershell']) add(`completion ${she
 add('help', 'Show help for a command.', '[command]');
 add('version', 'Print the installed CLI version.', '', ['--version', '-v']);
 add('login', 'Approve this terminal in Studio and configure detected runtimes.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
-add('test', 'Record a test decision in the connected workspace.');
+add('test', 'Record one test decision. It needs no review.');
 add('demo', 'Record a labeled sample in a loopback Demo Studio.', '[--base-url URL]');
 add('doctor', 'Check credentials, Studio and project hooks, or diagnose imports offline.', '[--runtime sdk|mcp] [--controlled-transfers] | --imports [--from DIR]');
 add('ids', 'Build or check governed operation IDs offline.', '<command>');
@@ -201,7 +217,7 @@ add('ids check', 'Validate a governed operation ID.', '<id>');
 add('mcp-proxy', 'Review MCP tool calls over stdio or serve HTTP with --listen HOST:PORT --url URL.',
   '[--label NAME] [--wait SECONDS] [--timeout SECONDS] (-- COMMAND [ARGS...] | --url URL [--listen HOST:PORT [--allow-http-upstream]])');
 add('mcp', 'Serve controlled transfer tools over stdio on Node 24.', '--controlled-transfers');
-add('try', 'Rehearse a fixed terminal acknowledgement.', '[--timeout-ms N]');
+add('try', 'Walk through one harmless test action, including a review in Studio.', '[--timeout-ms N]');
 add('status', 'Show project and personal identities separately.');
 add('auth', 'Manage your personal Studio session.', '<command>');
 add('auth login', 'Sign in personally with a Studio device code.', '[--no-browser] [--base-url ORIGIN]');
@@ -215,14 +231,14 @@ add('explain', 'Preview how CAVA interprets a command.', '"git push origin main"
 add('decisions', 'Browse recorded decisions.', '<command>');
 add('decisions list', 'List recent decisions.', '[--status STATUS] [--agent ID] [--since TIME] [--limit N] [--offset N]');
 add('decisions show', 'Inspect a decision.', '<id>');
-add('decisions explain', 'Explain approval and execution without changing the action.', '<actionId>');
+add('decisions explain', 'Name the rules that applied, the approval and the execution state.', '<actionId>');
 add('decisions trace', 'Read the action trace.', '<id>');
 add('approvals', 'List pending approvals or select a review operation.', '[command]');
 add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
 add('approvals show', 'Render a decision review card.', '<actionId>', ['review']);
 add('approvals watch', 'Poll pending approvals and print changes.', '[--interval SECONDS]');
-add('approvals approve', 'Print the review link and wait in a connected terminal. Only Studio can record the vote.', '<actionId> [--base-url ORIGIN] [--no-wait]', ['approve']);
-add('approvals deny', 'Deny an action subject to Studio authorization.', '<actionId> [--reason TEXT]', ['deny']);
+add('approvals approve', 'Print the review link and wait for the decision. Only a person in Studio can record it.', '<actionId> [--base-url ORIGIN] [--no-wait]', ['approve']);
+add('approvals deny', 'Deny with your personal login. With --json and no personal login, return the review link.', '<actionId> [--reason TEXT]', ['deny']);
 add('confirmations', 'Manage your Studio proposals.', '<command>');
 add('confirmations list', 'List your pending and recent proposals.');
 add('confirmations show', 'Read a proposal and its safe result.', '<id>');
@@ -232,7 +248,7 @@ add('logs', 'Read workspace activity.', '<command>');
 add('logs tail', 'Stream Studio events and resume after disconnects.', '[--agent ID] [--type EVENT]');
 add('logs export', 'Export recent activity within the Studio export window.', '[--since TIME] [--until TIME] [--format csv|json] [-o FILE]');
 add('policies', 'Read, test, simulate and propose changes to policies.', '<command>');
-add('policies list', 'List workspace policies.');
+add('policies list', 'List the policies of this workspace. Built-in controls are not listed.');
 add('policies show', 'Inspect one policy.', '<id>');
 add('policies test', 'Run Studio tests against active policies. Studio records the test run.', '[--evaluator ID]');
 add('policies preview-amount', 'Preview amount rules in Studio or inspect local SDK bindings.',
@@ -262,7 +278,7 @@ add('runtimes posture get', 'Read workspace or project agent posture.', '<runtim
 add('runtimes posture set', 'Merge with the current posture. Studio can tighten directly and requires confirmation for other changes.', '<runtime> <observe|enforce|strict> [--on-guard-unavailable block|allow] [--no-wait]');
 add('keys', 'Manage workspace API keys.', '<command>');
 add('keys revoke', 'Revoke one API key.', '<id>');
-add('keys create', 'Propose an API key. The secret is shown once in the confirming browser only.', '[--label TEXT] [--role ROLE] | --body JSON');
+add('keys create', 'Propose an API key. The secret is shown once in the confirming browser only.', '--role ROLE [--label TEXT] | --body JSON');
 add('keys list', 'List key metadata without secrets.');
 add('api', 'Read a Studio API path. Only GET and HEAD are available.', '<path> [--method GET|HEAD] [--query k=v]');
 add('adapters', 'Inspect runtime coverage. Use osuite coverage check for live revocation coverage.', '[status|coverage|check]', ['coverage']);
@@ -314,7 +330,7 @@ export function closest(word, choices) {
     }
     return row[b.length];
   }
-  return choices.sort((a, b) => distance(word, a) - distance(word, b))[0];
+  return choices.map(choice => [choice, distance(word.slice(0, 256), choice)]).sort((a, b) => a[1] - b[1])[0]?.[0];
 }
 
 export function children(parent = '') {
@@ -347,6 +363,8 @@ export function helpText(entry, version) {
     if (entry.auth !== 'none') {
       lines.push('', 'Identity  ' + entry.auth + (entry.offlineFlag ? ' (none with --' + entry.offlineFlag + ')' : ''));
     }
+    if (entry.person) lines.push('', 'Needs a person  With --json or --no-wait it prints a Studio link for them and exits 5. Run the resume command afterwards.');
+    if (entry.fields) lines.push('', 'JSON fields  ' + entry.fields.join(', '));
   }
   if (entry?.aliases.length) lines.push('', `Aliases  ${entry.aliases.join(', ')}`);
   lines.push('', 'Options', ...(entry?.flags || globals).map(flag => {
@@ -355,7 +373,8 @@ export function helpText(entry, version) {
     return `  ${label.padEnd(32)} ${flag.description}`;
   }));
   if (entry) lines.push('', 'Examples', ...entry.examples.map(line => `  ${line}`));
-  else lines.push('', 'Topics  osuite help identities | agents | exit-codes | json | environment');
+  else lines.push('', 'A person in Studio must finish login, connect, try, auth login, approvals approve and changes to policies, keys or runtimes.',
+    'These commands print a link for them and exit 5 with --json.', '', 'Topics  osuite help identities | agents | exit-codes | json | environment');
   if (!entry) lines.push('', 'Run "osuite help <command>" for usage.');
   return lines.join('\n');
 }

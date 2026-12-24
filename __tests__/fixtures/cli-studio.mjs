@@ -206,7 +206,7 @@ export async function mockStudio() {
         if (method === 'DELETE' && !url.searchParams.get('id')) return fail('INVALID_REQUEST', 400);
         return propose({ POST: 'policy.create', PATCH: 'policy.edit', DELETE: 'policy.delete' }[method], '/policies');
       }
-      if (path === '/api/keys' && method === 'POST') return propose('key.create', '/settings/keys');
+      if ((path === '/api/keys' || path === '/api/orgs/' + org + '/keys') && method === 'POST') return propose('key.create', '/settings/keys');
       if (path === '/api/policies/export-preapprovals') {
         if (method === 'GET') return send({ scopes: state.scopes, org_id: org });
         if (method === 'DELETE') {
@@ -316,7 +316,9 @@ export async function mockStudio() {
     }
     if (path === '/api/actions' && ['GET', 'HEAD'].includes(method)) {
       const actions = state.actions.filter(a => !url.searchParams.get('status') || url.searchParams.get('status') === a.status);
-      return send({ actions: actions.map(a => ({ timestamp_start: new Date().toISOString(), ...a })), total: actions.length });
+      const [offset, limit] = ['offset', 'limit'].map(key => Number(url.searchParams.get(key)) || 0);
+      return send({ actions: actions.slice(offset, limit ? offset + limit : undefined)
+        .map(a => ({ timestamp_start: new Date().toISOString(), ...a })), total: actions.length });
     }
     if (state.approvalCode && path === '/api/actions/act_1/approval-status' && method === 'GET') {
       return fail(state.approvalCode, 403);
@@ -335,7 +337,7 @@ export async function mockStudio() {
       matched_rules: [], amount_source: body.request.signed_amount ? 'signed' : 'display', outcome: 'allow',
       reason_code: 'NO_MATCH', unmapped_tools: [], notes: [],
     });
-    if (path === '/api/actions/act_1') return send({ action });
+    if (path === '/api/actions/act_1') return send({ action: state.actions.find(row => row.action_id === 'act_1' && row.policy_snapshot) ?? action });
     if (path === '/api/actions/act_1/trace') return send({ trace: [action] });
     if (path === '/api/actions/act_1/receipt') return send({ receipt: basic, integrity_reference: { digest } });
     if (path === '/api/approvals/act_1' && method === 'POST') {

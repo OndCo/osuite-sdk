@@ -1,6 +1,6 @@
 {
   "name": "osuite",
-  "version": "2.29.0",
+  "version": "3.0.0",
   "description": "OSuite governed action SDK for AI agents. Approve, replay, prove, and verify runtime decisions.",
   "type": "module",
   "publishConfig": {
@@ -83,6 +83,7 @@
     "action-contract.cjs",
     "approvalStatus.mjs",
     "osuite.js",
+    "errorInfo.mjs",
     "osuite.d.ts",
     "index.cjs",
     "index.d.cts",

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { deviceStep, displayStep, missingSession, scoped, waitMs } from './cli/handoff.mjs';
 import { setupText } from './cli/text.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -242,7 +243,7 @@ async function deliver({ lane, state, envPath, root, args, deps, save, terminal 
     const request = lane.request;
     const poll = () => deps.pollDeviceConnect({
       ...scope, deviceCode: request.device_code, pollToken: request.poll_token,
-      intervalMs: 750, timeoutMs: Math.min(600000, Number(args['poll-timeout-ms']) || (terminal ? 600000 : 12000)),
+      intervalMs: 750, timeoutMs: Math.min(600000, waitMs(args, args.resume ? 0 : terminal ? 600000 : 12000)),
       protocolVersion: 2, onboarding: true,
     });
     const credential = terminal ? await waitForApproval(poll) : await poll();
@@ -268,7 +269,7 @@ async function deliver({ lane, state, envPath, root, args, deps, save, terminal 
 
 function handoffLink(session, baseUrl) {
   const link = new URL(session.verification_uri_complete);
-  if (link.origin !== baseUrl || link.pathname !== '/connect' || link.search !== '?source=login'
+  if (link.origin !== baseUrl || link.username || link.password || link.pathname !== '/connect' || link.search !== '?source=login'
     || link.hash !== `#code=${session.user_code}` || !/^OS-[A-Z0-9]{6}$/.test(session.user_code)) {
     throw failure('HANDOFF', 'Studio returned an invalid authorization link.');
   }
@@ -293,6 +294,10 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     const ui = setupText(print);
     ui.start(Object.keys(detected).filter(key => detected[key]));
     for (const runtime of wanted) releases.push(acquireCredentialLock(root, scopeEnv[runtime]));
+    const command = [sample ? 'demo' : 'login'];
+    if (args.resume && (state?.renew || state?.code !== args.resume)) {
+      throw missingSession(scoped(args, ...command));
+    }
     if (!state || state.renew) {
       const primaryEnv = readCredentialFile(root, envPath);
       const old = state?.lanes.sdk;
@@ -338,18 +343,28 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
       const { device_code, poll_token } = session;
       lanes.sdk.request = { device_code, poll_token };
       state = { version: 1, baseUrl, wanted, sample, lanes, link: handoffLink(session, baseUrl), code: session.user_code,
-        expiresIn: session.expires_in, connectionId: session.connection_id, workspace: state?.workspace, skipped: state?.skipped || [] };
+        expiresAt: Date.now() + (session.expires_in ?? 600) * 1000, expiresIn: session.expires_in,
+        connectionId: session.connection_id, workspace: state?.workspace, skipped: state?.skipped || [] };
       save();
     }
 
     if (!state.lanes.sdk.envDigest) {
       const link = handoffLink({ verification_uri_complete: state.link, user_code: state.code }, baseUrl);
-      ui.wait(state.code, link, state.expiresIn);
-      if (deps.shouldOpenBrowser(args)) deps.openInBrowser(link);
+      const step = deviceStep(args, command, baseUrl, state.code, link,
+        state.expiresAt ?? Date.now() + (state.expiresIn ?? 600) * 1000);
+      if (state.expiresIn == null) step.info.expiry_source = 'local_review_window';
+      if (!state.lanes.sdk.credential && step.immediate && Date.parse(step.info.expires_at) > Date.now()) return step.info;
+      if (!args.json && !args['no-wait']) {
+        displayStep(ui, step.info);
+        if (deps.shouldOpenBrowser(args)) deps.openInBrowser(link);
+      }
       try { await deliver({ lane: state.lanes.sdk, state, envPath, root, args, deps, save, terminal: true }); }
       catch (error) {
+        if (error.code === 'WAIT_TIMEOUT' && args.resume) return step.info;
+        error.next ??= [step.info.resume];
         if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND'].includes(error.code)
           && (!state.lanes.sdk.credential || error.code === 'DEVICE_CONNECT_EXPIRED')) {
+          error.next = [step.restart];
           state.renew = true;
           save();
         }
@@ -435,6 +450,7 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
             state.renew = true;
             save();
           }
+          if (args.json) throw error;
           status('attention', `${labels[runtime]} setup paused. ${error.publicOnboardingError ? error.message : 'Review the project files and resume with osuite login.'}`);
         }
       }
@@ -457,6 +473,10 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
       save();
     } else status('attention', '2/3  Some project runtime changes still need attention. Resume with osuite login.');
 
+    if (!sample && wanted.length && !state.configured && args.json) {
+      throw Object.assign(failure('CONFIGURATION_PENDING', 'Terminal credentials were saved. Review the pending project hook changes before applying them with --yes.'),
+        { next: [scoped(args, 'login').replace(/ --json$/, '')] });
+    }
     if (sample || args.test || (!args['no-test'] && await confirm('Run test now?', { yes: false, 'no-input': args['no-input'] }))) return await runOnboardingTest(args, deps, { sample });
     else {
       ui.test();

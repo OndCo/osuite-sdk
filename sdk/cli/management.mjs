@@ -1,4 +1,5 @@
 import { runtimeId } from './api.mjs';
+import { choice, policyTypes } from './parser.mjs';
 import { usage } from './errors.mjs';
 import { isObject, safeId } from '../runtime/protocol.mjs';
 
@@ -9,7 +10,7 @@ function parseJson(value) {
   try { return JSON.parse(value); } catch { return undefined; } // Never echo request contents.
 }
 
-function requestBody({ _, body, 'no-wait': noWait, ...fields }) {
+function requestBody({ _, body, 'no-wait': noWait, wait, ...fields }) {
   if (body !== undefined) {
     if (Object.keys(fields).length) throw usage('Use --body or individual fields, not both.');
     const data = parseJson(body);
@@ -19,8 +20,9 @@ function requestBody({ _, body, 'no-wait': noWait, ...fields }) {
   return Object.fromEntries(Object.entries(fields).map(([name, value]) => [name.replaceAll('-', '_'), value]));
 }
 
-const policyTypes = ['risk_threshold', 'amount_threshold', 'require_approval', 'block_action_type', 'rate_limit',
-  'webhook_check', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
+function fieldsOnly(data, fields) {
+  for (const key of Object.keys(data)) choice('field in --body', key, fields);
+}
 
 // POST requires JSON text. PATCH accepts the same representation. Preserve
 // already encoded fields, including numeric literals in the original rules.
@@ -42,22 +44,23 @@ function policyBody(args, userId) {
       data[field] = data[alias];
       delete data[alias];
     }
+    fieldsOnly(data, fields);
     if (data.created_by != null && data.created_by !== userId) throw usage('The creator must be the signed-in user.');
     if (data.name == null || data.policy_type == null || data.rules == null) {
       throw usage('Supply --name, --policy-type and --rules or a --body containing all three fields.');
     }
   } else {
+    fieldsOnly(data, fields);
     if (!id.trim() || (Object.hasOwn(data, 'id') && data.id !== id)) throw usage('The policy IDs must match.');
     data.id = id;
     if (data.name == null && data.rules == null && data.active == null && data.agent_ids === undefined) {
       throw usage('Edit at least one of --name, --rules, --active or --agent-ids.');
     }
   }
-  if (Object.keys(data).some(key => !fields.includes(key))) throw usage('Unknown policy field in --body.');
   if (data.name !== undefined && (typeof data.name !== 'string' || !data.name.trim() || data.name.length > 256)) {
     throw usage('Supply a policy name of 1 to 256 characters.');
   }
-  if (data.policy_type !== undefined && !policyTypes.includes(data.policy_type)) throw usage('Invalid policy type.');
+  choice('policy type', data.policy_type, policyTypes);
   if (args.active !== undefined) data.active = Number(args.active);
   if (data.active != null && ![0, 1].includes(data.active) && !(edit && typeof data.active === 'boolean')) {
     throw usage('Use 0 or 1 for --active.');
@@ -88,7 +91,7 @@ function scopeBody(args) {
   const data = requestBody(args);
   const ids = ['tool_name', 'agent_id', 'credential_id'];
   const fields = [...ids, 'data_classification', 'key_fingerprint', 'destination', 'destination_tenant_id', 'expires_at'];
-  if (Object.keys(data).some(key => !fields.includes(key))) throw usage('Unknown export scope field in --body.');
+  fieldsOnly(data, fields);
   if (data.destination_tenant_id != null) ids.push('destination_tenant_id');
   for (const key of ids) {
     if (!safeId(data[key])) throw usage('Supply an exact ID for --' + key.replaceAll('_', '-') + '.');
@@ -142,7 +145,7 @@ async function setPosture(client, args, opts) {
     require_assumption_capture: args['require-assumption-capture'] ?? before.require_assumption_capture,
     approval_timeout_seconds: Number(timeout ?? before.approval_timeout_seconds) };
   const change = { before, proposed: posture };
-  process.stderr.write((opts.json ? JSON.stringify(change) : 'Posture  ' + diff(before, posture)) + '\n');
+  if (!opts.json) process.stderr.write('Posture  ' + diff(before, posture) + '\n');
   try {
     const headers = doc.revision ? { 'If-Match': doc.revision } : undefined;
     const result = await client._request(path, 'POST', { posture, ...target }, target, headers);
@@ -190,9 +193,24 @@ export async function manage(client, { entry, args, opts }, io) {
       return done(await setPosture(client, args, opts));
     case 'policies create': await request('/api/policies', 'POST', policyBody(args, client.userId)); break;
     case 'policies edit': await request('/api/policies', 'PATCH', policyBody(args, client.userId)); break;
-    case 'policies delete': await request('/api/policies?id=' + encoded, 'DELETE'); break;
+    case 'policies delete': {
+      const { policies } = await request('/api/policies');
+      if (!policies.some(row => (row.id || row.policy_id) === id)) {
+        throw Object.assign(new Error('Policy not found.'), { status: 404, next: ['osuite policies list --json'] });
+      }
+      await request('/api/policies?id=' + encoded, 'DELETE');
+      break;
+    }
     case 'policies export-preapprovals add': await request(scopes, 'POST', scopeBody(args)); break;
-    case 'keys create': await request('/api/keys', 'POST', requestBody(args)); break;
+    case 'keys create': {
+      const body = requestBody(args);
+      fieldsOnly(body, ['label', 'role']);
+      // Without a role Studio would propose an admin key. Make the caller say so.
+      if (!body.role) throw usage('Choose a key role with --role member, readonly or admin.');
+      choice('key role', body.role, ['admin', 'member', 'readonly']);
+      await request('/api/orgs/' + encodeURIComponent(client.workspace) + '/keys', 'POST', body);
+      break;
+    }
     default: throw usage(entry.usage);
   }
   // A liberal server response must not expose a key or claim a human vote.
