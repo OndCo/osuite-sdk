@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { sha256 } from '../../sdk/runtime/protocol.mjs';
@@ -329,4 +329,14 @@ describe.each(['claude', 'codex'])('Agent identity refusal in %s', host => {
         decision: 'warn', observe_only: true, authorized: false, code: 'INVALID_AGENT_SIGNATURE' } } : null });
     expect(result.exitCode).toBe(2);
   });
+});
+
+it.each([['stdout'], ['stderr'], ['stdout', 'stderr']])('still blocks when the host has closed %s', async (...closed) => {
+  // Without an installation nothing can be checked, so the hook refuses.
+  const script = `import { runHookProcess } from ${JSON.stringify(path.resolve('sdk/runtime/hook.mjs'))};
+    await runHookProcess({ host: 'claude', event: 'PreToolUse', installDir: '/nonexistent/osuite' }, () => { throw new Error(); });`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+  for (const name of closed) child[name].destroy();
+  child.stdin.end(JSON.stringify(event));
+  expect(await new Promise(resolve => child.on('exit', resolve))).toBe(2);
 });

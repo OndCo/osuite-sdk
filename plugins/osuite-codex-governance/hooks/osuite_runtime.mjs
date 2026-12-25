@@ -9,6 +9,8 @@ import path from "node:path";
 // sdk/runtime/protocol.mjs
 import { createHash, createPrivateKey, sign } from "node:crypto";
 var HOOK_RECORDS_CAPABILITY = "osuite.hook_records.v1";
+var HOOK_START_CAPABILITY = "osuite.hook_start.v1";
+var HOOK_START_TIMEOUT_MS = 3e3;
 var RULE_ROLLOUT_CAPABILITY = "osuite.scoped_rule_rollout.v1";
 var isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 var sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -40,6 +42,9 @@ function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (isObject(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
   return JSON.stringify(value) ?? "null";
+}
+function hookActionId(orgId, { agent_id, runtime_session_id, tool_use_id }) {
+  return `hact_${sha256(canonicalJson([orgId, agent_id, runtime_session_id, tool_use_id]))}`;
 }
 function toolInputDigest(toolName, toolInput) {
   return sha256(canonicalJson({ tool_name: toolName || "", tool_input: toolInput ?? {} }));
@@ -81,6 +86,28 @@ function actionConflict(body) {
   if (!isObject(body) || !["EFFECT_UNRESOLVED", "ALREADY_COMMITTED"].includes(body.code) || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
   return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
 }
+async function hookFetch(url, { body, ...options }) {
+  if (process.env.NODE_USE_ENV_PROXY || /(^|\s)(--use-env-proxy|--import|--require|-r|--loader|--experimental-loader)\b/.test([process.env.NODE_OPTIONS, ...process.execArgv].join(" "))) {
+    return fetch(url, { body, ...options });
+  }
+  const { Agent, request } = await (url.startsWith("https:") ? import("node:https") : import("node:http"));
+  hookFetch.agent ??= new Agent({ keepAlive: true });
+  options.headers = { ...options.headers, "user-agent": "node", "accept-encoding": "identity", ...body === void 0 ? {} : { "content-length": Buffer.byteLength(body) } };
+  return new Promise((resolve, reject) => {
+    request(url, { ...options, agent: hookFetch.agent }, (response) => {
+      const chunks = response.on("error", () => {
+      })[Symbol.asyncIterator]();
+      const cancel = async () => {
+        response.destroy();
+      };
+      resolve({
+        status: response.statusCode,
+        headers: { get: (name) => response.headers[name] ?? null },
+        body: { cancel, getReader: () => ({ read: () => chunks.next(), cancel }) }
+      });
+    }).on("error", reject).on("close", () => reject(new Error("The connection closed without a response"))).end(body);
+  });
+}
 var signingKey;
 function privateKeyFor(material) {
   if (signingKey?.material !== material) {
@@ -93,7 +120,7 @@ function privateKeyFor(material) {
   return signingKey?.key;
 }
 function createApiClient(config, {
-  fetchImpl = globalThis.fetch,
+  fetchImpl = config.fetchImpl ?? globalThis.fetch,
   timeoutMs = 2500,
   maxResponseBytes = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? 1048576 : 262144
 } = {}) {
@@ -293,18 +320,18 @@ function parseMcpToml(text, check) {
     requireSyntax(false);
   }
   function keys() {
-    const path7 = [];
+    const path10 = [];
     do {
       space();
       const name = text[pos] === '"' || text[pos] === "'" ? string2(true) : match(/[\w-]+/y);
-      requireSyntax(name && path7.length < 64);
-      path7.push(name);
+      requireSyntax(name && path10.length < 64);
+      path10.push(name);
       space();
     } while (take("."));
-    return path7;
+    return path10;
   }
-  function descend(parent, path7) {
-    for (const key of path7) {
+  function descend(parent, path10) {
+    for (const key of path10) {
       let child = parent[key] ??= table();
       if (lists.has(child)) child = child.at(-1);
       requireSyntax(child && Object.getPrototypeOf(child) === null && !inline.has(child));
@@ -313,8 +340,8 @@ function parseMcpToml(text, check) {
     return parent;
   }
   function assign(parent, depth) {
-    const path7 = keys(), name = path7.pop();
-    const target = descend(parent, path7);
+    const path10 = keys(), name = path10.pop();
+    const target = descend(parent, path10);
     requireSyntax(!Object.hasOwn(target, name) && take("="));
     space();
     target[name] = value(depth);
@@ -348,9 +375,9 @@ function parseMcpToml(text, check) {
   while (pos < text.length) {
     check();
     if (take("[")) {
-      const list = take("["), path7 = keys(), name = path7.pop();
+      const list = take("["), path10 = keys(), name = path10.pop();
       requireSyntax(take(list ? "]]" : "]"));
-      const parent = descend(root, path7);
+      const parent = descend(root, path10);
       if (list) {
         if (!Object.hasOwn(parent, name)) lists.add(parent[name] = []);
         requireSyntax(lists.has(parent[name]));
@@ -689,9 +716,10 @@ async function collectMcpDestination(data, config, { env = process.env, managedD
 }
 
 // sdk/runtime/hook.mjs
-import { homedir as homedir2 } from "node:os";
+import { homedir as homedir3 } from "node:os";
+import path9 from "node:path";
 import { writeSync } from "node:fs";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomBytes, randomUUID as randomUUID4 } from "node:crypto";
 
 // sdk/runtime/state.mjs
 import fs from "node:fs";
@@ -700,6 +728,56 @@ import path2 from "node:path";
 import { randomUUID } from "node:crypto";
 var MAX_STATE_BYTES = 2 * 1024 * 1024;
 var MAX_STATE_CHECKS = 3;
+var LOCK_WAIT_MS = 2e3;
+var ABANDONED_LOCK_MS = 1e4;
+var pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+var lockIdentity = (lock) => {
+  try {
+    const { ino, mtimeMs } = fs.lstatSync(lock);
+    return `${ino}:${mtimeMs}`;
+  } catch {
+    return null;
+  }
+};
+function clearAbandonedLock(lock) {
+  const abandoned = (file) => {
+    try {
+      return Math.abs(Date.now() - fs.lstatSync(file).mtimeMs) > ABANDONED_LOCK_MS;
+    } catch {
+      return false;
+    }
+  };
+  if (!abandoned(lock)) return;
+  const claim = `${lock}.clear`;
+  try {
+    fs.mkdirSync(claim, { mode: 448 });
+  } catch {
+    if (abandoned(claim)) try {
+      fs.rmdirSync(claim);
+    } catch {
+    }
+    return;
+  }
+  try {
+    if (abandoned(lock)) fs.rmdirSync(lock);
+  } catch {
+  } finally {
+    fs.rmdirSync(claim);
+  }
+}
+function takeLock(lock, wait) {
+  for (const deadline = Date.now() + LOCK_WAIT_MS; ; ) {
+    try {
+      fs.mkdirSync(lock, { mode: 448 });
+      return lockIdentity(lock);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (!wait || Date.now() > deadline) throw new Error("Runtime state is busy");
+      clearAbandonedLock(lock);
+      pause(3 + Math.random() * 12);
+    }
+  }
+}
 function checkedFile(filename) {
   for (let attempt = 0; attempt < MAX_STATE_CHECKS; attempt++) {
     try {
@@ -715,7 +793,7 @@ function checkedFile(filename) {
   }
   throw new Error("Runtime state changed during inspection");
 }
-function createStateStore(config) {
+function createStateStore(config, { wait = false } = {}) {
   const root = path2.resolve(config.stateDir || path2.join(os.tmpdir(), `osuite-node-${process.getuid?.() ?? "user"}`));
   fs.mkdirSync(root, { recursive: true, mode: 448 });
   const rootStat = fs.lstatSync(root);
@@ -766,7 +844,7 @@ function createStateStore(config) {
       try {
         fd = fs.openSync(pending2, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 384);
         fs.writeFileSync(fd, bytes);
-        if (name !== "posture-storage-probe" && !name.startsWith("session:")) fs.fsyncSync(fd);
+        if (name !== "posture-storage-probe" && !/^(session|operation):/.test(name)) fs.fsyncSync(fd);
         fs.closeSync(fd);
         fd = void 0;
         checkedFile(file);
@@ -786,18 +864,14 @@ function createStateStore(config) {
     },
     update(name, transform) {
       const lock = `${filename(name)}.lock`;
-      try {
-        fs.mkdirSync(lock, { mode: 448 });
-      } catch (error) {
-        if (error.code === "EEXIST") throw new Error("Runtime state is busy");
-        throw error;
-      }
+      const mine = takeLock(lock, wait);
       try {
         const next = transform(store.read(name));
+        if (lockIdentity(lock) !== mine) throw new Error("Runtime state is busy");
         store.write(name, next);
         return next;
       } finally {
-        fs.rmdirSync(lock);
+        if (lockIdentity(lock) === mine) fs.rmdirSync(lock);
       }
     }
   };
@@ -891,8 +965,8 @@ function sharedProjectRoot(root, stat, relative, create) {
   if (!checkDirectory(storage, { create, privateMode: true }) || !checkDirectory(privateRoot, { create, privateMode: true })) return null;
   return privateRoot;
 }
-function safePath(projectRoot, relativePath, { create = false } = {}) {
-  const project = fs2.realpathSync(projectRoot);
+function safePath(projectRoot2, relativePath, { create = false } = {}) {
+  const project = fs2.realpathSync(projectRoot2);
   const relative = projectPath(project, relativePath);
   const projectStat = checkDirectory(project, { allowGroupWrite: true });
   const shared = POSIX && (projectStat.mode & 16) !== 0;
@@ -949,10 +1023,10 @@ function syncDirectory(directory) {
     fs2.closeSync(fd);
   }
 }
-function inspectCredentialFile(projectRoot, relativePath) {
+function inspectCredentialFile(projectRoot2, relativePath) {
   const result3 = { relativePath, exists: false, safe: false, problems: [], mode: null, storagePath: relativePath };
   try {
-    const target = safePath(projectRoot, relativePath);
+    const target = safePath(projectRoot2, relativePath);
     result3.storagePath = target.root && target.root !== target.project ? target.absolute : relativePath;
     result3.exists = Boolean(target.stat);
     if (target.stat) {
@@ -975,12 +1049,12 @@ function assertPrivateFile(stat) {
     throw credentialPathError("CREDENTIAL_FILE_PERMISSIONS", "Unsafe credential file mode: set mode 0600 and rotate if the credential was exposed.");
   }
 }
-function readCredentialFile(projectRoot, relativePath, { maxBytes = Infinity, checkGit = true } = {}) {
-  const target = safePath(projectRoot, relativePath);
+function readCredentialFile(projectRoot2, relativePath, { maxBytes = Infinity, checkGit = true } = {}) {
+  const target = safePath(projectRoot2, relativePath);
   if (!target.stat) return null;
   assertPrivateFile(target.stat);
   if (checkGit) {
-    const inspection = inspectCredentialFile(projectRoot, relativePath);
+    const inspection = inspectCredentialFile(projectRoot2, relativePath);
     if (!inspection.safe) throw credentialPathError("CREDENTIAL_FILE_UNSAFE", `Unsafe credential file: ${relativePath} (${inspection.problems.join("; ")}).`);
   }
   const fd = fs2.openSync(target.absolute, fs2.constants.O_RDONLY | fs2.constants.O_NONBLOCK | NOFOLLOW);
@@ -1020,7 +1094,7 @@ function readDotenv(installDir, filename = ".env") {
     if (fd !== void 0) closeSync(fd);
   }
 }
-function loadRuntimeConfig({ installDir, env = process.env, host = "claude", runtimeId } = {}) {
+function loadRuntimeConfig({ installDir, env = process.env, host = "claude", runtimeId, scope } = {}) {
   const plugin = runtimeId === "codex_plugin";
   const hardened = plugin || host === "cursor";
   const directory = installDir && path4.basename(path4.resolve(installDir));
@@ -1032,16 +1106,20 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
     const value = Number(get(name, fallback));
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
+  const user = project && scope === "user";
+  const hostProject = user && host === "claude" && path4.isAbsolute(env.CLAUDE_PROJECT_DIR || "") ? env.CLAUDE_PROJECT_DIR : void 0;
   const defaultMode = host === "cursor" ? "observe" : "enforce";
   const requestedMode = get("HOOK_MODE", null);
   const mode = requestedMode === null ? defaultMode : ["observe", "enforce", "strict"].includes(requestedMode) ? requestedMode : "strict";
   return {
     host,
     ...plugin ? { pluginRoot: installDir } : {},
-    projectRoot: project ? path4.dirname(path4.resolve(installDir)) : void 0,
+    projectRoot: user ? hostProject : project ? path4.dirname(path4.resolve(installDir)) : void 0,
     ruleRolloutCapability: get("SCOPED_RULE_ROLLOUT") === "1" ? RULE_ROLLOUT_CAPABILITY : void 0,
     runtimeId: get("RUNTIME_ADAPTER_ID", runtimeId || (host === "cursor" ? "cursor_hooks" : host === "codex" ? "codex_hooks" : "claude_code_hooks")),
     agentId: get("AGENT_ID", plugin ? "codex-plugin-runtime" : host === "cursor" ? "cursor" : host === "codex" ? "codex" : "claude-code"),
+    // What people see in place of the ID. It never decides anything.
+    agentName: get("AGENT_NAME").replace(/[\0-\x1f]/g, "").trim().slice(0, 80),
     orgId: get("ORG_ID"),
     provider: get("RUNTIME_PROVIDER") || null,
     baseUrl: get("BASE_URL").replace(/\/+$/, ""),
@@ -1057,8 +1135,8 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
     approvalWaitMs: number("APPROVAL_WAIT_SECONDS", 30, 0, 40) * 1e3,
     stopWaitMs: number("STOP_WAIT_SECONDS", 0, 0, 40) * 1e3,
     installCheck: get("HOOK_CHECK") === "1",
-    installChannel: get("INSTALL_CHANNEL", plugin ? "plugin" : "project_settings"),
-    settingsScope: get("SETTINGS_SCOPE", plugin ? "managed" : "project"),
+    installChannel: get("INSTALL_CHANNEL", plugin ? "plugin" : user ? "user_settings" : "project_settings"),
+    settingsScope: get("SETTINGS_SCOPE", plugin ? "managed" : user ? "user" : "project"),
     trustedProjectRequired: get("TRUSTED_PROJECT_REQUIRED", hardened ? "true" : "false") === "true",
     runtimeSessionId: get("RUNTIME_SESSION_ID"),
     runtimePermissionMode: get("RUNTIME_PERMISSION_MODE"),
@@ -1153,7 +1231,8 @@ function configurationOnly(document) {
     "revision",
     "issued_at",
     "valid_until",
-    ...document.rule_rollout ? ["rule_rollout"] : []
+    ...document.rule_rollout ? ["rule_rollout"] : [],
+    ...document.hook_start ? ["hook_start"] : []
   ].map((key) => [key, document[key]]));
 }
 function mac(document, config, generation = 0, rejected = false, fenceId = null) {
@@ -1233,9 +1312,43 @@ function invalidatePostureCache(config, store, now = Date.now()) {
     return signedCache(latest?.document || null, config, generation, true, id);
   }), config, now);
 }
+function savePosture(config, store, document, { id, generation }, now) {
+  return cacheEntry(store.update("posture", (value) => {
+    const latest = cacheEntry(value, config, now), previous = latest?.document;
+    const currentFence = readFence(store, config);
+    if (!currentFence.valid || currentFence.id !== id || (latest?.generation || 0) !== generation) return value;
+    return previous && (Date.parse(previous.issued_at) > Date.parse(document.issued_at) || !preservesRolloutFloor(previous, document)) ? value : signedCache(document, config, generation, false, id);
+  }), config, now);
+}
+function keptPosture(config, { store, now = Date.now() }, local) {
+  const rejectionFence = captureRejectionFence(config, store);
+  const document = readEntry(store, config, now)?.document;
+  if (!rejectionFence.valid || rejectionFence.rejected || document?.hook_start !== HOOK_START_CAPABILITY || document.rule_rollout?.enabled || effectiveMode(local, document.posture.mode).mode === "observe") return null;
+  return {
+    available: true,
+    blocked: false,
+    source: "cache",
+    posture: document.posture,
+    remote_mode: document.posture.mode,
+    revision: document.revision,
+    validUntil: document.valid_until,
+    orgId: document.org_id,
+    credentialId: document.credential_id,
+    ruleRollout: document.rule_rollout,
+    bundleHookRecords: true,
+    rejectionFence,
+    // Keep them fresh for a call that cannot reach the server.
+    confirm({ revision, issued_at, valid_until } = {}) {
+      const renewed = { ...document, issued_at, valid_until };
+      if (revision === document.revision && Date.parse(document.valid_until) - now < 3e4 && validDocument(renewed, config, now)) {
+        savePosture(config, store, renewed, rejectionFence, now);
+      }
+    }
+  };
+}
 async function resolveRemotePosture(config, dependencies) {
   const local = config.mode === config.defaultMode ? null : config.mode;
-  const result3 = await readRemotePosture(config, dependencies, local);
+  const result3 = dependencies.kept && keptPosture(config, dependencies, local) || await readRemotePosture(config, dependencies, local);
   const remote = result3.remote_mode ?? (result3.source === "remote" ? result3.posture.mode : null);
   const selected = remote ? effectiveMode(local, remote) : effectiveMode(result3.posture.mode, null);
   const posture = { ...result3.posture, mode: selected.mode };
@@ -1315,13 +1428,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   if (validResponse && preservesRolloutFloor(cached, response.body) && (!cached || Date.parse(response.body.issued_at) >= Date.parse(cached.issued_at))) {
     const document = configurationOnly(response.body);
     try {
-      const saved = store.update("posture", (value) => {
-        const latest = cacheEntry(value, config, now), previous = latest?.document;
-        const currentFence = readFence(store, config);
-        if (!currentFence.valid || currentFence.id !== startedFence.id || (latest?.generation || 0) !== startedGeneration) return value;
-        return previous && (Date.parse(previous.issued_at) > Date.parse(document.issued_at) || !preservesRolloutFloor(previous, document)) ? value : signedCache(document, config, startedGeneration, false, startedFence.id);
-      });
-      entry = cacheEntry(saved, config, now);
+      entry = savePosture(config, store, document, rejectionFence, now);
       cached = entry?.document;
       if (rejectionFenceUnchanged(config, store, rejectionFence) && cached && canonicalJson(cached) === canonicalJson(document)) {
         return {
@@ -1346,7 +1453,8 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   }
   const posture = offlinePosture(localPosture(config), cached?.posture);
   const fenced = !rejectionFenceUnchanged(config, store, rejectionFence);
-  if (!rejected && !entry?.rejected && !fenced && !(capable && response.ok) && cached && Date.parse(cached.valid_until) > now && validNegotiation(cached, config, now)) {
+  const superseded = validResponse && cached && Date.parse(cached.issued_at) >= Date.parse(response.body.issued_at);
+  if (!rejected && !entry?.rejected && !fenced && !(capable && response.ok && !superseded) && cached && Date.parse(cached.valid_until) > now && validNegotiation(cached, config, now)) {
     if (capable && !matchesAcknowledgement(cached, acknowledged)) return { available: false, blocked: true, source: "unavailable", posture, revision: cached.revision };
     return {
       available: true,
@@ -1371,6 +1479,9 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
     rejectionFence
   };
 }
+
+// sdk/runtime/context.mjs
+import path8 from "node:path";
 
 // sdk/runtime/command-form.mjs
 var MAX_SHELL_COMMAND = 64e3;
@@ -1660,7 +1771,10 @@ function classifyShell(command, cwd = "", depth = 0) {
 
 // sdk/runtime/git.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import path6 from "node:path";
 function collectGitPublication(command, cwd = process.cwd(), env = process.env) {
   const match = /^git push ([A-Za-z0-9][A-Za-z0-9_-]*) ([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(command);
   if (!match || match[0] !== command || ["GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some((key) => env[key])) return null;
@@ -1705,6 +1819,140 @@ function collectGitPublication(command, cwd = process.cwd(), env = process.env) 
     return null;
   }
 }
+var LEAVES_FOLDER = /(?:^|[\s;&|({'"`])(?:cd|chdir|pushd)(?:[\s<>&]|$)|\sgit\s+-C\b|^git\s+-C\b|--git-dir|--work-tree|(?:^|[\s;&|({'"`])(?:env|sudo)(?=\s)[^;|&\n]*?\s(?:-\w*[CD]|--chdir)|-execdir\b|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CONFIG\w*)=/;
+function currentProject(folder, opened = null) {
+  const root = projectRoot(folder, opened)?.root;
+  return root ? { id: sha256(root).slice(0, 16), name: path6.basename(root).slice(0, 80) || root } : null;
+}
+var sameProject = (one, other) => one !== null && other !== null && projectRoot(one)?.root === projectRoot(other)?.root;
+function projectFolder(folder, opened = null) {
+  const found = projectRoot(folder, opened);
+  if (!found) return null;
+  const { root, start, real } = found, up = path6.relative(root, start).split(path6.sep).filter(Boolean).length;
+  const written = path6.resolve(folder, ...Array(up).fill(".."));
+  return real(written) === root ? written : root;
+}
+function projectRoot(folder, opened = null) {
+  if (typeof folder !== "string" || !path6.isAbsolute(folder)) return null;
+  const real = (value) => {
+    try {
+      return realpathSync(value);
+    } catch {
+      const above = path6.dirname(value);
+      return above === value ? value : path6.join(real(above), path6.basename(value));
+    }
+  };
+  const start = real(folder), session = typeof opened === "string" && path6.isAbsolute(opened) ? real(opened) : null;
+  let root = session && !path6.relative(session, start).startsWith("..") ? session : start;
+  for (let at = start; ; at = path6.dirname(at)) {
+    if (existsSync(path6.join(at, ".git"))) {
+      root = at;
+      break;
+    }
+    if (at === path6.dirname(at)) break;
+  }
+  return { root, start, real };
+}
+var QUOTED = /'[^']*'|"(?:\\[^]|[^"\\$`]|\$(?![({\\]))*"/y;
+var TAKES_MESSAGE = /^\s*(?:git\s+(?:commit|merge|tag|stash|notes)|(?:gh|glab|hub)\s+(?:pr|mr|issue|release))\s(?:[^]*\s)?(?:-[aqsSv]*m|--(?:message|title|body|notes))[ \t=]*$/;
+function quotedDocument(text, at) {
+  const [opening, , word] = /^"\$\(cat <<[ \t]*(['"])(\w+)\1\n/.exec(text.slice(at, at + 200)) || [];
+  if (!opening) return null;
+  const from = at + opening.length, end = text.indexOf(`
+${word}
+`, from - 1) + 1;
+  const bracket = end && text.slice(from, end).indexOf(")");
+  if (!end || bracket >= 0 && /["$`]/.test(text.slice(from + bracket, end))) return null;
+  const close = /\s*\)"/y;
+  close.lastIndex = end + word.length + 1;
+  return close.test(text) ? text.slice(at, close.lastIndex) : null;
+}
+function withoutMessages(text) {
+  let said = "", steps = "", step = 0;
+  for (let at = 0; at < text.length; ) {
+    const char = text[at], next = text[at + 1];
+    if (char === "\\") {
+      said += next === "\n" ? " " : text.slice(at, at + 2);
+      steps += next === "\n" ? "" : /\w/.test(next) ? next : "_";
+      at += 2;
+    } else if (char === "'" || char === '"') {
+      QUOTED.lastIndex = at;
+      const quoted = text[at - 1] !== "$" && (QUOTED.exec(text)?.[0] ?? quotedDocument(text, at));
+      if (!quoted) return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
+      said += TAKES_MESSAGE.test(said.slice(step)) ? "_" : quoted;
+      steps += /^.[\w./~@:=+-]*.$/.test(quoted) ? quoted.slice(1, -1) : "_";
+      at += quoted.length;
+    } else if (char === "#" && /^$|[\s;&|()]$/.test(said) || char === "<" && next === "<" || char === "`") {
+      return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
+    } else {
+      said += char;
+      steps += char;
+      at += 1;
+      if (/[\n;&|(){}]/.test(char)) step = said.length;
+    }
+  }
+  return { said, steps };
+}
+var FOLDER = String.raw`('[^']*'|"[^"$\`\\]*"|[^\s'"$\`\\*?[\]{};|&<>()]+)`;
+var ENTERS = new RegExp(String.raw`^\s*cd\s+${FOLDER}\s*&&`);
+var NAMES = new RegExp(String.raw`^\s*git\s+-C\s+${FOLDER}\s`);
+function workingFolder(command, cwd) {
+  const entered = ENTERS.exec(command), found = entered || NAMES.exec(command);
+  const { said, steps } = withoutMessages(found ? command.slice(found[0].length) : command);
+  if ([said, said.replace(/\$?['"]|\\/g, ""), steps].some((words) => LEAVES_FOLDER.test(words)) || found && !entered && /\b(?:git|gh|glab|hub)\b/.test(said)) return null;
+  if (!found) return cwd;
+  const folder = found[1].replace(/^~(?=\/|$)/, homedir2).replace(/^(['"])(.*)\1$/s, "$2");
+  if (/^[-~]/.test(folder) || process.env.CDPATH && !/^\.{0,2}\//.test(folder)) return null;
+  const real = (place) => {
+    try {
+      return realpathSync(place);
+    } catch {
+      return null;
+    }
+  };
+  const here = real(cwd), target = path6.resolve(cwd, folder), there = real(target);
+  if (!there || !path6.isAbsolute(folder) && (!here || there !== real(path6.resolve(here, folder)))) return null;
+  return entered && /(?<![&<>|])&(?!&)/.test(steps) && (!here || projectRoot(here).root !== projectRoot(there).root) ? null : target;
+}
+function readRepository(cwd) {
+  const until = performance.now() + 1e3;
+  const git = (...args) => {
+    const { error, status, stdout, stderr } = spawnSync2("git", args, {
+      cwd,
+      env: { ...process.env, LC_ALL: "C" },
+      encoding: "utf8",
+      timeout: Math.max(1, Math.floor(until - performance.now())),
+      maxBuffer: 16777216,
+      windowsHide: true
+    });
+    return { text: !error && (status === 0 || status === 1) ? stdout.trim() : void 0, outside: status === 128 && /not a git repository/i.test(stderr) };
+  };
+  const head = git("symbolic-ref", "-q", "HEAD");
+  if (head.text === void 0) return head.outside ? null : void 0;
+  const refs = git("show-ref", "--head", "--heads", "--tags").text, settings = git("config", "--get-regexp", "^(remote|branch|push|url)[.]").text;
+  return refs === void 0 || settings === void 0 ? void 0 : { head: head.text, refs, settings };
+}
+var setting = (settings, name) => settings.split("\n").findLast((line) => line.startsWith(`${name} `))?.slice(name.length + 1);
+var TO_UPSTREAM = ["upstream", "tracking"];
+function pushedBranch({ head, settings }) {
+  const branch = /^refs\/heads\/(\S{1,200})$/.exec(head)?.[1];
+  const how = setting(settings, "push.default");
+  if (!branch || how === "matching" || /^remote\..+\.(?:push |mirror(?! false$))/m.test(settings)) return void 0;
+  return TO_UPSTREAM.includes(how) ? setting(settings, `branch.${branch}.merge`)?.replace(/^refs\/heads\//, "") ?? branch : branch;
+}
+function renamesBranches({ settings }) {
+  return /^remote\..+\.push /m.test(settings) || TO_UPSTREAM.includes(setting(settings, "push.default")) && Array.from(settings.matchAll(/^branch\.(.+)\.merge (?:refs\/heads\/)?(.+)$/gm)).some(([, branch, updated]) => branch !== updated);
+}
+var USES_REPOSITORY = /\bgit\b[^\n;|&]*\s(?:push|merge|rebase|reset|revert|cherry-pick|clean|update-ref|branch\s+-\S*(?:[dDmMfcC]\b|delete|move|force|copy))|\b(?:gh|glab|hub)\s/;
+var THIS_RUN = randomUUID3();
+function repositoryEvidence(command, cwd = process.cwd(), callId = THIS_RUN, named = cwd) {
+  if (!USES_REPOSITORY.test(command)) return {};
+  const folder = workingFolder(command, cwd), known = folder !== null && (named === cwd || sameProject(folder, workingFolder(command, named)));
+  const state = known ? readRepository(folder) : void 0;
+  if (state === null) return {};
+  const pushes = state && /\bgit\b[^\n;|&]*\spush\b/.test(command), branch = pushes && pushedBranch(state);
+  return { ...branch ? { git_push_branch: branch } : {}, ...pushes && renamesBranches(state) ? { git_push_renames: true } : {}, git_state: state ? sha256(canonicalJson(state)) : `unknown:${callId}` };
+}
 function validateGitPublication(context, payload) {
   try {
     const expected = JSON.parse(context.input_summary || "{}").git_publication;
@@ -1719,7 +1967,7 @@ function validateGitPublication(context, payload) {
 }
 
 // sdk/runtime/coding-agent-facts.mjs
-import { posix as path6 } from "node:path";
+import { posix as path7 } from "node:path";
 var FILE_READERS = /* @__PURE__ */ new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "jq", "rg", "grep", "base64", "xxd", "od", "openssl", "sort", "diff"]);
 var FILE_WRITERS = /* @__PURE__ */ new Set(["rm", "mv", "cp", "install", "chmod", "chown", "touch", "mkdir", "rmdir", "tee", "truncate"]);
 var FILE_COPIERS = /* @__PURE__ */ new Set(["cp", "install"]);
@@ -1729,7 +1977,7 @@ var WRITE_TOOLS = /* @__PURE__ */ new Set(["Write", "Edit", "MultiEdit", "Notebo
 var READ_TOOLS = /* @__PURE__ */ new Set(["Read", "Grep", "Glob", "ViewImage"]);
 var OPAQUE_COMMANDS = /* @__PURE__ */ new Set(["eval", "xargs", "source", "."]);
 var SECRET_PATH = /(?:^|\/)(?:\.env(?:\.(?!(?:example|sample|template)(?:\.|$))[\w.-]+)?|\.git-credentials|\.netrc|\.npmrc|\.aws\/(?:credentials|sso\/cache(?:\/.*)?)|\.ssh\/[^/]+(?<!\.pub)|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.osuite-project-credentials\/.*|id_(?:rsa|ed25519|ecdsa)|[^/]+\.(?:key|p12)|etc\/(?:shadow|gshadow))(?:$|\/)/i;
-var PROJECT_MANAGED = /(?:^|\/)(?:CLAUDE\.md|AGENTS\.md|\.claude\.md|\.mcp\.json|\.claude\/(?:CLAUDE\.md|settings(?:\.local)?\.json|hooks\/.*|rules\/.*)|\.codex\/(?:config\.toml|hooks\.json|hooks\/.*|rules\/.*)|\.cursor\/(?:hooks\.json|hooks\/.*|rules\/.*)|\.osuite\/(?:hooks\/.*|rules\/.*|config\.json))$/i;
+var PROJECT_MANAGED = /(?:^|\/)(?:CLAUDE\.md|AGENTS\.md|\.claude\.md|\.mcp\.json|\.claude\/(?:CLAUDE\.md|settings(?:\.local)?\.json|rules\/.*)|\.codex\/(?:config\.toml|hooks\.json|rules\/.*)|\.cursor\/(?:hooks\.json|rules\/.*)|\.(?:claude|codex|cursor)\/(?:(?:hooks|runtime)\/.*|\.env(?:\.identity\.json)?)|\.osuite\/(?:(?:hooks|rules|secrets|machine)\/.*|config\.json|\.env(?:\.identity\.json)?))$/i;
 var MCP_ID = /^mcp__[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+$/;
 function strings(values) {
   return values.filter((value) => typeof value === "string" && value.length > 0 && value.length <= 512);
@@ -1810,22 +2058,22 @@ function networkArguments(executable, args, scope, facts) {
 function trackFile(raw, scope, facts, write = false) {
   if (typeof raw !== "string" || !raw || raw.length > 512 || raw.includes("\0") || raw.includes("://")) return;
   const file = raw.replaceAll("\\", "/");
-  const relative = scope.root && !file.startsWith("~") ? path6.relative(scope.root, path6.resolve(scope.cwd || scope.root, file)) : path6.normalize(file).replace(/^\.\//, "");
+  const relative = scope.root && !file.startsWith("~") ? path7.relative(scope.root, path7.resolve(scope.cwd || scope.root, file)) : path7.normalize(file).replace(/^\.\//, "");
   if (!write) {
-    if (SECRET_PATH.test(path6.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
+    if (SECRET_PATH.test(path7.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
     return;
   }
-  if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|(?:rules|hooks)\/.*)$/i.test(file)) {
+  if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|\.env(?:\.identity\.json)?|(?:rules|hooks|runtime)\/.*)$/i.test(file) || /^~?\/(?:[^/]+\/)*\.osuite\/(?:machine|secrets)\/.*$/i.test(file)) {
     facts.managed_write = true;
   }
-  if (relative && relative !== ".." && !relative.startsWith("../") && !path6.isAbsolute(relative)) facts.write_paths.add(relative);
+  if (relative && relative !== ".." && !relative.startsWith("../") && !path7.isAbsolute(relative)) facts.write_paths.add(relative);
 }
 function shellFacts(command, scope, facts, depth = 0) {
   if (!command || isStdoutPrintf(command)) return;
   const parsed = parseShell(command);
   for (const segment of parsed.segments) {
     const argv = unwrapShellArgv(segment);
-    const executable = path6.basename(argv[0] || "").toLowerCase();
+    const executable = path7.basename(argv[0] || "").toLowerCase();
     const args = argv.slice(1);
     const operands = targets(args);
     if (!executable || OPAQUE_COMMANDS.has(executable)) facts.opaque_dispatch = true;
@@ -1858,7 +2106,7 @@ function shellFacts(command, scope, facts, depth = 0) {
       for (const source of sources) trackFile(source, scope, facts);
       trackFile(destination, scope, facts, true);
       if (destination && destinationIsDirectory) {
-        for (const source of sources) trackFile(path6.join(destination, path6.basename(source)), scope, facts, true);
+        for (const source of sources) trackFile(path7.join(destination, path7.basename(source)), scope, facts, true);
       }
     } else if (FILE_WRITERS.has(executable) || inPlace) {
       for (const operand of operands) trackFile(operand, scope, facts, true);
@@ -1874,7 +2122,7 @@ function shellFacts(command, scope, facts, depth = 0) {
     const force = rmFlags.some((arg) => arg === "--force" || /^-[^-]*f/.test(arg));
     if (executable === "rm" && recursive && force && operands.some((file) => {
       if (!scope.root || file.startsWith("~") || /[\$*`?\[]/.test(file)) return true;
-      const target = path6.relative(scope.root, path6.resolve(scope.cwd || scope.root, file));
+      const target = path7.relative(scope.root, path7.resolve(scope.cwd || scope.root, file));
       return !target || target === ".." || target.startsWith("../");
     })) facts.destructive = true;
     const globalOptions = /* @__PURE__ */ new Set(["-n", "--namespace", "--context", "--kubeconfig", "--server", "--cluster", "--user"]);
@@ -1886,7 +2134,7 @@ function shellFacts(command, scope, facts, depth = 0) {
 function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, workspaceRoot, { completeLists = false } = {}) {
   const input = isObject(value) ? value : {};
   const facts = { schema_version: "osuite.coding_agent_facts.v1", egress_domains: /* @__PURE__ */ new Set(), write_paths: /* @__PURE__ */ new Set() };
-  const scope = { root: typeof workspaceRoot === "string" && path6.isAbsolute(workspaceRoot) ? path6.normalize(workspaceRoot) : "", cwd };
+  const scope = { root: typeof workspaceRoot === "string" && path7.isAbsolute(workspaceRoot) ? path7.normalize(workspaceRoot) : "", cwd };
   if (["Bash", "Shell", "exec_command"].includes(tool2)) shellFacts(typeof input.command === "string" ? input.command : "", scope, facts);
   if (typeof tool2 === "string" && tool2.startsWith("mcp__")) {
     facts.mcp_tool = MCP_ID.test(tool2) ? tool2 : "unresolved";
@@ -1938,10 +2186,12 @@ function summarizeFields(input, redactEdits = true) {
     key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
   ]));
 }
-function deriveToolUseId(data) {
+function hostCallId(data) {
   const explicit = data.tool_use_id ?? data.event_id ?? data.id;
-  if ((typeof explicit === "string" || typeof explicit === "number") && String(explicit)) return String(explicit);
-  return `tool_${sha256(canonicalJson({ session_id: data.session_id || "", tool_name: data.tool_name || "", tool_input: data.tool_input ?? {} })).slice(0, 32)}`;
+  return (typeof explicit === "string" || typeof explicit === "number") && String(explicit) ? String(explicit) : void 0;
+}
+function deriveToolUseId(data) {
+  return hostCallId(data) ?? `tool_${sha256(canonicalJson({ session_id: data.session_id || "", tool_name: data.tool_name || "", tool_input: data.tool_input ?? {} })).slice(0, 32)}`;
 }
 function deriveSessionId(data, config) {
   const explicit = data.session_id || config.runtimeSessionId;
@@ -1983,11 +2233,13 @@ function autonomySignal(data, config) {
 }
 function genericContext(tool2, input, capture = "summary") {
   const serialized = canonicalJson(input), lower = `${tool2} ${serialized}`.toLowerCase();
-  let host = "";
-  try {
-    host = new URL(serialized.match(/https?:\/\/[^\s"\\<>]+/)?.[0]).hostname.toLowerCase();
-  } catch {
-  }
+  const host = (serialized.match(/https?:\/\/[^\s"\\<>]+/g) || []).slice(0, 50).flatMap((address) => {
+    try {
+      return [new URL(address).hostname.toLowerCase()];
+    } catch {
+      return [];
+    }
+  }).find((name) => !/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[\w-]+\.localhost)$/.test(name)) || "";
   const sensitive = [];
   if (/customer|client.data|user.data|personal.data|\bpii\b/.test(lower)) sensitive.push("customer_data");
   if (/credential|secret|api[_ -]?key|private[_ -]?key|password/.test(lower)) sensitive.push("credentials");
@@ -2040,7 +2292,9 @@ function buildActionContext(data, config) {
   if (tool2 === "Bash" || config.host === "cursor" && tool2 === "Shell") {
     if (typeof objectInput.command !== "string" || !objectInput.command) throw new Error("Missing Bash command evidence");
     if (config.host === "cursor" && objectInput.working_directory !== void 0 && (typeof objectInput.working_directory !== "string" || !objectInput.working_directory || objectInput.working_directory.includes("\0"))) throw new Error("Invalid Shell working directory");
-    const cwd = config.host === "cursor" ? objectInput.working_directory || data.cwd || process.cwd() : data.cwd || process.cwd();
+    const opened = data.cwd || process.cwd(), named = objectInput.workdir ?? objectInput.working_directory ?? objectInput.cwd;
+    const cwd = config.host === "cursor" ? objectInput.working_directory || opened : opened;
+    const other = config.host !== "cursor" && typeof named === "string" && named ? path8.resolve(opened, named) : cwd;
     const { command } = objectInput;
     if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge("command", command.length, MAX_SHELL_COMMAND);
     shell = shellGoal(tool2, command);
@@ -2057,6 +2311,9 @@ function buildActionContext(data, config) {
     }
     const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
+    Object.assign(mapped.summary, repositoryEvidence(command, cwd, hostCallId(data), other));
+    const project = other === cwd || sameProject(cwd, other) ? currentProject(cwd, config.projectRoot) : null;
+    if (project) mapped.summary.project = project;
     const external = genericContext(tool2, input, config.captureToolInput);
     if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
       if (shell.command_form) {
@@ -2073,6 +2330,9 @@ function buildActionContext(data, config) {
     const type = /\.env|secret|credential|private_key|id_rsa/.test(lower) ? ["security", 85, true] : /migration|schema|seed/.test(lower) ? ["migrate", 70, false] : /deploy|infra|terraform|kubernetes|k8s/.test(lower) ? ["deploy", 75, true] : /auth|login|oauth|jwt|token|password/.test(lower) ? ["security", 75, true] : ["other", 15, true];
     const toolInputSummary = tool2 === "apply_patch" && config.captureToolInput !== "full" ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
     mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ["filesystem"], summary: { tool_input_summary: toolInputSummary } };
+    const opened = config.projectRoot || data.cwd || process.cwd();
+    const project = currentProject(path8.dirname(path8.resolve(data.cwd || opened, String(file))), opened);
+    if (project) mapped.summary.project = project;
     if (tool2 === "apply_patch") {
       mapped.action_type = "review";
       mapped.risk_score = 40;
@@ -2102,6 +2362,7 @@ function buildActionContext(data, config) {
     ...fields,
     ...typeof reversible === "boolean" ? { reversible } : {},
     agent_id: config.agentId,
+    ...config.agentName ? { agent_name: config.agentName } : {},
     declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config),
     tool_use_id: deriveToolUseId(data),
@@ -2164,7 +2425,7 @@ function fitShellSummary(summary, shell) {
   }
   facts.egress_domains = facts.egress_domains.filter((domain) => domain.length <= 253);
   if (facts.egress_domains.length < domains.length) facts.unresolved_egress = true;
-  facts.write_paths = facts.write_paths.filter((path7) => path7.length <= 200 && (!long || !/[\r\n]/.test(path7)));
+  facts.write_paths = facts.write_paths.filter((path10) => path10.length <= 200 && (!long || !/[\r\n]/.test(path10)));
   if (facts.write_paths.length < paths.length) facts.opaque_dispatch = true;
   summary.canonical_action = compact(summary.canonical_action);
   summary.tool_name = summary.canonical_action.executable;
@@ -2380,6 +2641,15 @@ function installCheck(payload, context) {
   if (payload.error || !safeId(payload.action_id) || payload.action?.action_id !== payload.action_id || payload.action?.status !== "cancelled" || payload.status !== void 0 && payload.status !== "cancelled" || !REVIEW_DECISIONS.has(payload.decision?.decision)) return closed("invalid_install_check");
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: "approval_not_requested", response: payload };
 }
+function effectClosed(conflict) {
+  return closed(conflict.code === "EFFECT_UNRESOLVED" ? "effect_unresolved" : "effect_already_committed", {
+    actionId: conflict.action_id,
+    previousActionId: conflict.previous_action_id,
+    rejectedStatus: 409,
+    phase: "action_registration",
+    retrySameOperation: false
+  });
+}
 function matchesRegistration(payload, context, operationId, status, config) {
   const action = payload?.action;
   const blocked = payload?.decision?.decision === "block" && action?.status === "blocked";
@@ -2408,6 +2678,7 @@ async function admitAction(context, {
   now = () => performance.now(),
   beforeRelease = async () => true,
   rememberOperation,
+  start,
   destination,
   recollectDestination,
   explicitServerName = false
@@ -2422,7 +2693,32 @@ async function admitAction(context, {
       preflight = { ...preflight, ...observation };
     }
   }
-  const guard = await api.request("POST", "/api/guard", preflight);
+  let direct;
+  if (start) {
+    if (!rememberOperation(start.actionId)) return closed("hook_operation_binding_changed", { actionId: start.actionId });
+    direct = await api.request("POST", "/api/actions", {
+      ...context,
+      action_id: start.actionId,
+      hook_dispatch: "v1",
+      status: "running",
+      hook_start: { ...start.request, sent_at: Date.now() }
+    }, { readActionConflict: true, timeoutMs: HOOK_START_TIMEOUT_MS });
+    const receipt = direct.ok && direct.body.hook_start;
+    if (!direct.ok && isTransientFailure(direct)) {
+      const { ok, body } = await api.request("GET", `/api/actions/${start.actionId}`, void 0, { timeoutMs: 1e3, confirmRegistration: true });
+      const { hook_dispatch_at: _released, ...action } = body?.action ?? {};
+      const envelope = action.action_envelope;
+      if (ok && envelope?.hook_operation?.attempt === start.request.attempt && matchesRegistration({ ...body, action }, context, start.actionId, "running", config)) {
+        direct = { ok, status: 201, body: { ...body, ...envelope.command_form ? { command_form: { ...envelope.command_form, judged: "full" } } : {} } };
+      }
+    }
+    const conflict = !direct.ok && actionConflict(direct.body);
+    if (conflict?.action_id === start.actionId) return { ...effectClosed(conflict), hookOperationId: start.actionId };
+    if (!direct.ok || !isObject(direct.body.decision) || receipt !== false && !isObject(receipt)) return { restart: true };
+    if (receipt) start.confirm(receipt);
+  }
+  const guard = direct ?? await api.request("POST", "/api/guard", preflight);
+  const verdict = direct ? guard.body.decision : guard.body;
   if (!guard.ok) {
     if (!isTransientFailure(guard)) return closed("guard_rejected", {
       rejectedStatus: guard.status,
@@ -2440,23 +2736,23 @@ async function admitAction(context, {
       retryAfterSeconds: guard.retryAfterSeconds
     };
   }
-  const identityRefused = IDENTITY_REFUSALS.has(guard.body?.code);
+  const identityRefused = IDENTITY_REFUSALS.has(verdict?.code);
   if (context.command_form && !identityRefused) {
     const ack = guard.body?.command_form;
     if (ack?.kind !== "shell_long_v1" || ack.judged !== "full" || ack.command_sha256 !== context.command_form.command_sha256) {
       const rollout2 = rolloutAuthority(guard.body, context, config);
-      const observeOnly = config.mode === "observe" && rollout2.valid && !rollout2.binding && !guard.body?.matched_policies?.includes("builtin:governance_config_change");
+      const observeOnly = config.mode === "observe" && rollout2.valid && !rollout2.binding && !verdict?.matched_policies?.includes("builtin:governance_config_change");
       return closed("long_command_unsupported", {
         commandLength: context.command_form.command_length,
         ...observeOnly ? { observeOnly } : {}
       });
     }
   }
-  const requestedDecision = guard.body?.decision;
+  const requestedDecision = verdict?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed("unsupported_guard_decision");
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed("rule_rollout_binding_invalid");
-  const mandatoryReview = guard.body.matched_policies?.includes("builtin:governance_config_change");
+  const mandatoryReview = verdict.matched_policies?.includes("builtin:governance_config_change");
   const canObserve = !mandatoryReview && config.mode === "observe" && !rollout.binding;
   if (mandatoryReview) {
     context = { ...context };
@@ -2479,8 +2775,8 @@ async function admitAction(context, {
     }
     return result4;
   };
-  const operationId = !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
-  if (operationId && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
+  const operationId = direct ? start.actionId : !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || "") ? guard.body.hook_action_id : null;
+  if (operationId && !direct && !rememberOperation(operationId)) return closed("hook_operation_binding_changed", { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: "v1" } : {};
   const finish = (result4) => ({
     ...result4,
@@ -2521,14 +2817,7 @@ async function admitAction(context, {
     ));
     const conflict = actionConflict(response.body);
     if (!conflict || expectedId && conflict.action_id !== expectedId) return null;
-    const reason = conflict.code === "EFFECT_UNRESOLVED" ? "effect_unresolved" : "effect_already_committed";
-    return finish(closed(reason, {
-      actionId: conflict.action_id,
-      previousActionId: conflict.previous_action_id,
-      rejectedStatus: 409,
-      phase: "action_registration",
-      retrySameOperation: false
-    }));
+    return finish(effectClosed(conflict));
   }
   if (context.hook_observation) {
     if (!operationId || !canObserve) return finish(closed("observation_posture_unconfirmed"));
@@ -2548,8 +2837,8 @@ async function admitAction(context, {
   }
   if (requestedDecision === "block") {
     const observeOnly = canObserve;
-    let actionId = null;
-    if (observeOnly || operationId) {
+    let actionId = direct?.body.action_id === operationId ? operationId : null;
+    if (!direct && (observeOnly || operationId)) {
       const recorded = await create(operationId ? { status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" } : { status: "blocked" });
       const rejected = effectRejection(recorded);
       if (rejected) return rejected;
@@ -2561,7 +2850,7 @@ async function admitAction(context, {
     return finish({ ...closed("policy_block"), observeOnly, response: guard.body, actionId });
   }
   const status = REVIEW_DECISIONS.has(requestedDecision) ? "pending_approval" : "running";
-  const registration = await create({ status });
+  const registration = direct ?? await create({ status });
   const unconfirmed2 = () => finish(closed("admission_unconfirmed", {
     rejectedStatus: registration.status,
     actionId: operationId,
@@ -2603,7 +2892,7 @@ async function admitAction(context, {
   let result3 = finish(actionAdmission(created.body, requestedDecision, context));
   if (result3.authorized) {
     if (dest) return release(result3);
-    if (await beforeRelease(result3.response)) return result3;
+    if (await beforeRelease(result3.response)) return { ...result3, dispatch: direct?.body.hook_dispatch };
     return registration.ok ? finish(closed("action_evidence_changed", { actionId: result3.actionId })) : unconfirmed2();
   }
   if (!registration.ok && created.body.action.status === "blocked" && created.body.decision?.decision === "block") {
@@ -2630,8 +2919,8 @@ async function admitAction(context, {
   return result3;
   async function pollApproval() {
     const deadline = now() + waitMs;
-    while (now() < deadline) {
-      await sleep(Math.min(3e3, Math.max(0, deadline - now())));
+    for (let pause2 = created.body.approved_in_advance === true ? 0 : 3e3; now() < deadline; pause2 = 3e3) {
+      await sleep(Math.min(pause2, Math.max(0, deadline - now())));
       if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed("rule_rollout_expired", { actionId: expected.actionId });
       const polled = await api.request("GET", `/api/actions/${encodeURIComponent(expected.actionId)}`, void 0, {
         timeoutMs: Math.max(1, Math.min(2500, deadline - now()))
@@ -2649,7 +2938,7 @@ async function admitAction(context, {
         }
       }
       if (action.status === "pending_approval") continue;
-      if (action.status !== "running") return closed("approval_closed", { actionId: expected.actionId });
+      if (action.status !== "running") return closed("approval_closed", { actionId: expected.actionId, review: polled.body?.approval });
       if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed("execution_outcome_unknown", { actionId: expected.actionId });
       if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === "denied") {
         return closed("approval_not_confirmed", { actionId: expected.actionId });
@@ -2666,11 +2955,11 @@ import { isAbsolute } from "node:path";
 var pending = (reason) => ({ recorded: false, reason });
 var SESSION_TAIL_BYTES = 8 * 1024 * 1024;
 var SESSION_SOURCE = "codex_session_record";
-function sessionTail(path7) {
-  if (typeof path7 !== "string" || !isAbsolute(path7)) return null;
+function sessionTail(path10) {
+  if (typeof path10 !== "string" || !isAbsolute(path10)) return null;
   try {
-    if (!lstatSync(path7).isFile()) return null;
-    const fd = openSync2(path7, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | constants3.O_NONBLOCK);
+    if (!lstatSync(path10).isFile()) return null;
+    const fd = openSync2(path10, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | constants3.O_NONBLOCK);
     try {
       const stat = fstatSync2(fd);
       if (!stat.isFile()) return null;
@@ -2687,9 +2976,9 @@ function sessionTail(path7) {
     return null;
   }
 }
-function sessionExitCode(path7, toolId) {
+function sessionExitCode(path10, toolId) {
   if (!safeId(toolId)) return null;
-  const tail = sessionTail(path7);
+  const tail = sessionTail(path10);
   if (!tail) return null;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let code = null;
@@ -2858,6 +3147,7 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
 var ADAPTER_VERSION = "1.0.0";
 var TOOL_INPUT_FIELDS = [
   "command",
+  "cmd",
   "path",
   "file_path",
   "notebook_path",
@@ -2867,8 +3157,28 @@ var TOOL_INPUT_FIELDS = [
   "dangerouslyDisableSandbox",
   "working_directory",
   "workdir",
-  "cwd"
+  "cwd",
+  "source",
+  "destination",
+  "cli_command",
+  "script",
+  "commands",
+  "paths",
+  "files",
+  "file",
+  "filePath",
+  "filename",
+  "relative_path",
+  "target_file",
+  "endpoint"
 ];
+var LISTS = ["commands", "paths", "files"];
+function listed(key, value) {
+  const names = key === "commands" ? ["command", "cmd"] : ["path", "file_path", "filePath", "filename", "relative_path", "target_file", "name"];
+  const word = (item) => typeof item === "string" ? item : isObject(item) ? names.map((name) => item[name]).find((one) => typeof one === "string") ?? "" : "";
+  const words = (Array.isArray(value) ? value : key === "commands" ? [""] : Object.keys(value)).slice(0, 501).map(word);
+  return words.length > 500 ? [...words.slice(0, 500), ""] : words.map((one) => key !== "commands" && one.length > 1e3 ? "" : one);
+}
 function adapterMetadata(config) {
   return { runtime_adapter_id: config.runtimeId, adapter_version: ADAPTER_VERSION, guard_failure_mode: config.guardFailureMode };
 }
@@ -2878,7 +3188,20 @@ function guardToolInput({ tool_name, tool_input: input = {} }) {
     return { patch: patch.split(/\r?\n/).filter((line) => /^\*\*\* (Add File|Update File|Delete File|Move to): /.test(line)).join("\n") };
   }
   if (!isObject(input)) return {};
-  return Object.fromEntries(TOOL_INPUT_FIELDS.filter((key) => Object.hasOwn(input, key) && ["string", "boolean"].includes(typeof input[key])).map((key) => [key, input[key]]));
+  const words = Array.isArray(input.command) && input.command.every((word) => typeof word === "string") ? input.command : null;
+  const sent = words ? { ...input, command: words.map((word) => /^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`).join(" ") } : input;
+  return { ...Object.fromEntries(TOOL_INPUT_FIELDS.filter((key) => Object.hasOwn(sent, key) && (["string", "boolean"].includes(typeof sent[key]) || LISTS.includes(key) && sent[key] && typeof sent[key] === "object")).map((key) => [key, typeof sent[key] === "object" ? listed(key, sent[key]) : sent[key]])), ...pageAddress(input.url) };
+}
+var KEY_LIKE = /[\w+=]{65,}|(?:^|[^a-z\d])(?:(?:sk|pk|rk)[-_](?=[\w-]*\d)[\w-]{10,}|(?:npm|hf|gh[pousr])_[a-z\d]{16,}|(?:github_pat|nd_im)_\w{8,}|(?:glpat|xox[a-z])-[\w-]{10,})|\b(?:AKIA|ASIA)[A-Z\d]{12,}|\b(?:AIza|eyJ)[\w-]{20,}|=[^&#]{40,}/i;
+function pageAddress(value) {
+  if (typeof value !== "string") return {};
+  if (value.length > 400 || KEY_LIKE.test(value)) return { url: "" };
+  try {
+    const { protocol, host, pathname, searchParams } = new URL(value), names = [...searchParams.keys()];
+    return { url: `${protocol}//${host}${pathname}${names.length ? `?${names.map((name) => `${encodeURIComponent(name)}=`).join("&")}` : ""}` };
+  } catch {
+    return {};
+  }
 }
 var note = (message) => ({ exitCode: 0, stdout: message ? { systemMessage: `[OSuite] ${message}` } : {}, stderr: "" });
 var accessChanged = "Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.";
@@ -2886,12 +3209,18 @@ function deny(message) {
   const reason = `[OSuite] ${message}`;
   return { exitCode: 2, stderr: reason, stdout: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } } };
 }
+function reviewEnded(review) {
+  if (review?.state === "expired") return "Nobody decided in time, so this action did not run. Ask the user before you send it again.";
+  if (review?.state !== "denied") return null;
+  const said = typeof review.reason === "string" && !/^Denied (?:by|via|in) [\w ]+$/.test(review.reason) ? review.reason.replace(/\s+/g, " ").trim().slice(0, 500) : "";
+  return `A reviewer denied this action, so it did not run.${said ? ` The reviewer wrote: "${said}"` : ""} Do not send it again unchanged.`;
+}
 var unconfirmed = (code) => deny(`${code}: Admission unconfirmed. The tool was not executed. Reconcile in Studio before retrying.`);
 async function sizeResult(error, config, dependencies = {}, data) {
   const refused = deny(`${error.message} The tool was not executed.`);
   if (config.mode !== "observe") return refused;
   try {
-    const store = dependencies.store || createStateStore(config);
+    const store = dependencies.store || createStateStore(config, { wait: true });
     if (config.baseUrl && config.apiKey || config.ruleRolloutCapability) {
       const api = dependencies.api || (dependencies.apiFactory || createApiClient)(config);
       const remote = await resolveRemotePosture(config, { store, api, now: dependencies.now?.() });
@@ -2929,16 +3258,17 @@ function applyPosture(config, posture, resolution = {}) {
     approvalTimeoutSeconds: posture.approval_timeout_seconds
   };
 }
-function trackPostureRejections(api, config, store, now = Date.now) {
+function trackPostureRejections(api, config, store, now = Date.now, expected = () => false) {
   return { request: async (...args) => {
     const response = await api.request(...args);
+    if (response.status === 409 && expected(...args)) return response;
     if ([401, 403, 409].includes(response.status)) invalidatePostureCache(config, store, now());
     return response;
   } };
 }
 function runtimeEvent(config, context, eventType, actionId = null, payload = {}) {
   return {
-    event_id: `evt_${randomUUID3()}`,
+    event_id: `evt_${randomUUID4()}`,
     runtime_session_id: context.runtime_session_id,
     event_type: eventType,
     tool_name: context.tool_name || null,
@@ -2989,11 +3319,11 @@ async function openSession(api, config, data, store, now = Date.now()) {
 }
 function withPreflightRecords(api, session, event) {
   let sent = false;
-  return { async request(method, path7, body, options) {
-    if (sent || path7 !== "/api/guard" || method !== "POST") return api.request(method, path7, body, options);
+  return { async request(method, path10, body, options) {
+    if (sent || path10 !== "/api/guard" || method !== "POST") return api.request(method, path10, body, options);
     sent = true;
     const records = session?.body ? { session: session.body, event } : { event };
-    const response = await api.request(method, path7, { ...body, hook_records: records }, options);
+    const response = await api.request(method, path10, { ...body, hook_records: records }, options);
     const receipt = response.body?.hook_records;
     if (response.ok && receipt?.session === "stored") session?.confirm?.(receipt.runtime_session_id);
     return response;
@@ -3014,7 +3344,7 @@ function rememberGap(store, reason, now) {
 var SIZE_GAPS = "governance-gap:input_too_large";
 function rememberSizeGap(store, { field, size, limit: limit2, unit, reason = "input_too_large" }, data, now) {
   const gap = {
-    id: randomUUID3(),
+    id: randomUUID4(),
     since: new Date(now).toISOString(),
     reason,
     field,
@@ -3058,23 +3388,50 @@ async function flushGap(api, config, context, store) {
   });
   if (response.ok && response.body?.ok === true) store.remove("governance-gap");
 }
-function updatePending(store, context, entry = null) {
+var entries = (value) => Array.isArray(value) ? value : [];
+function updatePending(store, context, actionId, entry = null) {
   const key = `pending:${context.runtime_session_id}`;
-  const saved = store.read(key);
-  const entries = (Array.isArray(saved) ? saved : []).filter((value) => value.tool_input_digest !== context.tool_input_digest);
-  if (entry) entries.push(entry);
-  if (entries.length) store.write(key, entries.slice(-64));
-  else store.remove(key);
+  if (!entry && !entries(store.read(key)).some((value) => value.action_id === actionId)) return;
+  store.update(key, (current) => [...entries(current).filter((value) => value.action_id !== actionId), ...entry ? [entry] : []].slice(-64));
 }
-async function stopHook(data, config, api, store, fenceUnchanged) {
+function placeOf(data, context) {
+  const file = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit)$/.test(data.tool_name) && (data.tool_input?.file_path ?? data.tool_input?.notebook_path);
+  const summary = JSON.parse(context.input_summary);
+  const folder = /^mcp(?:__|:)/i.test(data.tool_name) || typeof file === "string" && path9.isAbsolute(file) ? null : data.cwd || process.cwd();
+  return sha256(canonicalJson([folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null]));
+}
+var TAKEN_MS = 2e4;
+function takeHeld(store, context, place, now) {
+  const key = `pending:${context.runtime_session_id}`;
+  const matches = (entry) => entry.tool_input_digest === context.tool_input_digest && entry.agent_id === context.agent_id && entry.place === place && safeId(entry.tool_use_id) && entry.tool_use_id !== context.tool_use_id && !(now - entry.taken >= 0 && now - entry.taken < TAKEN_MS);
+  if (!entries(store.read(key)).some(matches)) return null;
+  let held = null;
+  store.update(key, (current) => {
+    held = entries(current).findLast(matches) ?? null;
+    return entries(current).map((entry) => entry === held ? { ...entry, taken: now } : entry);
+  });
+  return held;
+}
+async function heldState(api, held) {
+  const { ok, body } = await api.request("GET", `/api/actions/${encodeURIComponent(held.action_id)}`, void 0, { timeoutMs: 1500 });
+  const action = body?.action;
+  if (!ok) return "unknown";
+  if (action?.action_id !== held.action_id || action.timestamp_end != null || action.approval_redeemed_at != null) return "closed";
+  return action.status === "pending_approval" ? "waiting" : action.status === "running" && (action.approved_by || action.approved_at) ? "approved" : "closed";
+}
+async function stopHook(data, config, api, store, fenceUnchanged, now) {
   const session = deriveSessionId(data, config), key = `pending:${session}`;
-  const saved = store.read(key);
-  if (!Array.isArray(saved) || !saved.length) return note();
+  const saved = entries(store.read(key));
+  if (!saved.length) return note();
   const retained = [], decided = [];
   const deadline = performance.now() + 3e3;
   for (const entry of saved) {
     if (!fenceUnchanged()) return note(accessChanged);
     if (!safeId(entry.action_id)) continue;
+    if (entry.approved || now() - entry.taken >= 0 && now() - entry.taken < TAKEN_MS) {
+      retained.push(entry);
+      continue;
+    }
     if (performance.now() >= deadline) {
       retained.push(entry);
       continue;
@@ -3096,19 +3453,25 @@ async function stopHook(data, config, api, store, fenceUnchanged) {
     }
     if (action.status === "running" && (action.approved_by || action.approved_at) && action.approval_redeemed_at == null && action.timestamp_end == null) {
       decided.push("A held action was approved. Submit exactly the same tool call through OSuite again; current policy and one-use POST admission must still authorize it.");
+      retained.push({ ...entry, approved: true });
     } else if (action.status === "running") {
       decided.push("A held action has an uncertain execution outcome. Do not retry automatically; reconcile its action/replay in Studio.");
-    } else decided.push("A held action was denied, expired, or closed. Do not retry automatically; tell the user.");
+    } else {
+      const ended = reviewEnded(response.body?.approval), goal = typeof action.declared_goal === "string" ? action.declared_goal.replace(/\s+/g, " ").slice(0, 120) : "";
+      decided.push(ended ? `${goal ? `${goal}: ` : ""}${ended}` : "A held action was denied, expired, or closed. Do not retry automatically; tell the user.");
+    }
   }
   if (!fenceUnchanged()) return note(accessChanged);
-  if (retained.length) store.write(key, retained);
-  else store.remove(key);
-  if (!fenceUnchanged()) {
-    store.write(key, saved);
-    return note(accessChanged);
+  const kept = new Map(retained.map((entry) => [entry.action_id, entry])), seen = new Set(saved.map((entry) => entry.action_id));
+  if (decided.length || retained.length < saved.length) {
+    store.update(key, (current) => entries(current).flatMap((entry) => !seen.has(entry.action_id) ? [entry] : kept.has(entry.action_id) ? [{ ...entry, ...kept.get(entry.action_id).approved ? { approved: true } : {} }] : []));
+    if (!fenceUnchanged()) {
+      store.update(key, (current) => [...saved, ...entries(current).filter((entry) => !seen.has(entry.action_id))].slice(-64));
+      return note(accessChanged);
+    }
   }
   if (decided.length && !data.stop_hook_active) return { exitCode: 0, stderr: "", stdout: { decision: "block", reason: `[OSuite] ${decided.join(" ")}` } };
-  return note(decided.join(" ") || "An action is still held for human review. No tool was executed by this hook.");
+  return note(decided.join(" ") || (retained.some((entry) => !entry.approved) ? "An action is still held for human review. No tool was executed by this hook." : ""));
 }
 function conflictingDigest(body, expected) {
   const digests = [body?.tool_input_digest, body?.action?.tool_input_digest];
@@ -3120,11 +3483,14 @@ function conflictingDigest(body, expected) {
 async function runHook(data, localConfig, dependencies = {}) {
   const event = data?.hook_event_name || "PreToolUse";
   const pre = event === "PreToolUse";
+  const taken = /* @__PURE__ */ new Map();
+  let putBack = () => {
+  };
   try {
     if (!isObject(data)) return deny("Invalid hook input. No execution was authorized.");
     const initialContext = pre ? buildActionContext(data, localConfig) : null;
     const destination = pre && ["claude", "codex"].includes(localConfig.host) ? collectMcpDestination(data, localConfig) : void 0;
-    const store = dependencies.store || createStateStore(localConfig);
+    const store = dependencies.store || createStateStore(localConfig, { wait: true });
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
     let api = dependencies.api || apiFactory(localConfig);
@@ -3148,7 +3514,19 @@ async function runHook(data, localConfig, dependencies = {}) {
       }
       return response;
     } };
-    const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now() });
+    const signs = pre && ["claude", "codex"].includes(localConfig.host) && localConfig.privateKeyBase64 && !localConfig.installCheck;
+    const kept = signs && dependencies.start !== false && !dependencies.api && !data.tool_name.startsWith("mcp__") && !JSON.parse(initialContext.input_summary).git_publication && !store.read(`operation:${initialContext.runtime_session_id}:${initialContext.tool_use_id}`) && !store.read(`action:${initialContext.tool_use_id}`);
+    const place = signs ? placeOf(data, initialContext) : null;
+    const takeNext = () => {
+      const next = takeHeld(store, initialContext, place, now());
+      if (next) taken.set(next.action_id, next);
+      return next;
+    };
+    putBack = () => {
+      for (const [id, entry] of taken) updatePending(store, initialContext, id, entry);
+    };
+    let held = signs && dependencies.resume !== false ? takeNext() : null;
+    const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now(), kept: kept && !held });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
     const config = {
@@ -3160,15 +3538,20 @@ async function runHook(data, localConfig, dependencies = {}) {
     const checkedNote = (message) => fenceUnchanged() ? note([config.modeEvidence.warning, message].filter(Boolean).join(" ")) : pre ? deny(accessChanged) : note(accessChanged);
     const postureEvidence = {
       ...config.modeEvidence,
-      source: remote.source,
-      scope: remote.scope || null,
-      valid_until: remote.validUntil || null,
+      ...remote.confirm ? { source: "remote", scope: null, valid_until: null } : { source: remote.source, scope: remote.scope || null, valid_until: remote.validUntil || null },
       revision: remote.revision,
       fallback: remote.source === "unavailable" ? config.guardFailureMode : null
     };
-    api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
+    let resumed = false;
+    api = trackPostureRejections(
+      dependencies.api || apiFactory(config),
+      localConfig,
+      store,
+      now,
+      (method, url) => resumed && method === "POST" && url === "/api/actions"
+    );
     if (event === "Stop") {
-      const stopped = await stopHook(data, config, api, store, fenceUnchanged);
+      const stopped = await stopHook(data, config, api, store, fenceUnchanged, now);
       if (stopped.stdout?.decision !== "block" && fenceUnchanged()) {
         await emitRuntimeEvent(api, config, { runtime_session_id: deriveSessionId(data, config) }, "turn_stopped");
       }
@@ -3192,39 +3575,105 @@ async function runHook(data, localConfig, dependencies = {}) {
       tool_name: data.tool_name,
       tool_input: guardToolInput(data),
       cwd: data.cwd || process.cwd(),
-      home_dir: homedir2()
+      home_dir: homedir3()
     };
+    const projectDir = projectFolder(context.cwd, config.projectRoot);
+    if (projectDir) context.project_dir = projectDir;
+    for (let waiting = null; held; held = takeNext() ?? waiting) {
+      const state = held === waiting ? null : await heldState(api, held);
+      if (state === "waiting") waiting = held;
+      else if (state !== "closed") break;
+      else {
+        updatePending(store, initialContext, held.action_id);
+        taken.delete(held.action_id);
+      }
+    }
+    resumed = Boolean(held) && !config.guardObservation;
+    if (resumed) context.tool_use_id = held.tool_use_id;
+    const call = { ...context, tool_use_id: initialContext.tool_use_id };
     if (!remote.available) {
       rememberGap(store, "posture_unavailable", now());
       return checkedNote("Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.");
     }
     await flushSizeGaps(api, config, context, store, bundle ? pendingGaps : store.read(SIZE_GAPS));
     if (!fenceUnchanged()) return deny(accessChanged);
-    const preflight = runtimeEvent(config, context, "tool_preflight", null, {
+    const preflight = runtimeEvent(config, call, "tool_preflight", null, {
       tool_input_digest: context.tool_input_digest,
       install_check: config.installCheck === true,
       runtime_posture: postureEvidence
     });
+    if (dependencies.eventId) preflight.event_id = dependencies.eventId;
     if (bundle) api = withPreflightRecords(api, prepared, preflight);
     else await postEvent(api, preflight);
     if (dependencies.prepareAdmissionApi) api = dependencies.prepareAdmissionApi(api, config);
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
-    const rememberOperation = ["claude", "codex"].includes(config.host) && config.privateKeyBase64 && !config.installCheck ? (actionId) => {
+    const rememberOperation = signs ? (actionId) => {
       const current = store.update(operationKey, (prior) => prior || { action_id: actionId, input_digest: context.tool_input_digest });
       return current.action_id === actionId && current.input_digest === context.tool_input_digest;
     } : void 0;
     if (rememberOperation && config.guardObservation) context.hook_observation = config.guardObservation;
+    const allowedEvent = (actionId, payload) => runtimeEvent(
+      config,
+      call,
+      "tool_allowed",
+      actionId,
+      { ...payload, approval_required: false, install_check: config.installCheck === true }
+    );
+    const receiptKey = `action:${initialContext.tool_use_id}`;
+    const saveReceipt = (actionId) => store.write(receiptKey, {
+      schema: "osuite.node_action.v1",
+      action_id: actionId,
+      runtime_session_id: session,
+      tool_name: data.tool_name,
+      tool_use_id: initialContext.tool_use_id,
+      tool_input_digest: context.tool_input_digest,
+      require_signature: config.signatureMode === "required",
+      install_check: config.installCheck === true,
+      ...rememberOperation ? { hook_dispatch: true } : {}
+    });
+    let start;
+    if (remote.confirm) {
+      const actionId = hookActionId(config.orgId, context);
+      try {
+        saveReceipt(actionId);
+      } catch {
+        return deny("Cannot write the receipt state for this call. Nothing was sent to OSuite, and the tool was not released.");
+      }
+      start = {
+        actionId,
+        request: {
+          attempt: randomBytes(16).toString("hex"),
+          runtime_id: config.runtimeId,
+          provider: config.provider ?? null,
+          revision: remote.revision,
+          records: { ...prepared?.body ? { session: prepared.body } : {}, event: preflight },
+          allowed: allowedEvent(actionId)
+        },
+        confirm(confirmed) {
+          if (confirmed.session === "stored") prepared?.confirm?.(confirmed.runtime_session_id);
+          remote.confirm(confirmed);
+        }
+      };
+    }
     const result3 = await admitAction(context, {
       api: decisionApi,
       config,
       destination,
+      start,
       recollectDestination: () => collectMcpDestination(data, localConfig),
       explicitServerName: config.host === "claude" && data.mcp_server?.name !== void 0,
       ...dependencies.admission,
       rememberOperation,
       beforeRelease: (response) => validateGitPublication(context, response)
     });
+    if (start && !result3.authorized) store.remove(receiptKey);
+    if (resumed && result3.reason === "admission_unconfirmed" && result3.rejectedStatus === 409) {
+      updatePending(store, context, held.action_id);
+      taken.delete(held.action_id);
+      return runHook(data, localConfig, { ...dependencies, resume: false });
+    }
+    if (result3.restart) return runHook(data, localConfig, { ...dependencies, start: false, eventId: preflight.event_id });
     const dispatchBody = result3.hookOperationId ? { hook_action_id: result3.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
     const cancelUnreleased = async () => {
       if (!dispatchBody || !fenceUnchanged()) return;
@@ -3238,7 +3687,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     };
     if (result3.degraded) {
       rememberGap(store, result3.reason, now());
-      await emitRuntimeEvent(api, config, context, "governance_unavailable", null, {
+      await emitRuntimeEvent(api, config, call, "governance_unavailable", null, {
         decision: result3.decision === "allow" ? "guard_unavailable" : "guard_unavailable_blocked",
         phase: result3.phase || "guard",
         retry_same_operation: result3.retrySameOperation === true,
@@ -3248,7 +3697,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     }
     await flushGap(api, config, context, store);
     if (result3.installCheck) {
-      await emitRuntimeEvent(api, config, context, "install_check_policy_result", null, { decision: result3.decision, approval_state: "not_requested", install_check: true });
+      await emitRuntimeEvent(api, config, call, "install_check_policy_result", null, { decision: result3.decision, approval_state: "not_requested", install_check: true });
       return deny("Install check: policy would require human approval. No request was sent to reviewers and no tool was executed.");
     }
     if (mismatch && (result3.authorized || result3.observeOnly)) {
@@ -3257,52 +3706,46 @@ async function runHook(data, localConfig, dependencies = {}) {
     }
     if (result3.authorized || result3.observeRecorded) {
       try {
-        store.write(`action:${context.tool_use_id}`, {
-          schema: "osuite.node_action.v1",
-          action_id: result3.actionId,
-          runtime_session_id: session,
-          tool_name: data.tool_name,
-          tool_use_id: context.tool_use_id,
-          tool_input_digest: context.tool_input_digest,
-          require_signature: config.signatureMode === "required",
-          install_check: config.installCheck === true,
-          ...dispatchBody ? { hook_dispatch: true } : {}
-        });
+        if (!start) saveReceipt(result3.actionId);
       } catch {
         await cancelUnreleased();
         return deny("Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.");
       }
-      const allowed = runtimeEvent(config, context, "tool_allowed", result3.actionId, {
+      const allowed = allowedEvent(result3.actionId, {
         decision: result3.observeRecorded ? "observed_dispatch" : result3.decision,
-        ...result3.observeRecorded ? { observe_only: true, policy_recommendation: result3.decision } : {},
-        approval_required: false,
-        install_check: config.installCheck === true
+        ...result3.observeRecorded ? { observe_only: true, policy_recommendation: result3.decision } : {}
       });
       const bundleAllowed = bundle && dispatchBody && !result3.observeRecorded;
       if (dispatchBody) {
-        const claimBody = bundleAllowed ? { ...dispatchBody, hook_records: { event: allowed } } : dispatchBody;
-        const claim = await decisionApi.request("POST", `/api/actions/${result3.hookOperationId}/dispatch`, claimBody, { timeoutMs: 2e3 });
+        const claimBody = { ...dispatchBody, ...start ? { attempt: start.request.attempt } : {}, ...bundleAllowed ? { hook_records: { event: allowed } } : {} };
+        const claim = result3.dispatch ? { ok: true, status: 201, body: result3.dispatch } : await decisionApi.request("POST", `/api/actions/${result3.hookOperationId}/dispatch`, claimBody, { timeoutMs: 2e3 });
         if (failure2) return unconfirmed(failure2);
         if (mismatch) return unconfirmed("input_digest_unconfirmed");
         if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result3.hookOperationId || !Number.isFinite(Date.parse(claim.body.hook_dispatch_at))) {
           return deny(`Dispatch was not confirmed for ${result3.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
         }
       }
-      updatePending(store, context);
+      updatePending(store, context, result3.actionId);
+      taken.delete(result3.actionId);
       if (!bundleAllowed) await postEvent(api, allowed);
       return checkedNote(config.mode === "observe" && !result3.ruleRolloutBinding ? "" : result3.decision === "warn" ? "OSuite authorized this call with a policy warning." : "");
     }
     if (result3.reason === "action_evidence_changed") await cancelUnreleased();
     if (result3.decision === "require_approval") {
-      if (result3.observeOnly !== true) updatePending(store, context, {
+      const oneServer = Boolean(result3.ruleRolloutBinding?.mcp_destination);
+      const unread = !oneServer && /^unknown:/.test(JSON.parse(context.input_summary).git_state ?? ""), oneAttempt = oneServer || unread;
+      if (result3.observeOnly !== true && !oneAttempt) updatePending(store, context, result3.actionId, {
         action_id: result3.actionId,
         agent_id: config.agentId,
         runtime_session_id: session,
+        tool_use_id: context.tool_use_id,
         tool_input_digest: context.tool_input_digest,
+        ...place ? { place } : {},
         fingerprint: cavaFingerprint(result3.response)
       });
-      await emitRuntimeEvent(api, config, context, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
-      return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
+      taken.delete(result3.actionId);
+      await emitRuntimeEvent(api, config, call, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
+      return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio. ${unread ? "OSuite could not tell which repository this command works on, so an approval counts only while the call waits. Send the step that uses the repository in a call of its own, with the folder written out in full at the start: `cd /full/path && \u2026`." : oneServer ? "For this server an approval counts only while the call waits. When a reviewer is ready, submit the call again and have it approved while it waits." : "Once a person has approved it, submit exactly the same call again."}`);
     }
     if (result3.reason === "long_command_unsupported") {
       const message = `long_command_unsupported (${result3.commandLength} UTF-16 code units). The server must be upgraded to evaluate commands longer than 2,000 characters.`;
@@ -3316,7 +3759,7 @@ async function runHook(data, localConfig, dependencies = {}) {
         }, data, now());
         return checkedNote(`${message} Observe only. No decision was made and no authorization is claimed.`);
       }
-      await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
+      await emitRuntimeEvent(api, config, call, "tool_blocked", result3.actionId, {
         decision: "block",
         reason: result3.reason,
         phase: null,
@@ -3325,13 +3768,15 @@ async function runHook(data, localConfig, dependencies = {}) {
       });
       return deny(`${message} The tool was not executed.`);
     }
-    await emitRuntimeEvent(api, config, context, "tool_blocked", result3.actionId, {
+    await emitRuntimeEvent(api, config, call, "tool_blocked", result3.actionId, {
       decision: result3.observeOnly === true ? "observe_would_block" : "block",
       reason: result3.reason,
       phase: result3.phase || null,
       retry_same_operation: result3.retrySameOperation === true,
       retry_after_seconds: result3.retryAfterSeconds ?? null
     });
+    const ended = result3.reason === "approval_closed" && reviewEnded(result3.review);
+    if (ended) return result3.observeOnly === true ? checkedNote(ended) : deny(ended);
     if (result3.reason === "action_not_registered") {
       return deny("The action was not registered and the tool did not run. You can retry the original command unchanged.");
     }
@@ -3347,8 +3792,14 @@ async function runHook(data, localConfig, dependencies = {}) {
   } catch (error) {
     if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies, data);
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");
+  } finally {
+    try {
+      putBack();
+    } catch {
+    }
   }
 }
+var exactNumbers = (text) => /\d{16}/.test(text) ? text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g, (token) => /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${token}"` : token) : text;
 var INPUT_LIMIT = 1048576;
 var WORK_DEADLINE_MS = 15e3 - 500;
 async function readHookInput(input = process.stdin) {
@@ -3361,7 +3812,7 @@ async function readHookInput(input = process.stdin) {
   }
   if (size > INPUT_LIMIT) throw new InputTooLarge("hook input", size, INPUT_LIMIT, "bytes");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).replace(/^\uFEFF/, "");
-  const value = JSON.parse(text);
+  const value = JSON.parse(exactNumbers(text));
   if (!isObject(value)) throw new Error("Invalid hook input");
   return value;
 }
@@ -3369,11 +3820,14 @@ async function runHookProcess(options, handle, formatError = (result3) => result
   const pre = options.event === "PreToolUse" || options.event === "preToolUse";
   let result3;
   function output(reply) {
-    writeSync(1, `${JSON.stringify(reply.stdout)}
-`);
-    if (reply.stderr) writeSync(2, `${reply.stderr}
-`);
     process.exitCode = reply.exitCode;
+    for (const [to, text] of [[1, JSON.stringify(reply.stdout)], [2, reply.stderr]]) {
+      try {
+        if (text) writeSync(to, `${text}
+`);
+      } catch {
+      }
+    }
   }
   let deadline;
   function arm(at) {
@@ -3392,7 +3846,7 @@ async function runHookProcess(options, handle, formatError = (result3) => result
   }
   let config;
   try {
-    config = { ...loadRuntimeConfig(options), beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
+    config = { ...loadRuntimeConfig(options), fetchImpl: hookFetch, beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
     const data = await readHookInput();
     result3 = await handle(data, config);
   } catch (error) {
@@ -3405,8 +3859,8 @@ async function runHookProcess(options, handle, formatError = (result3) => result
   deadline.unref();
   output(result3);
 }
-function runHookCli({ host, installDir, event = "PreToolUse", runtimeId } = {}) {
-  return runHookProcess({ host, installDir, event, runtimeId }, (data, config) => {
+function runHookCli({ host, installDir, event = "PreToolUse", runtimeId, scope } = {}) {
+  return runHookProcess({ host, installDir, event, runtimeId, scope }, (data, config) => {
     const allowedEvents = event === "PostToolUse" ? ["PostToolUse", "PostToolUseFailure"] : [event];
     if (data.hook_event_name && !allowedEvents.includes(data.hook_event_name)) throw new Error("Unexpected hook event");
     data.hook_event_name ||= event;
@@ -3415,7 +3869,7 @@ function runHookCli({ host, installDir, event = "PreToolUse", runtimeId } = {}) 
 }
 
 // sdk/runtime/mcp.mjs
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { setTimeout as delay2 } from "node:timers/promises";
 var COVERAGE = "Advisory MCP governance bridge, not an execution gateway. Direct resource access and alternative tools are outside coverage.";
 var string = { type: "string" };
@@ -3452,7 +3906,7 @@ function result2(data, error = false) {
 var failure = (message) => result2({ authorized: false, error: message }, true);
 function createMcpServer(localConfig, dependencies = {}) {
   let store = dependencies.store;
-  let sessionId = `sess_${randomUUID4()}`;
+  let sessionId = `sess_${randomUUID5()}`;
   const ensureStore = () => store ||= createStateStore(localConfig);
   const baseApi = () => dependencies.api || createApiClient(localConfig);
   const fenceUnchanged = (active) => rejectionFenceUnchanged(localConfig, ensureStore(), active.fence) === true;
@@ -3575,11 +4029,11 @@ function createMcpServer(localConfig, dependencies = {}) {
         await emitRuntimeEvent(api, config, { runtime_session_id: sessionId }, "session_ended", null, { source: "mcp_caller_report" });
         if (!fenceUnchanged(active)) return accessChanged2();
         const ended = sessionId;
-        sessionId = `sess_${randomUUID4()}`;
+        sessionId = `sess_${randomUUID5()}`;
         return checkedResult(active, { ended_runtime_session_id: ended });
       }
       if (typeof args.action_type !== "string" || !args.action_type || args.action_type.length > 128 || typeof args.declared_goal !== "string" || !args.declared_goal || args.declared_goal.length > 2e3 || !Object.hasOwn(args, "tool_input")) return failure("A bounded action_type, declared_goal and complete tool_input are required.");
-      const data = { session_id: sessionId, tool_name: args.tool_name, tool_input: args.tool_input, tool_use_id: args.tool_use_id || `tool_${randomUUID4()}` };
+      const data = { session_id: sessionId, tool_name: args.tool_name, tool_input: args.tool_input, tool_use_id: args.tool_use_id || `tool_${randomUUID5()}` };
       const context = buildActionContext(data, config);
       if (args.tool_name !== "Bash") context.declared_goal = args.declared_goal;
       if (Number.isSafeInteger(args.risk_score) && args.risk_score >= 0 && args.risk_score <= 100) context.risk_score = Math.max(context.risk_score, args.risk_score);

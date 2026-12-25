@@ -1,6 +1,6 @@
 import { approvalRolloutReport } from './mcp-destination-format.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { actionConflict, canonicalJson, sha256, isObject, isTransientFailure, safeId, unconfirmedReason, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
+import { actionConflict, canonicalJson, sha256, isObject, isTransientFailure, safeId, unconfirmedReason, HOOK_START_TIMEOUT_MS, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
 
 export const IDENTITY_REFUSALS = new Set(['AGENT_IDENTITY_REVOKED', 'AGENT_IDENTITY_UNKNOWN', 'AGENT_IDENTITY_KEY_INVALID',
   'AGENT_IDENTITY_UNAVAILABLE', 'INVALID_AGENT_SIGNATURE', 'SIGNATURE_REQUIRED']);
@@ -179,6 +179,12 @@ function installCheck(payload, context) {
   return { authorized: false, decision: payload.decision.decision, installCheck: true, reason: 'approval_not_requested', response: payload };
 }
 
+function effectClosed(conflict) {
+  return closed(conflict.code === 'EFFECT_UNRESOLVED' ? 'effect_unresolved' : 'effect_already_committed', {
+    actionId: conflict.action_id, previousActionId: conflict.previous_action_id,
+    rejectedStatus: 409, phase: 'action_registration', retrySameOperation: false });
+}
+
 // A stored action can outlive its original invocation. Require positive binding
 // evidence on a read, even where older POST replies may omit an echo.
 function matchesRegistration(payload, context, operationId, status, config) {
@@ -214,7 +220,7 @@ function matchesRegistration(payload, context, operationId, status, config) {
 }
 
 export async function admitAction(context, { api, config, sleep = delay, now = () => performance.now(),
-  beforeRelease = async () => true, rememberOperation, destination, recollectDestination, explicitServerName = false } = {}) {
+  beforeRelease = async () => true, rememberOperation, start, destination, recollectDestination, explicitServerName = false } = {}) {
   // MCP and unsigned observations carry scope only on Guard, never on registration.
   const proposal = config.guardObservation ? { ...context, hook_observation: config.guardObservation } : context;
   let preflight = rememberOperation ? { ...proposal, hook_dispatch: 'v1' } : proposal;
@@ -227,7 +233,36 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       preflight = { ...preflight, ...observation };
     }
   }
-  const guard = await api.request('POST', '/api/guard', preflight);
+  // One request can ask for the decision, the record and the release. After any
+  // other reply than a decision the hook starts again with separate requests. The
+  // server then finds what this one may have recorded, and releases a call once.
+  let direct;
+  if (start) {
+    if (!rememberOperation(start.actionId)) return closed('hook_operation_binding_changed', { actionId: start.actionId });
+    direct = await api.request('POST', '/api/actions', { ...context, action_id: start.actionId, hook_dispatch: 'v1', status: 'running',
+      hook_start: { ...start.request, sent_at: Date.now() } }, { readActionConflict: true, timeoutMs: HOOK_START_TIMEOUT_MS });
+    const receipt = direct.ok && direct.body.hook_start;
+    if (!direct.ok && isTransientFailure(direct)) {
+      // The server may have decided, and only its reply is missing. The stored
+      // attempt says whether it answered this request or another one. A release
+      // is not read here: the hook asks for it, and the server checks again.
+      const { ok, body } = await api.request('GET', `/api/actions/${start.actionId}`, undefined, { timeoutMs: 1000, confirmRegistration: true });
+      const { hook_dispatch_at: _released, ...action } = body?.action ?? {};
+      const envelope = action.action_envelope;
+      if (ok && envelope?.hook_operation?.attempt === start.request.attempt
+          && matchesRegistration({ ...body, action }, context, start.actionId, 'running', config)) {
+        // A server that keeps the attempt also judges a long command in full.
+        direct = { ok, status: 201, body: { ...body, ...(envelope.command_form ? { command_form: { ...envelope.command_form, judged: 'full' } } : {}) } };
+      }
+    }
+    const conflict = !direct.ok && actionConflict(direct.body);
+    if (conflict?.action_id === start.actionId) return { ...effectClosed(conflict), hookOperationId: start.actionId };
+    // Without a receipt the server did not check the settings this hook acts on.
+    if (!direct.ok || !isObject(direct.body.decision) || (receipt !== false && !isObject(receipt))) return { restart: true };
+    if (receipt) start.confirm(receipt);
+  }
+  const guard = direct ?? await api.request('POST', '/api/guard', preflight);
+  const verdict = direct ? guard.body.decision : guard.body;
   if (!guard.ok) {
     // Rejection, bad evidence and unknown errors are not availability failures.
     if (!isTransientFailure(guard)) return closed('guard_rejected', { rejectedStatus: guard.status,
@@ -239,22 +274,22 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       phase: 'guard', retrySameOperation: !failOpen, retryAfterSeconds: guard.retryAfterSeconds };
   }
   // A refused identity explains itself. It must not read as an unsupported long command.
-  const identityRefused = IDENTITY_REFUSALS.has(guard.body?.code);
+  const identityRefused = IDENTITY_REFUSALS.has(verdict?.code);
   if (context.command_form && !identityRefused) {
     const ack = guard.body?.command_form;
     if (ack?.kind !== 'shell_long_v1' || ack.judged !== 'full' || ack.command_sha256 !== context.command_form.command_sha256) {
       const rollout = rolloutAuthority(guard.body, context, config);
       const observeOnly = config.mode === 'observe' && rollout.valid && !rollout.binding
-        && !guard.body?.matched_policies?.includes('builtin:governance_config_change');
+        && !verdict?.matched_policies?.includes('builtin:governance_config_change');
       return closed('long_command_unsupported', { commandLength: context.command_form.command_length,
         ...(observeOnly ? { observeOnly } : {}) });
     }
   }
-  const requestedDecision = guard.body?.decision;
+  const requestedDecision = verdict?.decision;
   if (!DECISIONS.has(requestedDecision)) return closed('unsupported_guard_decision');
   const rollout = rolloutAuthority(guard.body, context, config);
   if (!rollout.valid) return closed('rule_rollout_binding_invalid');
-  const mandatoryReview = guard.body.matched_policies?.includes('builtin:governance_config_change');
+  const mandatoryReview = verdict.matched_policies?.includes('builtin:governance_config_change');
   const canObserve = !mandatoryReview && config.mode === 'observe' && !rollout.binding;
   if (mandatoryReview) {
     context = { ...context };
@@ -283,8 +318,9 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     }
     return result;
   };
-  const operationId = !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
-  if (operationId && !rememberOperation(operationId)) return closed('hook_operation_binding_changed', { actionId: operationId });
+  const operationId = direct ? start.actionId
+    : !dest && rememberOperation && /^hact_[a-f0-9]{64}$/.test(guard.body.hook_action_id || '') ? guard.body.hook_action_id : null;
+  if (operationId && !direct && !rememberOperation(operationId)) return closed('hook_operation_binding_changed', { actionId: operationId });
   const binding = operationId ? { action_id: operationId, hook_dispatch: 'v1' } : {};
   const finish = result => ({
     ...result,
@@ -317,9 +353,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
       { actionId: expectedId, rejectedStatus: 409 }));
     const conflict = actionConflict(response.body);
     if (!conflict || (expectedId && conflict.action_id !== expectedId)) return null;
-    const reason = conflict.code === 'EFFECT_UNRESOLVED' ? 'effect_unresolved' : 'effect_already_committed';
-    return finish(closed(reason, { actionId: conflict.action_id, previousActionId: conflict.previous_action_id,
-      rejectedStatus: 409, phase: 'action_registration', retrySameOperation: false }));
+    return finish(effectClosed(conflict));
   }
   if (context.hook_observation) {
     if (!operationId || !canObserve) return finish(closed('observation_posture_unconfirmed'));
@@ -336,8 +370,8 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   if (requestedDecision === 'block') {
     // Observation still persists the would-block result, but never calls it authority.
     const observeOnly = canObserve;
-    let actionId = null;
-    if (observeOnly || operationId) {
+    let actionId = direct?.body.action_id === operationId ? operationId : null;
+    if (!direct && (observeOnly || operationId)) {
       const recorded = await create(operationId
         ? { status: 'cancelled', timestamp_end: new Date().toISOString(), error_message: 'CLIENT_BLOCKED' }
         : { status: 'blocked' });
@@ -351,7 +385,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     return finish({ ...closed('policy_block'), observeOnly, response: guard.body, actionId });
   }
   const status = REVIEW_DECISIONS.has(requestedDecision) ? 'pending_approval' : 'running';
-  const registration = await create({ status });
+  const registration = direct ?? await create({ status });
   const unconfirmed = () => finish(closed('admission_unconfirmed', { rejectedStatus: registration.status, actionId: operationId,
     registrationFailure: unconfirmedReason(registration),
     phase: 'action_registration', retrySameOperation: false, retryAfterSeconds: registration.retryAfterSeconds }));
@@ -387,7 +421,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
   let result = finish(actionAdmission(created.body, requestedDecision, context));
   if (result.authorized) {
     if (dest) return release(result);
-    if (await beforeRelease(result.response)) return result;
+    if (await beforeRelease(result.response)) return { ...result, dispatch: direct?.body.hook_dispatch };
     return registration.ok ? finish(closed('action_evidence_changed', { actionId: result.actionId })) : unconfirmed();
   }
   if (!registration.ok && created.body.action.status === 'blocked' && created.body.decision?.decision === 'block') {
@@ -419,8 +453,9 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
 
   async function pollApproval() {
     const deadline = now() + waitMs;
-    while (now() < deadline) {
-      await sleep(Math.min(3000, Math.max(0, deadline - now())));
+    // A request that a person allowed in advance is already decided.
+    for (let pause = created.body.approved_in_advance === true ? 0 : 3000; now() < deadline; pause = 3000) {
+      await sleep(Math.min(pause, Math.max(0, deadline - now())));
       if (rollout.binding && approvalTime(rollout.binding.expires_at) <= Date.now()) return closed('rule_rollout_expired', { actionId: expected.actionId });
       const polled = await api.request('GET', `/api/actions/${encodeURIComponent(expected.actionId)}`, undefined, {
         timeoutMs: Math.max(1, Math.min(2500, deadline - now())),
@@ -438,7 +473,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
         }
       }
       if (action.status === 'pending_approval') continue;
-      if (action.status !== 'running') return closed('approval_closed', { actionId: expected.actionId });
+      if (action.status !== 'running') return closed('approval_closed', { actionId: expected.actionId, review: polled.body?.approval });
       if (action.approval_redeemed_at != null || action.timestamp_end != null) return closed('execution_outcome_unknown', { actionId: expected.actionId });
       if (!(action.approved_by || action.approved_at) || polled.body.approval?.state === 'denied') {
         return closed('approval_not_confirmed', { actionId: expected.actionId });

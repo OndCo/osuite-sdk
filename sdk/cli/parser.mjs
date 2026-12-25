@@ -4,7 +4,7 @@ import { usage } from './errors.mjs';
 export const agentGuide = {
   identity: [
     'Run osuite status --json and check project.agent_id, project.identity, workspace and personal.',
-    'Use osuite login --json for this project or osuite connect sdk --json for a signed SDK connection.',
+    'Use osuite setup --json to connect Claude Code and Codex on this computer, osuite login --json for this project or osuite connect sdk --json for a signed SDK connection.',
     'For project reads, set OSUITE_BASE_URL, OSUITE_API_KEY and OSUITE_AGENT_ID in the environment.',
     'For personal work, run osuite auth login --json, then osuite workspace list --json.',
     'Select a membership with osuite workspace use ID or pass -w ID to one command.',
@@ -28,6 +28,7 @@ export const agentGuide = {
     'Use osuite approvals approve ID --json to check an action and get a link for the reviewer.',
     'Policy changes, new keys and weaker runtime settings need personal access and confirmation in Studio.',
     `Propose a rule with osuite policies create --name Review --policy-type risk_threshold --rules '{"threshold":70}' --json.`,
+    'To turn a company policy into rules, follow the text of osuite policies prompt, then run osuite policies propose rules.yaml --json.',
     'Request a key with osuite keys create --label reporting --role member --json.',
     'Denial, revocation and tighter runtime settings take effect at once when a person is signed in.',
     'On needs_human, privately send action, url, code if present and expires_at to the authorized reviewer.',
@@ -81,8 +82,8 @@ Reads, including decisions explain and connected policies preview-amount, prefer
 Admin reads, denial, revocation, posture changes and confirmations require it.
 Review each proposal in the same Studio account and workspace. Confirm with your passkey.
 ids build, ids check, doctor --imports and policies preview-amount --local work offline without credentials.
-approvals approve never votes. In a connected terminal it reads approval status. Use --no-wait to check the action and return its link.
-Project login, connect, test, hooks, the SDK and MCP use only project credentials.
+approvals approve sends you to Studio and reads the answer. It votes only under a permission a person gave the agent that runs it. Use --no-wait to check the action and return its link.
+Setup, project login, connect, test, hooks, the SDK and MCP use only project credentials.
 A failed request never switches identities. Inspect both with osuite status or osuite doctor.`,
   agents: ['OSuite for agents', ...guide].join('\n'),
   'exit-codes': `OSuite exit codes
@@ -165,7 +166,8 @@ export function parse(argv) {
     const { name, type } = spec;
     const next = tokens[i + 1];
     let value = at < 0 ? undefined : token.slice(at + 1);
-    const forwarded = !globals.includes(spec)
+    const globalFlag = globals.some(flag => flag.name === name);
+    const forwarded = !globalFlag
       || (name === 'json' && ['codex exec', 'checkpoint verify-workspace'].includes(entry?.path));
     if (type === 'fields') {
       if (value === undefined && next && /^[\w.,-]+$/.test(next) && !next.startsWith('-')
@@ -183,7 +185,7 @@ export function parse(argv) {
     } else {
       if (value === undefined && next && !next.startsWith('-')) value = tokens[++i];
       // Offline verification owns the format-specific validation and exit codes.
-      if (!value && !help && (globals.includes(spec) || entry?.path === 'receipts get' || !['receipts', 'checkpoint'].includes(entry?.handler))) throw usage(`Expected a value for ${key}.`);
+      if (!value && !help && (globalFlag || entry?.path === 'receipts get' || !['receipts', 'checkpoint'].includes(entry?.handler))) throw usage(`Expected a value for ${key}.`);
       if (type === 'integer' && !help && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
         throw usage(`Expected a non-negative integer for ${key}.`);
       }
@@ -194,7 +196,7 @@ export function parse(argv) {
       else if (value === undefined) raw.push(key);
       else raw.push('--' + name, value);
     }
-    const dest = globals.includes(spec) ? opts : args;
+    const dest = globalFlag ? opts : args;
     if (name === 'workspace' && Object.hasOwn(opts, name)) throw usage('Specify only one workspace.');
     if (type === 'repeat') (dest[name] ??= []).push(value);
     else dest[name] = value;

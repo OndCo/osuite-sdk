@@ -53,5 +53,6 @@ export function displayStep(ui, info) {
     ui = setupText(line => process.stderr.write(line + '\n'));
   }
   ui.wait(info.code, info.url, Math.max(1, Math.ceil((Date.parse(info.expires_at) - Date.now()) / 1000)));
-  process.stderr.write('Resume with ' + info.resume + '\n');
+  // Someone at the terminal is already waiting here. Ctrl+C prints this line too.
+  if (!process.stdin.isTTY || !process.stdout.isTTY) process.stderr.write('Resume with ' + info.resume + '\n');
 }

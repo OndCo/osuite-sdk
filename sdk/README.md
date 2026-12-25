@@ -4,14 +4,17 @@ An AI agent asks before it acts. You approve one exact action, it runs once, and
 
 This package holds the OSuite SDK, the command line and the hooks for Claude Code, Codex and Cursor. It has no runtime dependencies. [OSuite Studio](https://studio.osuite.ai), where people set the rules and approve, is a separate service.
 
-Run this in your project:
+Run this in a terminal:
 
 ```bash
-npx osuite@latest connect claude
-npx osuite@latest doctor
+npx osuite@latest
 ```
 
-Use `codex`, `cursor`, `sdk` or `mcp` in place of `claude`. Your browser opens once so you can approve the connection. `doctor` then says whether everything is in place.
+It finds Claude Code and Codex and asks where to check them: in every project on this computer, or only in the current one. Your browser opens once for your approval. OSuite then tests each check and turns it on. In Codex, open `/hooks` once and trust the OSuite entries.
+
+`npx osuite@latest uninstall` takes it all away again and leaves your own settings as they were.
+
+For Cursor, an app with the SDK or an MCP client, run `npx osuite@latest connect cursor`, `sdk` or `mcp` in the project.
 
 - To put OSuite in front of an MCP server you already use, see [Review calls to an existing MCP server](#review-calls-to-an-existing-mcp-server).
 - To let an agent run the command line by itself, see [Working without a terminal](#working-without-a-terminal).
@@ -93,12 +96,34 @@ each public ESM entry without `NODE_PATH` and exits 1 on any failure.
 
 ### Connect And Verify
 
-With Studio's acknowledged terminal enrollment enabled, start from your project directory.
+`osuite setup` connects Claude Code and Codex for every project on this computer.
+
+```bash
+osuite setup
+osuite status
+```
+
+It keeps the hooks and their credentials in `~/.osuite/machine` and adds one entry per
+event to `~/.claude/settings.json` and `~/.codex/hooks.json`, or to the folders in
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Your other settings and hooks stay as they are, and
+your projects are not touched. Each check is tested before its entry is written, so a check
+that does not work never stops your agent. Run the command again after you install a second
+agent or a new version of OSuite. Codex skips new hooks until you trust them in `/hooks`.
+
+`osuite uninstall` removes the entries, the hooks and the credentials. An agent that is
+already checked needs your approval to run it. If an administrator manages the hooks of a
+coding agent on this computer, setup says so and leaves that agent alone.
+
+To connect only the current project, start from its directory.
 
 ```bash
 osuite login
 osuite test
 ```
+
+A project setup and a computer setup for the same agent would record each action twice.
+`osuite login` and `osuite connect` therefore stop when the computer setup already covers the
+project, and `osuite uninstall --project-only` removes an older project setup.
 
 Use `osuite login --no-browser` to enter the displayed code in Studio from another device.
 Run the same command after a timeout or interruption to resume. Project markers
@@ -252,10 +277,11 @@ or host-enforced timeout. This patch hardens OSuite's handled error paths; it
 does not change vendor host behavior or make endpoint Hooks unbypassable. Use
 mandatory resource-side enforcement where that guarantee is required.
 
-New Claude Code pre-tool registrations include `onFailure: block`, supported
-by Claude Code 2.1.295 and later and tested on 2.1.300. Existing custom or disabled
-registrations are preserved; `doctor` warns when the failure policy is absent.
-That setting is not a guarantee for older Claude versions or other hosts.
+New pre-tool registrations include `onFailure: block`. Claude Code 2.1.295 and
+later support it (tested on 2.1.300), and so does Codex from 0.173, according to
+its source. Existing custom or disabled registrations are preserved; `doctor`
+warns when the failure policy is absent. Older versions of either ignore it, and
+then a call can run when the Hook process itself fails.
 
 ## Concurrent Recovery In 2.11.2
 
@@ -278,7 +304,7 @@ A guard evaluation or
 integration must preserve all four steps:
 
 1. Describe and sign the exact proposed action, including its target and effects.
-2. Stop on a refusal or hold; an agent credential cannot approve its own request.
+2. Stop on a refusal or hold; an agent cannot approve its own request, with any key.
 3. Immediately before dispatch, re-evaluate and redeem the same action through
    the admission path. Check exact identity, current scope, expiry and receipt;
    do not execute merely because a log exists or a prior GET showed approval.
@@ -734,10 +760,19 @@ shell completions. See `osuite help identities`, `help agents`, `help json`,
 | Section | Commands |
 | --- | --- |
 | Get started | login, connect, status, doctor, test |
-| Govern | approvals, confirmations, decisions, policies, agents, runtimes, keys, logs, ids |
+| Govern | approvals, confirmations, decisions, policies, agents, runtimes, keys, logs, ids, refunds |
 | Proofs | receipts, checkpoint |
 | Account | auth, workspace |
 | More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |
+
+### Check Stripe refunds locally
+
+In the Stripe Dashboard, create a restricted key with read access only to Charges (`charge_read`).
+Set `STRIPE_REFUND_READ_KEY` to that key. No OSuite account is needed. File contents stay local.
+Run `osuite refunds check refunds.csv --from 2026-01-01 --to 2026-01-31 -o report.json --json`.
+Use UTF-8 CSV or JSONL with `refund_id`, `amount` and `currency`. Optional fields are `payment`, `limit` and `stripe_refund_id`.
+Dates include the full UTC day. Use `--columns refund_id=Reference` to map a header and `--id-field Reference` to choose a metadata key.
+The command exits with 1 for differences. The unsigned report shows what Stripe returned. A successful refund does not prove that the customer received the money.
 
 ### Working without a terminal
 
@@ -841,6 +876,11 @@ In a connected terminal it polls the approval status using your personal
 workspace or project connection. It exits 0 when allowed and 1 on denial
 or expiry. A vote still requires a reviewer in Studio. The CLI submits
 neither a vote nor a reason, and creates no proposal.
+
+There is one exception. An owner or admin can let one agent decide the
+requests of others, on Rules in Studio. With that agent's project key,
+`approvals approve` and `approvals deny` record its decision and reason.
+The record names the agent and the person who gave the permission.
 
 Use `osuite approve act_123 --no-wait --json` to check the action and get
 its review link. `approvals deny` records the denial when a person is signed

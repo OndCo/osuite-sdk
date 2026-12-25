@@ -27,7 +27,7 @@ function readDotenv(installDir, filename = '.env') {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
-export function loadRuntimeConfig({ installDir, env = process.env, host = 'claude', runtimeId } = {}) {
+export function loadRuntimeConfig({ installDir, env = process.env, host = 'claude', runtimeId, scope } = {}) {
   const plugin = runtimeId === 'codex_plugin';
   const hardened = plugin || host === 'cursor';
   const directory = installDir && path.basename(path.resolve(installDir));
@@ -40,14 +40,19 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
     const value = Number(get(name, fallback));
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
   };
+  // An install for the whole computer lives outside every project it checks.
+  const user = project && scope === 'user';
+  const hostProject = user && host === 'claude' && path.isAbsolute(env.CLAUDE_PROJECT_DIR || '') ? env.CLAUDE_PROJECT_DIR : undefined;
   const defaultMode = host === 'cursor' ? 'observe' : 'enforce';
   const requestedMode = get('HOOK_MODE', null);
   const mode = requestedMode === null ? defaultMode : ['observe', 'enforce', 'strict'].includes(requestedMode) ? requestedMode : 'strict';
   return {
-    host, ...(plugin ? { pluginRoot: installDir } : {}), projectRoot: project ? path.dirname(path.resolve(installDir)) : undefined,
+    host, ...(plugin ? { pluginRoot: installDir } : {}), projectRoot: user ? hostProject : project ? path.dirname(path.resolve(installDir)) : undefined,
     ruleRolloutCapability: get('SCOPED_RULE_ROLLOUT') === '1' ? RULE_ROLLOUT_CAPABILITY : undefined,
     runtimeId: get('RUNTIME_ADAPTER_ID', runtimeId || (host === 'cursor' ? 'cursor_hooks' : host === 'codex' ? 'codex_hooks' : 'claude_code_hooks')),
     agentId: get('AGENT_ID', plugin ? 'codex-plugin-runtime' : host === 'cursor' ? 'cursor' : host === 'codex' ? 'codex' : 'claude-code'),
+    // What people see in place of the ID. It never decides anything.
+    agentName: get('AGENT_NAME').replace(/[\0-\x1f]/g, '').trim().slice(0, 80),
     orgId: get('ORG_ID'), provider: get('RUNTIME_PROVIDER') || null,
     baseUrl: get('BASE_URL').replace(/\/+$/, ''), apiKey: get('API_KEY'),
     privateKeyBase64: get('PRIVATE_KEY_BASE64').trim(),
@@ -60,7 +65,7 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
     approvalWaitMs: number('APPROVAL_WAIT_SECONDS', 30, 0, 40) * 1000,
     stopWaitMs: number('STOP_WAIT_SECONDS', 0, 0, 40) * 1000,
     installCheck: get('HOOK_CHECK') === '1',
-    installChannel: get('INSTALL_CHANNEL', plugin ? 'plugin' : 'project_settings'), settingsScope: get('SETTINGS_SCOPE', plugin ? 'managed' : 'project'),
+    installChannel: get('INSTALL_CHANNEL', plugin ? 'plugin' : user ? 'user_settings' : 'project_settings'), settingsScope: get('SETTINGS_SCOPE', plugin ? 'managed' : user ? 'user' : 'project'),
     trustedProjectRequired: get('TRUSTED_PROJECT_REQUIRED', hardened ? 'true' : 'false') === 'true',
     runtimeSessionId: get('RUNTIME_SESSION_ID'), runtimePermissionMode: get('RUNTIME_PERMISSION_MODE'),
     stateDir: get('STATE_DIR') || undefined,

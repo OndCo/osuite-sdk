@@ -57,6 +57,10 @@ export function shellJudgmentSummary(input) {
   if (typeof summary.endpoint_host === 'string' && /^[a-z0-9_.:[\]-]{1,253}$/i.test(summary.endpoint_host)) {
     result.endpoint_host = summary.endpoint_host;
   }
+  // Which branch a push updates, and the state of the repository it was asked for.
+  if (typeof summary.git_push_branch === 'string' && /^\S{1,200}$/.test(summary.git_push_branch)) result.git_push_branch = summary.git_push_branch;
+  if (typeof summary.git_state === 'string' && /^(?:[a-f0-9]{64}|unknown:\S{1,200})$/.test(summary.git_state)) result.git_state = summary.git_state;
+  if (summary.git_push_renames === true) result.git_push_renames = true;
   const reported = summary.coding_agent_facts;
   if (isObject(reported)) {
     const facts = { schema_version: 'osuite.coding_agent_facts.v1' };

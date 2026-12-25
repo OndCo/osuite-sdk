@@ -6,6 +6,42 @@ import { canonicalJson, sha256 } from './protocol.mjs';
 
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
 const MAX_STATE_CHECKS = 3;
+// An update takes milliseconds. Coding agents call tools in parallel, so each
+// hook waits for the others. A lock this old belongs to a process that was killed.
+// Waiting stops the whole process: only a hook, which has nothing else to do, may.
+const LOCK_WAIT_MS = 2000;
+const ABANDONED_LOCK_MS = 10000;
+
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const lockIdentity = lock => {
+  try { const { ino, mtimeMs } = fs.lstatSync(lock); return `${ino}:${mtimeMs}`; } catch { return null; }
+};
+
+function clearAbandonedLock(lock) {
+  const abandoned = file => {
+    try { return Math.abs(Date.now() - fs.lstatSync(file).mtimeMs) > ABANDONED_LOCK_MS; } catch { return false; }
+  };
+  if (!abandoned(lock)) return;
+  // One process clears it, and looks again while no other can.
+  const claim = `${lock}.clear`;
+  try { fs.mkdirSync(claim, { mode: 0o700 }); } catch {
+    if (abandoned(claim)) try { fs.rmdirSync(claim); } catch { /* Another process was faster. */ }
+    return;
+  }
+  try { if (abandoned(lock)) fs.rmdirSync(lock); } catch { /* It is gone, or it is not a lock. */ }
+  finally { fs.rmdirSync(claim); }
+}
+
+function takeLock(lock, wait) {
+  for (const deadline = Date.now() + LOCK_WAIT_MS; ;) {
+    try { fs.mkdirSync(lock, { mode: 0o700 }); return lockIdentity(lock); } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!wait || Date.now() > deadline) throw new Error('Runtime state is busy');
+      clearAbandonedLock(lock);
+      pause(3 + Math.random() * 12);
+    }
+  }
+}
 
 function checkedFile(filename) {
   for (let attempt = 0; attempt < MAX_STATE_CHECKS; attempt++) {
@@ -24,7 +60,7 @@ function checkedFile(filename) {
   throw new Error('Runtime state changed during inspection');
 }
 
-export function createStateStore(config) {
+export function createStateStore(config, { wait = false } = {}) {
   const root = path.resolve(config.stateDir || path.join(os.tmpdir(), `osuite-node-${process.getuid?.() ?? 'user'}`));
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const rootStat = fs.lstatSync(root);
@@ -68,10 +104,11 @@ export function createStateStore(config) {
       try {
         fd = fs.openSync(pending, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
         fs.writeFileSync(fd, bytes);
-        // The probe only detects an already unwritable store. Later posture,
-        // operation and receipt writes still fsync before replacement. A lost
-        // or torn session marker is just a cache miss after a power failure.
-        if (name !== 'posture-storage-probe' && !name.startsWith('session:')) fs.fsyncSync(fd);
+        // The probe only detects an already unwritable store. Posture and
+        // receipt writes still fsync before replacement. A lost or torn session
+        // marker is just a cache miss after a power failure. The server keeps
+        // the binding that an operation marker repeats, and a torn one blocks.
+        if (name !== 'posture-storage-probe' && !/^(session|operation):/.test(name)) fs.fsyncSync(fd);
         fs.closeSync(fd);
         fd = undefined;
         checkedFile(file);
@@ -87,15 +124,14 @@ export function createStateStore(config) {
     },
     update(name, transform) {
       const lock = `${filename(name)}.lock`;
-      try { fs.mkdirSync(lock, { mode: 0o700 }); } catch (error) {
-        if (error.code === 'EEXIST') throw new Error('Runtime state is busy');
-        throw error;
-      }
+      const mine = takeLock(lock, wait);
       try {
         const next = transform(store.read(name));
+        // The computer may have slept in between, and another process taken over.
+        if (lockIdentity(lock) !== mine) throw new Error('Runtime state is busy');
         store.write(name, next);
         return next;
-      } finally { fs.rmdirSync(lock); }
+      } finally { if (lockIdentity(lock) === mine) fs.rmdirSync(lock); }
     },
   };
   return store;

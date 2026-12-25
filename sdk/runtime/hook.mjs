@@ -1,34 +1,60 @@
 import { collectMcpDestination } from './mcp-destination.mjs';
 import { homedir } from 'node:os';
+import path from 'node:path';
 import { writeSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { createApiClient, isObject, safeId, toolInputDigest, unconfirmedReason } from './protocol.mjs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { canonicalJson, createApiClient, hookActionId, hookFetch, isObject, safeId, sha256, toolInputDigest, unconfirmedReason } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 import { loadRuntimeConfig } from './config.mjs';
 import { OBSERVE_WARNING, captureRejectionFence, invalidatePostureCache, rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
 import { buildActionContext, deriveSessionId, InputTooLarge } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { recordOutcome } from './outcome.mjs';
-import { validateGitPublication } from './git.mjs';
+import { projectFolder, validateGitPublication } from './git.mjs';
 
 const ADAPTER_VERSION = '1.0.0';
-const TOOL_INPUT_FIELDS = ['command', 'path', 'file_path', 'notebook_path', 'glob', 'pattern',
-  'run_in_background', 'dangerouslyDisableSandbox', 'working_directory', 'workdir', 'cwd'];
+const TOOL_INPUT_FIELDS = ['command', 'cmd', 'path', 'file_path', 'notebook_path', 'glob', 'pattern',
+  'run_in_background', 'dangerouslyDisableSandbox', 'working_directory', 'workdir', 'cwd', 'source', 'destination', 'cli_command',
+  'script', 'commands', 'paths', 'files', 'file', 'filePath', 'filename', 'relative_path', 'target_file', 'endpoint'];
+const LISTS = ['commands', 'paths', 'files'];
+// Of a list only the commands or the places in it are sent, never what a file
+// is to contain. An empty word tells the guard that something was left out.
+function listed(key, value) {
+  const names = key === 'commands' ? ['command', 'cmd'] : ['path', 'file_path', 'filePath', 'filename', 'relative_path', 'target_file', 'name'];
+  const word = item => typeof item === 'string' ? item : isObject(item) ? names.map(name => item[name]).find(one => typeof one === 'string') ?? '' : '';
+  const words = (Array.isArray(value) ? value : key === 'commands' ? [''] : Object.keys(value)).slice(0, 501).map(word);
+  return words.length > 500 ? [...words.slice(0, 500), ''] : words.map(one => key !== 'commands' && one.length > 1000 ? '' : one);
+}
 
 function adapterMetadata(config) {
   return { runtime_adapter_id: config.runtimeId, adapter_version: ADAPTER_VERSION, guard_failure_mode: config.guardFailureMode };
 }
 
-function guardToolInput({ tool_name, tool_input: input = {} }) {
+export function guardToolInput({ tool_name, tool_input: input = {} }) {
   if (tool_name === 'apply_patch') {
     // Match the patch forms recognized by extractCodingAgentFacts, without sending edit bodies.
     const patch = [input, input?.patch, input?.input, input?.diff, input?.command].find(value => typeof value === 'string') || '';
     return { patch: patch.split(/\r?\n/).filter(line => /^\*\*\* (Add File|Update File|Delete File|Move to): /.test(line)).join('\n') };
   }
   if (!isObject(input)) return {};
-  return Object.fromEntries(TOOL_INPUT_FIELDS
-    .filter(key => Object.hasOwn(input, key) && ['string', 'boolean'].includes(typeof input[key]))
-    .map(key => [key, input[key]]));
+  // Some hosts pass a command as a list of words.
+  const words = Array.isArray(input.command) && input.command.every(word => typeof word === 'string') ? input.command : null;
+  const sent = words ? { ...input, command: words.map(word => /^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`).join(' ') } : input;
+  return { ...Object.fromEntries(TOOL_INPUT_FIELDS
+    .filter(key => Object.hasOwn(sent, key) && (['string', 'boolean'].includes(typeof sent[key]) || (LISTS.includes(key) && sent[key] && typeof sent[key] === 'object')))
+    .map(key => [key, typeof sent[key] === 'object' ? listed(key, sent[key]) : sent[key]])), ...pageAddress(input.url) };
+}
+
+// The page a tool reads, without the values after the question mark. An address
+// that is long or holds something like a key stays out, and the guard then asks.
+const KEY_LIKE = /[\w+=]{65,}|(?:^|[^a-z\d])(?:(?:sk|pk|rk)[-_](?=[\w-]*\d)[\w-]{10,}|(?:npm|hf|gh[pousr])_[a-z\d]{16,}|(?:github_pat|nd_im)_\w{8,}|(?:glpat|xox[a-z])-[\w-]{10,})|\b(?:AKIA|ASIA)[A-Z\d]{12,}|\b(?:AIza|eyJ)[\w-]{20,}|=[^&#]{40,}/i;
+function pageAddress(value) {
+  if (typeof value !== 'string') return {};
+  if (value.length > 400 || KEY_LIKE.test(value)) return { url: '' };
+  try {
+    const { protocol, host, pathname, searchParams } = new URL(value), names = [...searchParams.keys()];
+    return { url: `${protocol}//${host}${pathname}${names.length ? `?${names.map(name => `${encodeURIComponent(name)}=`).join('&')}` : ''}` };
+  } catch { return {}; }
 }
 
 const note = message => ({ exitCode: 0, stdout: message ? { systemMessage: `[OSuite] ${message}` } : {}, stderr: '' });
@@ -38,6 +64,15 @@ export function deny(message) {
   return { exitCode: 2, stderr: reason, stdout: { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } } };
 }
 
+// How a review ended, with the reviewer's note if there is one. The server has
+// taken keys and other secrets out of the note.
+function reviewEnded(review) {
+  if (review?.state === 'expired') return 'Nobody decided in time, so this action did not run. Ask the user before you send it again.';
+  if (review?.state !== 'denied') return null;
+  const said = typeof review.reason === 'string' && !/^Denied (?:by|via|in) [\w ]+$/.test(review.reason) ? review.reason.replace(/\s+/g, ' ').trim().slice(0, 500) : '';
+  return `A reviewer denied this action, so it did not run.${said ? ` The reviewer wrote: "${said}"` : ''} Do not send it again unchanged.`;
+}
+
 const unconfirmed = code => deny(`${code}: Admission unconfirmed. The tool was not executed. Reconcile in Studio before retrying.`);
 
 async function sizeResult(error, config, dependencies = {}, data) {
@@ -45,7 +80,7 @@ async function sizeResult(error, config, dependencies = {}, data) {
   const refused = deny(`${error.message} The tool was not executed.`);
   if (config.mode !== 'observe') return refused;
   try {
-    const store = dependencies.store || createStateStore(config);
+    const store = dependencies.store || createStateStore(config, { wait: true });
     if ((config.baseUrl && config.apiKey) || config.ruleRolloutCapability) {
       const api = dependencies.api || (dependencies.apiFactory || createApiClient)(config);
       const remote = await resolveRemotePosture(config, { store, api, now: dependencies.now?.() });
@@ -69,9 +104,10 @@ export function applyPosture(config, posture, resolution = {}) {
     requireAssumptionCapture: posture.require_assumption_capture, approvalTimeoutSeconds: posture.approval_timeout_seconds };
 }
 
-export function trackPostureRejections(api, config, store, now = Date.now) {
+export function trackPostureRejections(api, config, store, now = Date.now, expected = () => false) {
   return { request: async (...args) => {
     const response = await api.request(...args);
+    if (response.status === 409 && expected(...args)) return response;
     // These requests use the same credential, including observational reads and outcome telemetry.
     if ([401, 403, 409].includes(response.status)) invalidatePostureCache(config, store, now());
     return response;
@@ -184,24 +220,64 @@ async function flushGap(api, config, context, store) {
   if (response.ok && response.body?.ok === true) store.remove('governance-gap');
 }
 
-function updatePending(store, context, entry = null) {
+const entries = value => Array.isArray(value) ? value : [];
+
+// The requests of this session that wait for a person. `entry` replaces what is
+// kept for the same request, null ends it.
+function updatePending(store, context, actionId, entry = null) {
   const key = `pending:${context.runtime_session_id}`;
-  const saved = store.read(key);
-  const entries = (Array.isArray(saved) ? saved : []).filter(value => value.tool_input_digest !== context.tool_input_digest);
-  if (entry) entries.push(entry);
-  if (entries.length) store.write(key, entries.slice(-64));
-  else store.remove(key);
+  if (!entry && !entries(store.read(key)).some(value => value.action_id === actionId)) return;
+  store.update(key, current => [...entries(current).filter(value => value.action_id !== actionId), ...(entry ? [entry] : [])].slice(-64));
 }
 
-async function stopHook(data, config, api, store, fenceUnchanged) {
+// A command does something else in another folder or on another state of the
+// repository. A full path or a call to a server does not depend on them.
+function placeOf(data, context) {
+  const file = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit)$/.test(data.tool_name) && (data.tool_input?.file_path ?? data.tool_input?.notebook_path);
+  const summary = JSON.parse(context.input_summary);
+  const folder = /^mcp(?:__|:)/i.test(data.tool_name) || (typeof file === 'string' && path.isAbsolute(file)) ? null : data.cwd || process.cwd();
+  return sha256(canonicalJson([folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null]));
+}
+
+// A call that waited for a person gets a new ID when the agent sends it again.
+// It takes up the request it already has, so nobody is asked twice and a late
+// approval still counts. The mark keeps a parallel call from sharing it, and
+// ends with the time a hook has, so a hook that is cut off loses no approval.
+const TAKEN_MS = 20_000;
+function takeHeld(store, context, place, now) {
+  const key = `pending:${context.runtime_session_id}`;
+  const matches = entry => entry.tool_input_digest === context.tool_input_digest && entry.agent_id === context.agent_id && entry.place === place
+    && safeId(entry.tool_use_id) && entry.tool_use_id !== context.tool_use_id && !(now - entry.taken >= 0 && now - entry.taken < TAKEN_MS);
+  if (!entries(store.read(key)).some(matches)) return null;
+  let held = null;
+  store.update(key, current => {
+    held = entries(current).findLast(matches) ?? null;
+    return entries(current).map(entry => entry === held ? { ...entry, taken: now } : entry);
+  });
+  return held;
+}
+
+// Only a request that still waits, or an approval that nobody has used, is worth
+// taking up. Without an answer the admission finds out.
+async function heldState(api, held) {
+  const { ok, body } = await api.request('GET', `/api/actions/${encodeURIComponent(held.action_id)}`, undefined, { timeoutMs: 1500 });
+  const action = body?.action;
+  if (!ok) return 'unknown';
+  if (action?.action_id !== held.action_id || action.timestamp_end != null || action.approval_redeemed_at != null) return 'closed';
+  return action.status === 'pending_approval' ? 'waiting' : action.status === 'running' && (action.approved_by || action.approved_at) ? 'approved' : 'closed';
+}
+
+async function stopHook(data, config, api, store, fenceUnchanged, now) {
   const session = deriveSessionId(data, config), key = `pending:${session}`;
-  const saved = store.read(key);
-  if (!Array.isArray(saved) || !saved.length) return note();
+  const saved = entries(store.read(key));
+  if (!saved.length) return note();
   const retained = [], decided = [];
   const deadline = performance.now() + 3000;
   for (const entry of saved) {
     if (!fenceUnchanged()) return note(accessChanged);
     if (!safeId(entry.action_id)) continue;
+    // Said already, or a call that runs right now has taken it up.
+    if (entry.approved || (now() - entry.taken >= 0 && now() - entry.taken < TAKEN_MS)) { retained.push(entry); continue; }
     if (performance.now() >= deadline) { retained.push(entry); continue; }
     const response = await api.request('GET', `/api/actions/${encodeURIComponent(entry.action_id)}`, undefined, { timeoutMs: Math.max(1, deadline - performance.now()) });
     if ([401, 403, 409].includes(response.status) || !fenceUnchanged()) return note(accessChanged);
@@ -213,15 +289,29 @@ async function stopHook(data, config, api, store, fenceUnchanged) {
     if (action.status === 'pending_approval') { retained.push(entry); continue; }
     if (action.status === 'running' && (action.approved_by || action.approved_at) && action.approval_redeemed_at == null && action.timestamp_end == null) {
       decided.push('A held action was approved. Submit exactly the same tool call through OSuite again; current policy and one-use POST admission must still authorize it.');
+      // Said once. The next identical call takes the approval up.
+      retained.push({ ...entry, approved: true });
     } else if (action.status === 'running') {
       decided.push('A held action has an uncertain execution outcome. Do not retry automatically; reconcile its action/replay in Studio.');
-    } else decided.push('A held action was denied, expired, or closed. Do not retry automatically; tell the user.');
+    } else {
+      const ended = reviewEnded(response.body?.approval), goal = typeof action.declared_goal === 'string' ? action.declared_goal.replace(/\s+/g, ' ').slice(0, 120) : '';
+      decided.push(ended ? `${goal ? `${goal}: ` : ''}${ended}` : 'A held action was denied, expired, or closed. Do not retry automatically; tell the user.');
+    }
   }
   if (!fenceUnchanged()) return note(accessChanged);
-  if (retained.length) store.write(key, retained); else store.remove(key);
-  if (!fenceUnchanged()) { store.write(key, saved); return note(accessChanged); }
+  // A tool call may have added or taken an entry in the meantime.
+  const kept = new Map(retained.map(entry => [entry.action_id, entry])), seen = new Set(saved.map(entry => entry.action_id));
+  if (decided.length || retained.length < saved.length) {
+    store.update(key, current => entries(current).flatMap(entry => !seen.has(entry.action_id) ? [entry]
+      : kept.has(entry.action_id) ? [{ ...entry, ...(kept.get(entry.action_id).approved ? { approved: true } : {}) }] : []));
+    if (!fenceUnchanged()) {
+      store.update(key, current => [...saved, ...entries(current).filter(entry => !seen.has(entry.action_id))].slice(-64));
+      return note(accessChanged);
+    }
+  }
   if (decided.length && !data.stop_hook_active) return { exitCode: 0, stderr: '', stdout: { decision: 'block', reason: `[OSuite] ${decided.join(' ')}` } };
-  return note(decided.join(' ') || 'An action is still held for human review. No tool was executed by this hook.');
+  return note(decided.join(' ') || (retained.some(entry => !entry.approved)
+    ? 'An action is still held for human review. No tool was executed by this hook.' : ''));
 }
 
 function conflictingDigest(body, expected) {
@@ -236,6 +326,9 @@ function conflictingDigest(body, expected) {
 export async function runHook(data, localConfig, dependencies = {}) {
   const event = data?.hook_event_name || 'PreToolUse';
   const pre = event === 'PreToolUse';
+  // Until such a request is used or replaced, the next identical call can take it up.
+  const taken = new Map();
+  let putBack = () => {};
   try {
     if (!isObject(data)) return deny('Invalid hook input. No execution was authorized.');
     // Validate before networking, including exact digest and schema bounds.
@@ -244,7 +337,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
     // from event data, the input digest and local operation identity.
     const destination = pre && ['claude', 'codex'].includes(localConfig.host)
       ? collectMcpDestination(data, localConfig) : undefined;
-    const store = dependencies.store || createStateStore(localConfig);
+    const store = dependencies.store || createStateStore(localConfig, { wait: true });
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
     let api = dependencies.api || apiFactory(localConfig);
@@ -271,7 +364,22 @@ export async function runHook(data, localConfig, dependencies = {}) {
       }
       return response;
     } };
-    const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now() });
+    const signs = pre && ['claude', 'codex'].includes(localConfig.host) && localConfig.privateKeyBase64 && !localConfig.installCheck;
+    // What a hook must compare or collect itself takes more than one request.
+    // So does a call that was asked about before, perhaps by a person since.
+    const kept = signs && dependencies.start !== false && !dependencies.api && !data.tool_name.startsWith('mcp__')
+      && !JSON.parse(initialContext.input_summary).git_publication
+      && !store.read(`operation:${initialContext.runtime_session_id}:${initialContext.tool_use_id}`)
+      && !store.read(`action:${initialContext.tool_use_id}`);
+    const place = signs ? placeOf(data, initialContext) : null;
+    const takeNext = () => {
+      const next = takeHeld(store, initialContext, place, now());
+      if (next) taken.set(next.action_id, next);
+      return next;
+    };
+    putBack = () => { for (const [id, entry] of taken) updatePending(store, initialContext, id, entry); };
+    let held = signs && dependencies.resume !== false ? takeNext() : null;
+    const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now(), kept: kept && !held });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
     const config = { ...applyPosture(localConfig, remote.posture, remote), ruleRollout: remote.ruleRollout,
@@ -279,12 +387,15 @@ export async function runHook(data, localConfig, dependencies = {}) {
     const checkedNote = message => fenceUnchanged()
       ? note([config.modeEvidence.warning, message].filter(Boolean).join(' '))
       : pre ? deny(accessChanged) : note(accessChanged);
-    const postureEvidence = { ...config.modeEvidence,
-      source: remote.source, scope: remote.scope || null, valid_until: remote.validUntil || null,
+    // Settings that the server confirms with its answer: this event is stored only if it does.
+    const postureEvidence = { ...config.modeEvidence, ...(remote.confirm ? { source: 'remote', scope: null, valid_until: null }
+      : { source: remote.source, scope: remote.scope || null, valid_until: remote.validUntil || null }),
       revision: remote.revision, fallback: remote.source === 'unavailable' ? config.guardFailureMode : null };
-    api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now);
+    let resumed = false;
+    api = trackPostureRejections(dependencies.api || apiFactory(config), localConfig, store, now,
+      (method, url) => resumed && method === 'POST' && url === '/api/actions');
     if (event === 'Stop') {
-      const stopped = await stopHook(data, config, api, store, fenceUnchanged);
+      const stopped = await stopHook(data, config, api, store, fenceUnchanged, now);
       if (stopped.stdout?.decision !== 'block' && fenceUnchanged()) {
         await emitRuntimeEvent(api, config, { runtime_session_id: deriveSessionId(data, config) }, 'turn_stopped');
       }
@@ -306,30 +417,78 @@ export async function runHook(data, localConfig, dependencies = {}) {
     }
     const context = { ...initialContext, ...adapterMetadata(config), tool_name: data.tool_name,
       tool_input: guardToolInput(data), cwd: data.cwd || process.cwd(), home_dir: homedir() };
+    const projectDir = projectFolder(context.cwd, config.projectRoot);
+    if (projectDir) context.project_dir = projectDir;
+    // Of several identical requests, take one that was approved before one that waits.
+    for (let waiting = null; held; held = takeNext() ?? waiting) {
+      const state = held === waiting ? null : await heldState(api, held);
+      if (state === 'waiting') waiting = held;
+      else if (state !== 'closed') break;
+      else {
+        updatePending(store, initialContext, held.action_id);
+        taken.delete(held.action_id);
+      }
+    }
+    resumed = Boolean(held) && !config.guardObservation;
+    if (resumed) context.tool_use_id = held.tool_use_id;
+    // The host knows this call, and everything it reports about it, by the new ID.
+    const call = { ...context, tool_use_id: initialContext.tool_use_id };
     if (!remote.available) {
       rememberGap(store, 'posture_unavailable', now());
       return checkedNote('Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.');
     }
     await flushSizeGaps(api, config, context, store, bundle ? pendingGaps : store.read(SIZE_GAPS));
     if (!fenceUnchanged()) return deny(accessChanged);
-    const preflight = runtimeEvent(config, context, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest,
+    const preflight = runtimeEvent(config, call, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest,
       install_check: config.installCheck === true, runtime_posture: postureEvidence });
+    // The second attempt at a call reports the same event.
+    if (dependencies.eventId) preflight.event_id = dependencies.eventId;
     if (bundle) api = withPreflightRecords(api, prepared, preflight);
     else await postEvent(api, preflight);
     if (dependencies.prepareAdmissionApi) api = dependencies.prepareAdmissionApi(api, config);
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
-    const rememberOperation = ['claude', 'codex'].includes(config.host) && config.privateKeyBase64 && !config.installCheck
+    const rememberOperation = signs
       ? actionId => {
         const current = store.update(operationKey, prior => prior || { action_id: actionId, input_digest: context.tool_input_digest });
         return current.action_id === actionId && current.input_digest === context.tool_input_digest;
       } : undefined;
     if (rememberOperation && config.guardObservation) context.hook_observation = config.guardObservation;
-    const result = await admitAction(context, { api: decisionApi, config, destination,
+    const allowedEvent = (actionId, payload) => runtimeEvent(config, call, 'tool_allowed', actionId,
+      { ...payload, approval_required: false, install_check: config.installCheck === true });
+    // The host reports the result under the ID of this call.
+    const receiptKey = `action:${initialContext.tool_use_id}`;
+    const saveReceipt = actionId => store.write(receiptKey, { schema: 'osuite.node_action.v1', action_id: actionId,
+      runtime_session_id: session, tool_name: data.tool_name, tool_use_id: initialContext.tool_use_id,
+      tool_input_digest: context.tool_input_digest, require_signature: config.signatureMode === 'required', install_check: config.installCheck === true,
+      ...(rememberOperation ? { hook_dispatch: true } : {}) });
+    let start;
+    if (remote.confirm) {
+      const actionId = hookActionId(config.orgId, context);
+      // The answer may already release the call, so what its result needs must be on disk first.
+      try { saveReceipt(actionId); } catch {
+        return deny('Cannot write the receipt state for this call. Nothing was sent to OSuite, and the tool was not released.');
+      }
+      start = { actionId, request: { attempt: randomBytes(16).toString('hex'), runtime_id: config.runtimeId, provider: config.provider ?? null, revision: remote.revision,
+        records: { ...(prepared?.body ? { session: prepared.body } : {}), event: preflight }, allowed: allowedEvent(actionId) },
+      confirm(confirmed) {
+        if (confirmed.session === 'stored') prepared?.confirm?.(confirmed.runtime_session_id);
+        remote.confirm(confirmed);
+      } };
+    }
+    const result = await admitAction(context, { api: decisionApi, config, destination, start,
       recollectDestination: () => collectMcpDestination(data, localConfig),
       explicitServerName: config.host === 'claude' && data.mcp_server?.name !== undefined,
       ...dependencies.admission, rememberOperation,
       beforeRelease: response => validateGitPublication(context, response) });
+    if (start && !result.authorized) store.remove(receiptKey);
+    // The rules changed since the review, so the old request cannot be used. Ask anew.
+    if (resumed && result.reason === 'admission_unconfirmed' && result.rejectedStatus === 409) {
+      updatePending(store, context, held.action_id);
+      taken.delete(held.action_id);
+      return runHook(data, localConfig, { ...dependencies, resume: false });
+    }
+    if (result.restart) return runHook(data, localConfig, { ...dependencies, start: false, eventId: preflight.event_id });
     const dispatchBody = result.hookOperationId ? { hook_action_id: result.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
     const cancelUnreleased = async () => {
       if (!dispatchBody || !fenceUnchanged()) return;
@@ -340,7 +499,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
     };
     if (result.degraded) {
       rememberGap(store, result.reason, now());
-      await emitRuntimeEvent(api, config, context, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked',
+      await emitRuntimeEvent(api, config, call, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked',
         phase: result.phase || 'guard', retry_same_operation: result.retrySameOperation === true,
         retry_after_seconds: result.retryAfterSeconds ?? null });
       return result.decision === 'allow' ? checkedNote('Not governed: the guard is unavailable and this verified posture explicitly allows availability fallback. No authorization or completion is claimed.')
@@ -348,7 +507,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
     }
     await flushGap(api, config, context, store);
     if (result.installCheck) {
-      await emitRuntimeEvent(api, config, context, 'install_check_policy_result', null, { decision: result.decision, approval_state: 'not_requested', install_check: true });
+      await emitRuntimeEvent(api, config, call, 'install_check_policy_result', null, { decision: result.decision, approval_state: 'not_requested', install_check: true });
       return deny('Install check: policy would require human approval. No request was sent to reviewers and no tool was executed.');
     }
     if (mismatch && (result.authorized || result.observeOnly)) {
@@ -356,22 +515,16 @@ export async function runHook(data, localConfig, dependencies = {}) {
       return unconfirmed('input_digest_unconfirmed');
     }
     if (result.authorized || result.observeRecorded) {
-      try {
-        store.write(`action:${context.tool_use_id}`, { schema: 'osuite.node_action.v1', action_id: result.actionId,
-          runtime_session_id: session, tool_name: data.tool_name, tool_use_id: context.tool_use_id,
-          tool_input_digest: context.tool_input_digest, require_signature: config.signatureMode === 'required', install_check: config.installCheck === true,
-          ...(dispatchBody ? { hook_dispatch: true } : {}) });
-      } catch {
+      try { if (!start) saveReceipt(result.actionId); } catch {
         await cancelUnreleased();
         return deny('Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.');
       }
-      const allowed = runtimeEvent(config, context, 'tool_allowed', result.actionId, { decision: result.observeRecorded ? 'observed_dispatch' : result.decision,
-        ...(result.observeRecorded ? { observe_only: true, policy_recommendation: result.decision } : {}),
-        approval_required: false, install_check: config.installCheck === true });
+      const allowed = allowedEvent(result.actionId, { decision: result.observeRecorded ? 'observed_dispatch' : result.decision,
+        ...(result.observeRecorded ? { observe_only: true, policy_recommendation: result.decision } : {}) });
       const bundleAllowed = bundle && dispatchBody && !result.observeRecorded;
       if (dispatchBody) {
-        const claimBody = bundleAllowed ? { ...dispatchBody, hook_records: { event: allowed } } : dispatchBody;
-        const claim = await decisionApi.request('POST', `/api/actions/${result.hookOperationId}/dispatch`, claimBody, { timeoutMs: 2000 });
+        const claimBody = { ...dispatchBody, ...(start ? { attempt: start.request.attempt } : {}), ...(bundleAllowed ? { hook_records: { event: allowed } } : {}) };
+        const claim = result.dispatch ? { ok: true, status: 201, body: result.dispatch } : await decisionApi.request('POST', `/api/actions/${result.hookOperationId}/dispatch`, claimBody, { timeoutMs: 2000 });
         if (failure) return unconfirmed(failure);
         if (mismatch) return unconfirmed('input_digest_unconfirmed');
         if (!claim.ok || claim.status !== 201 || claim.body?.action_id !== result.hookOperationId
@@ -379,17 +532,26 @@ export async function runHook(data, localConfig, dependencies = {}) {
           return deny(`Dispatch was not confirmed for ${result.hookOperationId}. No tool was released by this hook. Reconcile in Studio.`);
         }
       }
-      updatePending(store, context);
+      updatePending(store, context, result.actionId);
+      taken.delete(result.actionId);
       if (!bundleAllowed) await postEvent(api, allowed);
       return checkedNote(config.mode === 'observe' && !result.ruleRolloutBinding ? '' : result.decision === 'warn' ? 'OSuite authorized this call with a policy warning.' : '');
     }
     if (result.reason === 'action_evidence_changed') await cancelUnreleased();
     if (result.decision === 'require_approval') {
-      if (result.observeOnly !== true) updatePending(store, context, { action_id: result.actionId, agent_id: config.agentId,
-        runtime_session_id: session, tool_input_digest: context.tool_input_digest, fingerprint: cavaFingerprint(result.response) });
-      await emitRuntimeEvent(api, config, context, 'tool_requires_approval', result.actionId, { decision: result.observeOnly === true ? 'observe_would_require_approval' : result.response?.decision?.decision || 'require_approval' });
+      // Evidence about a server is good for one attempt, so an approval is too.
+      const oneServer = Boolean(result.ruleRolloutBinding?.mcp_destination);
+      // So does a state of the repository that nobody could read.
+      const unread = !oneServer && /^unknown:/.test(JSON.parse(context.input_summary).git_state ?? ''), oneAttempt = oneServer || unread;
+      if (result.observeOnly !== true && !oneAttempt) updatePending(store, context, result.actionId, { action_id: result.actionId, agent_id: config.agentId,
+        runtime_session_id: session, tool_use_id: context.tool_use_id, tool_input_digest: context.tool_input_digest, ...(place ? { place } : {}), fingerprint: cavaFingerprint(result.response) });
+      taken.delete(result.actionId);
+      await emitRuntimeEvent(api, config, call, 'tool_requires_approval', result.actionId, { decision: result.observeOnly === true ? 'observe_would_require_approval' : result.response?.decision?.decision || 'require_approval' });
       return result.observeOnly === true ? checkedNote('Policy would require approval.')
-        : deny(`Human approval is still required for action ${result.actionId}. Do not run or automatically retry it. Review it in OSuite Studio.`);
+        : deny(`Human approval is still required for action ${result.actionId}. Do not run or automatically retry it. Review it in OSuite Studio. ${unread
+          ? 'OSuite could not tell which repository this command works on, so an approval counts only while the call waits. Send the step that uses the repository in a call of its own, with the folder written out in full at the start: `cd /full/path && …`.'
+          : oneServer ? 'For this server an approval counts only while the call waits. When a reviewer is ready, submit the call again and have it approved while it waits.'
+          : 'Once a person has approved it, submit exactly the same call again.'}`);
     }
     if (result.reason === 'long_command_unsupported') {
       const message = `long_command_unsupported (${result.commandLength} UTF-16 code units). The server must be upgraded to evaluate commands longer than 2,000 characters.`;
@@ -398,12 +560,14 @@ export async function runHook(data, localConfig, dependencies = {}) {
           limit: 2000, unit: 'UTF-16 code units' }, data, now());
         return checkedNote(`${message} Observe only. No decision was made and no authorization is claimed.`);
       }
-      await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: 'block',
+      await emitRuntimeEvent(api, config, call, 'tool_blocked', result.actionId, { decision: 'block',
         reason: result.reason, phase: null, retry_same_operation: false, retry_after_seconds: null });
       return deny(`${message} The tool was not executed.`);
     }
-    await emitRuntimeEvent(api, config, context, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
+    await emitRuntimeEvent(api, config, call, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
       phase: result.phase || null, retry_same_operation: result.retrySameOperation === true, retry_after_seconds: result.retryAfterSeconds ?? null });
+    const ended = result.reason === 'approval_closed' && reviewEnded(result.review);
+    if (ended) return result.observeOnly === true ? checkedNote(ended) : deny(ended);
     if (result.reason === 'action_not_registered') {
       return deny('The action was not registered and the tool did not run. You can retry the original command unchanged.');
     }
@@ -424,8 +588,17 @@ export async function runHook(data, localConfig, dependencies = {}) {
     if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies, data);
     return pre ? deny('Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.')
       : note('Runtime evidence could not be recorded. No completion or authorization is claimed.');
+  } finally {
+    // The mark ends by itself if this fails.
+    try { putBack(); } catch { /* See above. */ }
   }
 }
+
+// JSON.parse rounds a long whole number, so two IDs could look the same. As
+// text it stays exact.
+const exactNumbers = text => /\d{16}/.test(text)
+  ? text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g, token => /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${token}"` : token)
+  : text;
 
 const INPUT_LIMIT = 1_048_576;
 // performance.now() includes Node startup. Reserve half a second for host
@@ -444,7 +617,7 @@ export async function readHookInput(input = process.stdin) {
   }
   if (size > INPUT_LIMIT) throw new InputTooLarge('hook input', size, INPUT_LIMIT, 'bytes');
   const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)).replace(/^\uFEFF/, '');
-  const value = JSON.parse(text);
+  const value = JSON.parse(exactNumbers(text));
   if (!isObject(value)) throw new Error('Invalid hook input');
   return value;
 }
@@ -456,9 +629,11 @@ export async function runHookProcess(options, handle, formatError = result => re
   const pre = options.event === 'PreToolUse' || options.event === 'preToolUse';
   let result;
   function output(reply) {
-    writeSync(1, `${JSON.stringify(reply.stdout)}\n`);
-    if (reply.stderr) writeSync(2, `${reply.stderr}\n`);
+    // The exit code is the decision. It holds when the host reads no more text.
     process.exitCode = reply.exitCode;
+    for (const [to, text] of [[1, JSON.stringify(reply.stdout)], [2, reply.stderr]]) {
+      try { if (text) writeSync(to, `${text}\n`); } catch { /* closed by the host */ }
+    }
   }
   let deadline;
   function arm(at) {
@@ -480,7 +655,7 @@ export async function runHookProcess(options, handle, formatError = result => re
   let config;
   try {
     // Leave the dispatch request (2 s) and final event (1.5 s) their usual budgets.
-    config = { ...loadRuntimeConfig(options), beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
+    config = { ...loadRuntimeConfig(options), fetchImpl: hookFetch, beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
     const data = await readHookInput();
     result = await handle(data, config);
   } catch (error) {
@@ -495,8 +670,8 @@ export async function runHookProcess(options, handle, formatError = result => re
   output(result);
 }
 
-export function runHookCli({ host, installDir, event = 'PreToolUse', runtimeId } = {}) {
-  return runHookProcess({ host, installDir, event, runtimeId }, (data, config) => {
+export function runHookCli({ host, installDir, event = 'PreToolUse', runtimeId, scope } = {}) {
+  return runHookProcess({ host, installDir, event, runtimeId, scope }, (data, config) => {
     const allowedEvents = event === 'PostToolUse' ? ['PostToolUse', 'PostToolUseFailure'] : [event];
     if (data.hook_event_name && !allowedEvents.includes(data.hook_event_name)) throw new Error('Unexpected hook event');
     data.hook_event_name ||= event;

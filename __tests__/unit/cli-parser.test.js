@@ -42,7 +42,7 @@ it('publishes registry metadata, structured errors and help topics', () => {
   expect(JSON.parse(invalid.stderr).error.message).toContain('Did you mean "--no-browser"?');
   const missing = run('approvals', '--json');
   expect([missing.status, missing.stdout]).toEqual([3, '']);
-  expect(JSON.parse(missing.stderr).error).toMatchObject({ code: 'NOT_CONNECTED', next: ['osuite login --json'], retryable: false });
+  expect(JSON.parse(missing.stderr).error).toMatchObject({ code: 'NOT_CONNECTED', next: ['osuite setup --json', 'osuite login --json'], retryable: false });
 });
 
 it('distinguishes receipt verification from a human handoff in a short agent guide', () => {

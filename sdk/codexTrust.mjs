@@ -52,16 +52,16 @@ export async function inspectCodexTrust({ projectRoot, installation, env = proce
   if (!installation?.pretool) return { status: 'missing', guidance: 'Run osuite connect codex in this project.' };
   if (!installation.hostEnabled) return { status: 'disabled', guidance: 'Review the project hook enablement in Codex.' };
   const root = fs.realpathSync(projectRoot);
-  const settings = path.join(root, '.codex/hooks.json');
+  const settings = installation.settingsFile || path.join(root, '.codex/hooks.json');
   const registrations = installation.diagnostics?.registrations || [];
-  if (installation.diagnostics?.status !== 'current' || !fs.lstatSync(settings, { throwIfNoEntry: false })?.isFile()
+  if (installation.diagnostics?.status !== 'current' || !(installation.settingsFile ? fs.statSync : fs.lstatSync)(settings, { throwIfNoEntry: false })?.isFile()
       || Object.keys(expected).some(event => registrations.filter(hook => hook.event === event).length !== 1)) {
     return { status: 'modified', guidance: 'Verify the installed OSuite hook files, then review their trust in Codex with /hooks.' };
   }
   const native = await listHooks({ projectRoot: root, env });
   if (!Array.isArray(native?.hooks)) return { status: 'unavailable', guidance: 'Use a Codex CLI that supports hooks/list, then run osuite doctor.' };
   const current = registrations.filter(hook => Object.hasOwn(expected, hook.event)).map(hook => native.hooks.find(entry =>
-    entry.sourcePath === settings && entry.eventName === expected[hook.event] && entry.command === hook.command));
+    (entry.sourcePath === settings || (installation.settingsFile && entry.sourcePath === fs.realpathSync(settings))) && entry.eventName === expected[hook.event] && entry.command === hook.command));
   if (current.some(hook => hook?.trustStatus === 'modified')) return { status: 'modified', guidance: review };
   if (current.some(hook => !hook || !hook.enabled || hook.async || hook.matcher || !['trusted', 'managed'].includes(hook.trustStatus))) {
     return { status: 'untrusted', guidance: review };

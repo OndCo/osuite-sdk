@@ -240,7 +240,7 @@ export async function mockStudio() {
       }
       if (method === 'DELETE' && !chunks.length && (/^\/api\/identities\/[^/]+$/.test(path)
           || path === '/api/keys' && [...url.searchParams].length === 1 && url.searchParams.get('id'))) return send({ revoked: true });
-      const amountPreview = method === 'POST' && path === '/api/policies/amount-preview';
+      const amountPreview = method === 'POST' && ['/api/policies/amount-preview', '/api/policies/rules-file'].includes(path);
       if (!['GET', 'HEAD'].includes(method) && !amountPreview) return human(path.startsWith('/api/policies') ? '/policies' : '/settings/keys');
       if (/^\/api\/(guard|runtime-sessions|cli|onboarding)/.test(path)) return fail('NOT_AVAILABLE_FOR_CLI', 403);
     }
@@ -348,6 +348,12 @@ export async function mockStudio() {
     if (path === '/api/orgs') return send({ organizations: [workspace] });
     if (path === '/api/identities') return send({ identities: [{ id: 'identity' }] });
     if (path === '/api/policies') return send({ policies: [{ id: 'pol_1', active: true }] });
+    if (path === '/api/policies/rules-file') {
+      if (state.rulesFile) return send(...state.rulesFile);
+      if (method === 'GET') return send({ format: 'osuite.rules/v1', prompt: url.searchParams.get('names') === 'false' ? 'Prompt' : 'Prompt with refund', names: { actions: ['refund'], tools: [] } });
+      const review = { source: { title: 'Refund policy' }, rules: [{ state: 'new' }, { state: 'present' }], questions: ['How many?'], not_covered: [{ quote: 'Be kind.' }], to_correct: null, ...state.review };
+      return send(body.propose ? { review, proposal: { id: 'rf_1', review_url: 'https://studio.example/policies/import?proposal=rf_1', expires_at: '2027-01-08T00:00:00.000Z' } } : { review }, body.propose ? 201 : 200);
+    }
     if (path === '/api/policies/test') return send({ results: { success: true } });
     if (path === '/api/policies/simulate') return send({ summary: { total: 1 }, matches: [] });
     if (path === '/api/keys') return send({ keys: [{ id: 'k1', role: 'member', api_key: key, secret: 'secret-marker', nested: { private: key } }] });

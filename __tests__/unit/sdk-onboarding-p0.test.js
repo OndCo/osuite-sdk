@@ -82,7 +82,7 @@ it('shows a plain short welcome, sets up a pure SDK project and recovers a lost 
   await withTerminal(async ({ root, launch, login, calls }) => {
     writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: { osuite: '*' } }));
     const welcome = await launch().exit;
-    expect(welcome.output).toContain('Next  osuite login');
+    expect(welcome.output).toContain('Next  osuite setup · osuite login');
     expect(welcome.output).not.toMatch(/\x1b\[|osuite approvals/);
     expect((await launch('--help').exit).output).toContain('osuite approvals');
     calls.approved = true;

@@ -11,7 +11,7 @@ const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'appl
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ViewImage']);
 const OPAQUE_COMMANDS = new Set(['eval', 'xargs', 'source', '.']);
 const SECRET_PATH = /(?:^|\/)(?:\.env(?:\.(?!(?:example|sample|template)(?:\.|$))[\w.-]+)?|\.git-credentials|\.netrc|\.npmrc|\.aws\/(?:credentials|sso\/cache(?:\/.*)?)|\.ssh\/[^/]+(?<!\.pub)|\.codex\/auth\.json|\.claude\/\.credentials\.json|\.osuite-project-credentials\/.*|id_(?:rsa|ed25519|ecdsa)|[^/]+\.(?:key|p12)|etc\/(?:shadow|gshadow))(?:$|\/)/i;
-const PROJECT_MANAGED = /(?:^|\/)(?:CLAUDE\.md|AGENTS\.md|\.claude\.md|\.mcp\.json|\.claude\/(?:CLAUDE\.md|settings(?:\.local)?\.json|hooks\/.*|rules\/.*)|\.codex\/(?:config\.toml|hooks\.json|hooks\/.*|rules\/.*)|\.cursor\/(?:hooks\.json|hooks\/.*|rules\/.*)|\.osuite\/(?:hooks\/.*|rules\/.*|config\.json))$/i;
+const PROJECT_MANAGED = /(?:^|\/)(?:CLAUDE\.md|AGENTS\.md|\.claude\.md|\.mcp\.json|\.claude\/(?:CLAUDE\.md|settings(?:\.local)?\.json|rules\/.*)|\.codex\/(?:config\.toml|hooks\.json|rules\/.*)|\.cursor\/(?:hooks\.json|rules\/.*)|\.(?:claude|codex|cursor)\/(?:(?:hooks|runtime)\/.*|\.env(?:\.identity\.json)?)|\.osuite\/(?:(?:hooks|rules|secrets|machine)\/.*|config\.json|\.env(?:\.identity\.json)?))$/i;
 const MCP_ID = /^mcp__[a-zA-Z0-9_.-]+__[a-zA-Z0-9_.-]+$/;
 
 function strings(values) {
@@ -93,7 +93,7 @@ function trackFile(raw, scope, facts, write = false) {
     if (SECRET_PATH.test(path.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
     return;
   }
-  if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|(?:rules|hooks)\/.*)$/i.test(file)) {
+  if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|\.env(?:\.identity\.json)?|(?:rules|hooks|runtime)\/.*)$/i.test(file) || /^~?\/(?:[^/]+\/)*\.osuite\/(?:machine|secrets)\/.*$/i.test(file)) {
     facts.managed_write = true;
   }
   if (relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative)) facts.write_paths.add(relative);

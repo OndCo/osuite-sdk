@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { inspectCredentialFile, readCredentialFile } from './runtime/credentials.mjs';
 
 const HOOK_SCRIPT_RE = /osuite_(?:pretool|posttool|stop|session)\.(?:py|mjs)/;
+const ON_FAILURE_SINCE = { claude: 'Claude Code 2.1.295', codex: 'Codex 0.173' };
 const CODEX_RUNTIME_TAG = / --osuite-hook-version=[a-f0-9]{16}$/;
 const withoutCodexTag = command => String(command || '').replace(CODEX_RUNTIME_TAG, '');
 
@@ -231,8 +232,19 @@ function buildCursorBootstrap(bootstrap) {
     node_runtime: { schema_version: 'osuite.node_runtime.v1', minimum_node_major: 18, settings_path: '.cursor/hooks.json', requires_host_trust_review: true } };
 }
 
+const shellQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
+
+// Codex hands the command to the login shell of the person, and fish would stop
+// at an assignment. So the command only names two files.
+const hookLauncher = node => `# Runs a hook with the Node that OSuite was installed with, or with the one in
+# PATH once an upgrade has removed that.
+N=${shellQuote(node)}
+[ -x "$N" ] || N=node
+exec "$N" "$@"
+`;
+
 /** Locally packaged, dependency-free runtime code replaces downloaded legacy launchers. */
-export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot = process.cwd() } = {}) {
+export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot = process.cwd(), machine = null } = {}) {
   if (['cursor', 'cursor_hooks'].includes(runtime)) return buildCursorBootstrap(bootstrap);
   const host = ['claude', 'claude-code', 'claude_code_hooks'].includes(runtime) ? 'claude'
     : ['codex', 'codex_hooks'].includes(runtime) ? 'codex' : null;
@@ -245,16 +257,21 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
   const pretool = 'runtime/project/pretool.mjs';
   files[`${directory}/${pretool}`] = fs.readFileSync(new URL(`./${pretool}`, import.meta.url), 'utf8');
   const literal = value => JSON.stringify(value);
-  const shellQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
   const events = { PreToolUse: 'pretool', PostToolUse: 'posttool', SessionStart: 'session', Stop: 'stop' };
   const settings = { hooks: {} };
-  const runtimeHash = crypto.createHash('sha256').update(JSON.stringify(Object.entries(files)
-    .filter(([name]) => name.startsWith(`${directory}/runtime/`)))).digest('hex');
+  const runtimeHash = crypto.createHash('sha256').update(JSON.stringify([...Object.entries(files)
+    .filter(([name]) => name.startsWith(`${directory}/runtime/`)), ...(machine?.node ? [hookLauncher('')] : [])])).digest('hex');
+  const launcher = path.join(path.resolve(projectRoot), directory, 'hooks/osuite_run.sh');
+  if (machine?.node) files[`${directory}/hooks/osuite_run.sh`] = hookLauncher(machine.node);
   for (const [event, script] of Object.entries(events)) {
-    files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../${event === 'PreToolUse' ? pretool : 'runtime/hook.mjs'}';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)} });\n`;
+    files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../${event === 'PreToolUse' ? pretool : 'runtime/hook.mjs'}';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)}${machine ? ", scope: 'user'" : ''} });\n`;
     const absolute = path.join(path.resolve(projectRoot), directory, `hooks/osuite_${script}.mjs`);
-    const handler = { type: 'command', command: `node ${shellQuote(absolute)}`, timeout: 60 };
-    if (host === 'claude' && event === 'PreToolUse') handler.onFailure = 'block';
+    // With exec the host stops the hook itself, not only the shell in front of it. A hook
+    // left behind could still use up an approval for a call that nobody waits for.
+    const launch = machine?.node ? `exec /bin/sh ${shellQuote(launcher)}` : 'node';
+    const handler = { type: 'command', command: `${launch} ${shellQuote(absolute)}`, timeout: 60 };
+    // Claude Code 2.1.295 and Codex 0.173 read this. Older versions pass over it.
+    if (event === 'PreToolUse') handler.onFailure = 'block';
     if (host === 'codex') {
       const hash = crypto.createHash('sha256').update(runtimeHash).update(files[`${directory}/hooks/osuite_${script}.mjs`]).digest('hex').slice(0, 16);
       const tag = ` --osuite-hook-version=${hash}`;
@@ -264,6 +281,8 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
     settings.hooks[event] = [{ hooks: [handler] }];
   }
   if (host === 'claude') settings.hooks.PostToolUseFailure = settings.hooks.PostToolUse;
+  // The user settings of the whole computer are merged by machineSetup.mjs.
+  if (machine) return { files, registration: settings };
   let settingsPath = host === 'claude' ? '.claude/settings.json' : '.codex/hooks.json';
   if (host === 'claude') {
     // Do not duplicate an existing registration across project and local layers.
@@ -401,6 +420,7 @@ function describeTomlEntry(entry) {
 }
 
 const HOOK_FLAGS = ['features.hooks', 'features.codex_hooks'];
+export const codexHooksDisabled = text => { const { values } = scanToml(text); return HOOK_FLAGS.some(flag => values.get(flag) === 'false'); };
 
 /**
  * Add the keys of the OSuite config.toml partial that the file does not set yet.
@@ -765,8 +785,8 @@ function diagnoseHookInstallation(projectRoot, installation, registered) {
     const status = recognized ? legacy ? 'legacy' : 'current' : 'unverified';
     registrations.push({ settingsPath: hook.settingsPath, event: hook.event, command: hook.command, status });
     const location = `${hook.settingsPath} ${hook.event}`;
-    if (installation.runtime === 'claude' && hook.event === 'PreToolUse' && hook.onFailure !== 'block') {
-      warnings.push(`${location} lacks onFailure: 'block'; native crashes/timeouts may fail open. Review explicitly: this option requires Claude Code 2.1.295 or newer; installed host version support is not verified. Existing settings were preserved.`);
+    if (ON_FAILURE_SINCE[installation.runtime] && hook.event === 'PreToolUse' && hook.onFailure !== 'block') {
+      warnings.push(`${location} lacks onFailure: 'block'; native crashes/timeouts may fail open. Review explicitly: this option requires ${ON_FAILURE_SINCE[installation.runtime]} or newer; installed host version support is not verified. Existing settings were preserved.`);
     }
     if (legacy) warnings.push(`${location} registers legacy Python ${script}; current Node version is not verified`);
     if (!recognized) {
@@ -907,17 +927,22 @@ export function hookCredentials(projectRoot, installation, shellEnv = process.en
   return {
     baseUrl: String(env.OSUITE_BASE_URL || env.DASHCLAW_BASE_URL || '').replace(/\/$/, ''),
     apiKey: String(env.OSUITE_API_KEY || env.DASHCLAW_API_KEY || ''),
+    agentId: String(env.OSUITE_AGENT_ID || env.DASHCLAW_AGENT_ID || ''),
     envFile: inspectCredentialFile(projectRoot, relativePath).storagePath,
     hookMode: String(env.OSUITE_HOOK_MODE || env.DASHCLAW_HOOK_MODE || (installation.runtime === 'cursor' ? 'observe' : 'enforce')),
   };
 }
 
-function runShell(command, { cwd, env, input, timeoutMs }) {
+function runShell(command, { cwd, env, input, timeoutMs, runtime }) {
   return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
-    const child = spawn(command, { cwd, env, shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdio = ['pipe', 'pipe', 'pipe'];
+    // Codex hands the command to the login shell, so the check has to do the same.
+    const child = runtime === 'codex' && process.platform !== 'win32'
+      ? spawn(env.SHELL || '/bin/sh', ['-lc', command], { cwd, env, stdio })
+      : spawn(command, { cwd, env, shell: true, stdio });
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -1039,7 +1064,7 @@ export async function runHookCheck({
   // would need approval is reported, not sent to reviewers.
   const env = { ...shellEnv, OSUITE_APPROVAL_WAIT_SECONDS: '3', OSUITE_HOOK_CHECK: '1' };
   const run = await runShell(installation.pretool.command, {
-    cwd: projectRoot, env, input: JSON.stringify(sample), timeoutMs,
+    cwd: projectRoot, env, input: JSON.stringify(sample), timeoutMs, runtime: installation.runtime,
   });
   const messages = hookMessages(run.stdout);
   warnings.push(...hookWarnings(run.stdout, run.stderr));
@@ -1048,6 +1073,9 @@ export async function runHookCheck({
   if (run.timedOut) return fail('Hook test', `the hook did not finish within ${Math.round(timeoutMs / 1000)}s`);
   if (run.code === 127 && /^python3?\b/.test(installation.pretool.command)) {
     return fail('Hook test', 'python3 was not found. The hook runs with Python 3.8 or newer: install it (macOS: xcode-select --install), then run osuite doctor');
+  }
+  if (installation.runtime === 'codex' && /(?:^|\/)t?csh$/.test(env.SHELL || '')) {
+    return fail('Hook test', `Codex starts hooks with ${env.SHELL} -lc, which that shell does not accept, so no hook runs. Start Codex with SHELL=/bin/sh`);
   }
   if (run.error || (run.code !== 0 && run.code !== 2)) {
     return fail('Hook test', `the hook command failed (${run.error ? run.error.message : `exit ${run.code}`})${said ? `: ${said}` : ''}`);
@@ -1109,6 +1137,7 @@ export async function runHookCheck({
     event.payload?.hook_mode === 'observe' || event.payload?.observe_only === true
     || String(event.payload?.decision || '').startsWith('observe_')
   ));
+  if (observing) state.observing = true;
   if (observing) return fail('Governance', 'Not governed: observation-only mode records telemetry but does not enforce policy; the mode was not changed');
   const unavailable = seen.some((event) => ['guard_unavailable', 'guard_unavailable_blocked'].includes(event.payload?.decision));
   if (unavailable) return fail('Governance', `Not governed: guard unavailable; the hook ${run.code === 0 ? 'failed open' : 'failed closed'}, and telemetry alone does not verify governance`);

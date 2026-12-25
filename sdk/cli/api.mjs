@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { nextSteps, usage } from './errors.mjs';
+import { proposeRules, rulesPrompt } from './rulesFile.mjs';
 
 export function when(input) {
   if (input === undefined) return null;
@@ -67,6 +68,7 @@ export async function inspectStudio({ entry, args }, getClient, io) {
   const name = entry.path;
   const request = name === 'api' ? readPath(id, args) : null;
   const body = name === 'policies simulate' ? simulation(args) : null;
+  if (name === 'policies propose') return proposeRules(args, getClient, io);
   const client = getClient();
   const encoded = encodeURIComponent(id);
   switch (name) {
@@ -86,6 +88,8 @@ export async function inspectStudio({ entry, args }, getClient, io) {
       if (!policy) throw Object.assign(new Error('Policy not found.'), { status: 404 });
       return io.data(policy);
     }
+    case 'policies prompt':
+      return rulesPrompt(args, client, io);
     case 'policies test':
       return io.data(await client._request('/api/policies/test', 'POST', { evaluator: args.evaluator }));
     case 'policies simulate':

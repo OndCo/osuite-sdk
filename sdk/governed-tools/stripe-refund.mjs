@@ -65,7 +65,8 @@ function describeReply({ httpStatus, requestId, body }, readKey, writeKey) {
 
 async function listMatches(endpoint, readKey, { signal, lookupKey, operationId }) {
   const url = new URL(endpoint);
-  url.search = new URLSearchParams({ ...payment(lookupKey), limit: '100' });
+  // A refund carries no livemode. Its charge does, under the same read permission.
+  url.search = new URLSearchParams({ ...payment(lookupKey), limit: '100', 'expand[]': 'data.charge' });
   const seen = new Set(), records = [];
   for (;;) {
     const { body: page, requestId } = await request(url, readKey, signal);
@@ -84,8 +85,8 @@ async function listMatches(endpoint, readKey, { signal, lookupKey, operationId }
       if (records.length < 2) records.push({
         operationId: meta.osuite_operation_id, action_id: meta.osuite_action_id ?? null,
         input_digest: meta.osuite_input_digest ?? null, reference: refund.id, state: refund.status,
-        amount: refund.amount, currency: refund.currency, requestId, livemode: refund.livemode,
-        payment_intent: refund.payment_intent ?? null, charge: refund.charge ?? null,
+        amount: refund.amount, currency: refund.currency, requestId, livemode: refund.charge?.livemode,
+        payment_intent: refund.payment_intent ?? null, charge: refund.charge?.id ?? null,
       });
     }
     if (!page.has_more) return records;

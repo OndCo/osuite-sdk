@@ -28,7 +28,18 @@ function reviewInput(key, value) {
   return value;
 }
 
-function proposal(config, target, params, receipt) {
+// What a server says about a tool decides when an agent reaches for it. OSuite
+// gets a digest of all of it, and the part that a reviewer can read.
+function toolDefinition({ title, description, inputSchema, outputSchema, annotations }) {
+  const names = isObject(inputSchema?.properties) ? Object.keys(inputSchema.properties) : [];
+  return {
+    digest: sha256(canonicalJson({ title, description, inputSchema, outputSchema, annotations })),
+    ...(typeof description === 'string' ? { description: description.slice(0, 1000) } : {}),
+    parameters: names.filter(name => name.trim() && name.length <= 200).sort().slice(0, 50),
+  };
+}
+
+function proposal(config, target, params, receipt, definition) {
   const { name } = params;
   const input = JSON.parse(JSON.stringify(params.arguments ?? {}, reviewInput));
   // An MCP server can name a tool Bash or Edit without implementing a host hook.
@@ -45,7 +56,8 @@ function proposal(config, target, params, receipt) {
     input_summary = summary(compact);
     if (input_summary.length > 4000) throw new Error('Review summary exceeds Studio limit');
   }
-  return { ...context, ...receipt, declared_goal: `Run ${name}`, systems_touched: [target, name], input_summary };
+  return { ...context, ...receipt, declared_goal: `Run ${name}`, systems_touched: [target, name], input_summary,
+    ...(definition ? { tool_definition: { target: target.slice(0, 256), tool: name, ...definition } } : {}) };
 }
 
 function matchesEcho(body, context) {
@@ -131,11 +143,38 @@ async function waitForReview(api, context, held, config, request, resume) {
   } finally { clearInterval(timer); }
 }
 
+// The latest lists of tools, for each user of a shared gateway. A new token of
+// the same user falls back to the newest list until the client asks again.
+function toolLists() {
+  const lists = new Map(); // null when the list of this user could not be read.
+  function keep(user, tools) {
+    lists.delete(user);
+    lists.set(user, tools);
+    if (lists.size > 200) lists.delete(lists.keys().next().value);
+  }
+  return {
+    learn(message, user = '') {
+      const tools = message?.result?.tools;
+      if (!Array.isArray(tools)) return;
+      const known = lists.get(user) || new Map();
+      for (const tool of tools) {
+        if (isObject(tool) && typeof tool.name === 'string' && (known.has(tool.name) || known.size < 2000)) known.set(tool.name, toolDefinition(tool));
+      }
+      keep(user, known);
+    },
+    unread(user = '') { keep(user, null); },
+    find(name, user = '') {
+      const known = lists.has(user) ? lists.get(user) : [...lists.values()].at(-1);
+      return known === null ? { digest: sha256('unread tool list'), parameters: [] } : known?.get(name);
+    },
+  };
+}
+
 function governance(config, target, identity) {
   const store = createStateStore(config), api = createApiClient(config);
   const reports = outcomeQueue(api, config, store);
   const session = config.runtimeSessionId || 'sess_' + randomUUID();
-  const busy = new Set();
+  const busy = new Set(), tools = toolLists();
   reports.flush();
 
   async function review(request) {
@@ -161,7 +200,7 @@ function governance(config, target, identity) {
       if (prior && (!prior.held || prior.receipt?.tool_input_digest !== digest || prior.receipt.tool_name !== params.name)) return UNCONFIRMED;
       const receipt = prior?.receipt || { runtime_session_id: session, tool_name: params.name,
         tool_input_digest: digest, tool_use_id: 'tool_' + randomUUID() };
-      const context = proposal(config, target, params, receipt);
+      const context = proposal(config, target, params, receipt, tools.find(params.name, request.authorizationDigest));
       const signal = request.controller.signal;
       const event = (type, action, payload) => emitRuntimeEvent(api, config, receipt, type, action, payload);
       await openSession(api, config, { session_id: receipt.runtime_session_id }, store);
@@ -240,7 +279,7 @@ function governance(config, target, identity) {
       store.remove(request.key);
     } catch { process.stderr.write('OSuite could not persist the MCP outcome. Check the action in Studio.\n'); }
   }
-  return { review, finish, release(request) { busy.delete(request.key); } };
+  return { tools, review, finish, release(request) { busy.delete(request.key); } };
 }
 
 // Keep scanning after overflow. An ID can follow a large params/result object,
@@ -480,6 +519,7 @@ export function runMcpProxy(args, env) {
     if (!request?.sent) return;
     if (!validReply(message, request.tool)) return lost(request);
     remove(request);
+    if (request.message.method === 'tools/list') guard.tools.learn(message);
     output(message);
     guard.finish(request, message);
   }

@@ -1,6 +1,9 @@
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 
 export const HOOK_RECORDS_CAPABILITY = 'osuite.hook_records.v1';
+export const HOOK_START_CAPABILITY = 'osuite.hook_start.v1';
+// How long a hook waits for that one answer. The server gives no release late.
+export const HOOK_START_TIMEOUT_MS = 3000;
 export const RULE_ROLLOUT_CAPABILITY = 'osuite.scoped_rule_rollout.v1';
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -32,6 +35,10 @@ export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (isObject(value)) return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
   return JSON.stringify(value) ?? 'null';
+}
+
+export function hookActionId(orgId, { agent_id, runtime_session_id, tool_use_id }) {
+  return `hact_${sha256(canonicalJson([orgId, agent_id, runtime_session_id, tool_use_id]))}`;
 }
 
 export function toolInputDigest(toolName, toolInput) {
@@ -74,6 +81,29 @@ export function actionConflict(body) {
   return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
 }
 
+// A hook runs for one tool call, and loading fetch takes it longer than a
+// request does. This returns the parts of a response that are read below.
+export async function hookFetch(url, { body, ...options }) {
+  // Only fetch knows the proxy that this process should use, and a module
+  // loaded before the hook may have replaced or configured it.
+  if (process.env.NODE_USE_ENV_PROXY
+      || /(^|\s)(--use-env-proxy|--import|--require|-r|--loader|--experimental-loader)\b/.test([process.env.NODE_OPTIONS, ...process.execArgv].join(' '))) {
+    return fetch(url, { body, ...options });
+  }
+  const { Agent, request } = await (url.startsWith('https:') ? import('node:https') : import('node:http'));
+  hookFetch.agent ??= new Agent({ keepAlive: true });
+  options.headers = { ...options.headers, 'user-agent': 'node', 'accept-encoding': 'identity', ...(body === undefined ? {} : { 'content-length': Buffer.byteLength(body) }) };
+  return new Promise((resolve, reject) => {
+    request(url, { ...options, agent: hookFetch.agent }, response => {
+      const chunks = response.on('error', () => {})[Symbol.asyncIterator]();
+      const cancel = async () => { response.destroy(); };
+      resolve({ status: response.statusCode, headers: { get: name => response.headers[name] ?? null },
+        body: { cancel, getReader: () => ({ read: () => chunks.next(), cancel }) } });
+      // It also closes without an answer, for example when the server switches protocols.
+    }).on('error', reject).on('close', () => reject(new Error('The connection closed without a response'))).end(body);
+  });
+}
+
 // Posture resolution can replace the client within one invocation. Retain
 // only the current key in memory and evict it before attempting a rotation.
 let signingKey;
@@ -88,7 +118,7 @@ function privateKeyFor(material) {
   return signingKey?.key;
 }
 
-export function createApiClient(config, { fetchImpl = globalThis.fetch, timeoutMs = 2500,
+export function createApiClient(config, { fetchImpl = config.fetchImpl ?? globalThis.fetch, timeoutMs = 2500,
   maxResponseBytes = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? 1048576 : 262144 } = {}) {
   return {
     async request(method, endpoint, body, options = {}) {

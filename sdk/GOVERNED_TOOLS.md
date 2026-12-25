@@ -1065,7 +1065,9 @@ up to 500 characters. Brackets in the form encoding delimit fields.
 The reader [lists refunds](https://docs.stripe.com/api/refunds/list) by
 `payment_intent`, falling back to `charge` only when the former is absent.
 It asks for 100 per page and uses the last ID as `starting_after` while
-[`has_more`](https://docs.stripe.com/api/pagination) is true. It filters by
+[`has_more`](https://docs.stripe.com/api/pagination) is true. Each request
+expands `data.charge`, because the mode (`livemode`) is a field of the charge
+and not of the refund. The same read permission covers both. It filters by
 exact operation ID locally and checks the payment, action ID, input digest,
 amount, currency and [refund status](https://docs.stripe.com/api/refunds/object).
 Every page needs a valid `Request-Id` response header. A missing header
@@ -1247,6 +1249,7 @@ event names and reconciliation status.
 | Status | Meaning | SDK result |
 | --- | --- | --- |
 | `needs_approval` | Internal reviews outstanding | `unknown`, pending |
+| `pending` | In the API status list, without a description | `unknown`, pending |
 | `approved` | Internal approvals passed | `unknown`, pending |
 | `processing` | Preparation for execution | `unknown`, pending |
 | `sent` | Sent for processing, posting still unconfirmed | `unknown`, pending |

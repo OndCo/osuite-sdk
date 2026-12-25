@@ -57,7 +57,7 @@ describe('Cursor project installation uses the native flat schema', () => {
     writeFileSync(path.join(root, '.cursor/.env'), 'OSUITE_BASE_URL=https://fixture.invalid\nOSUITE_API_KEY=synthetic-key\n', { mode: 0o600 });
     const found = findHookInstallations(root, ['cursor'])[0];
     expect(hookCredentials(root, found, {})).toEqual({ baseUrl: 'https://fixture.invalid', apiKey: 'synthetic-key',
-      envFile: '.cursor/.env', hookMode: 'observe' });
+      agentId: '', envFile: '.cursor/.env', hookMode: 'observe' });
   });
 
   it('preserves disabled intent and custom matching commands instead of silently replacing or double-registering', () => {

@@ -47,7 +47,7 @@ const commands = [
   'status', 'doctor', 'decisions list', 'decisions show act_1', 'decisions trace act_1',
   'approvals list', 'approvals show act_1', 'approvals watch',
   'receipts get act_1', 'logs tail', 'logs export', 'policies list', 'policies show pol_1', 'policies test',
-  'policies simulate --policy-type risk_threshold --rules {}', 'agents list', 'agents show mock-agent',
+  'policies simulate --policy-type risk_threshold --rules {}', 'policies prompt', 'agents list', 'agents show mock-agent',
   'runtimes list', 'runtimes show codex', 'runtimes posture get codex', 'api /api/actions',
 ];
 it.each(commands)('%s handles Studio responses, authorization failures, revocation and disconnects', async command => {
@@ -76,7 +76,7 @@ it.each(commands)('%s handles Studio responses, authorization failures, revocati
       }
     }
   }
-});
+}, 30_000); // Seven processes, one after another.
 
 it('prints only the redeemed acknowledgement on stdout and all walkthrough messages on stderr', async () => {
   studio.tryDecision = 'allow';
@@ -151,6 +151,21 @@ it('keeps both approval spellings link-only even when Studio would accept a proj
   expect(studio.requests.every(r => r.method === 'GET' && r.path.endsWith('/approval-status'))).toBe(true);
 });
 
+it('decides a request when a person gave this key a permission for it', async () => {
+  const waiting = { approval: { state: 'pending', can_decide: true, expires_at: null, review_url: studio.url + '/approvals?action=act_1' } };
+  for (const [command, decision, status] of [['approve', 'allow', 'approved'], ['deny', 'deny', 'denied']]) {
+    studio.requests.length = 0;
+    studio.approvalPolls = [waiting];
+    const r = await run(['approvals', command, 'act_1', '--reason=lockfile checked', '--json']);
+    expect(r.code, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ action_id: 'act_1', status, decision, decided_by: 'permission' });
+    expect(studio.requests.map(request => request.method)).toEqual(['GET', 'POST']);
+    expect(studio.requests[1]).toMatchObject({ path: '/api/approvals/act_1', body: { decision, reasoning: 'lockfile checked' } });
+  }
+  studio.approvalPolls = [waiting];
+  expect((await run(['approvals', 'approve', 'act_1'])).stdout).toContain('under the permission a person gave this agent');
+});
+
 it('requires personal sign-in for management commands and explicit workspaces', async () => {
   for (const cmd of ['agents identities list', 'keys list',
     'policies export-preapprovals list', 'keys revoke key_1', 'agents identities revoke a', 'runtimes posture set codex strict',
@@ -211,6 +226,47 @@ it('resumes SSE using Last-Event-ID, filters events and handles SIGINT', async (
   expect(studio.requests[1].cursor).toBe('1');
 });
 
+it('prints the prompt, checks a rules file and leaves it in Studio for a person', async () => {
+  expect((await run(['policies', 'prompt'])).stdout).toBe('Prompt with refund\n');
+  expect((await run(['policies', 'prompt', '--no-names'])).stdout).toBe('Prompt\n');
+  const file = path.join(root, 'rules.yaml');
+  fs.writeFileSync(file, 'format: osuite.rules/v1\n');
+  const posts = () => studio.requests.filter(r => r.method === 'POST' && r.path === '/api/policies/rules-file').map(r => r.body);
+  const checked = await run(['policies', 'propose', file, '--check', '--json']);
+  expect(checked.code, checked.stderr).toBe(0);
+  expect(JSON.parse(checked.stdout)).toMatchObject({ status: 'checked', new_rules: 1, already_in_place: 1, questions: ['How many?'] });
+  expect(posts()).toEqual([{ text: 'format: osuite.rules/v1\n' }]);
+  const sent = await run(['policies', 'propose', file]);
+  expect(sent.code, sent.stderr).toBe(0);
+  expect(sent.stdout).toContain('No rule changes until an owner or admin adds it there.');
+  expect(sent.stdout).toContain('https://studio.example/policies/import?proposal=rf_1');
+  expect(posts().at(-1)).toEqual({ text: 'format: osuite.rules/v1\n', propose: true });
+  // A file with a rule nobody can use goes back to the AI. Nothing waits in Studio.
+  studio.review = { to_correct: 'Rule 1: a rule cannot allow anything.' };
+  studio.requests.length = 0;
+  const refused = await run(['policies', 'propose', file, '--json']);
+  expect(refused.code).toBe(1);
+  expect(JSON.parse(refused.stderr).error).toMatchObject({ code: 'RULES_FILE_NEEDS_CORRECTION', message: 'Rule 1: a rule cannot allow anything.', hint: expect.stringContaining('Nothing was sent') });
+  studio.review = { rules: [{ state: 'present' }] };
+  expect((await run(['policies', 'propose', file])).stdout).toContain('no new rule for this workspace');
+  expect(posts().some(body => body.propose)).toBe(false);
+  studio.review = { rules: [{ state: 'new' }, { state: 'unusable' }] };
+  expect((await run(['policies', 'propose', file])).stdout).toContain('1 rule cannot be added while a rule test is running.');
+  // Each refusal says what to do about the file, not about the connection.
+  for (const [answer, code, hint, next] of [
+    [[{ error: 'The rules file cannot be read.', code: 'RULES_FILE_UNREADABLE', line: 3 }, 422], 'RULES_FILE_UNREADABLE', 'The prompt describes the format', 'osuite policies prompt'],
+    [[{ error: 'Too many rules files are waiting for a person.', code: 'RULES_FILES_WAITING' }, 409], 'RULES_FILES_WAITING', 'Add from a policy', 'osuite status'],
+    [[{ error: 'Not found' }, 404], 'STUDIO_TOO_OLD', 'Update Studio', 'osuite status'],
+  ]) {
+    studio.rulesFile = answer;
+    const { error } = JSON.parse((await run(['policies', 'propose', file, '--json'])).stderr);
+    expect(error).toMatchObject({ code, hint: expect.stringContaining(hint), next: [next] });
+  }
+  delete studio.rulesFile;
+  expect((await run(['policies', 'propose', path.join(root, 'missing.yaml')])).code).toBe(2);
+  expect((await run(['policies', 'propose'])).code).toBe(2);
+});
+
 it('only emits changed approval records', async () => {
   const r = await run(['approvals', 'watch', '--interval=1', '--json'], { stopAfter: 2, onLine() { studio.actions = []; } });
   expect(r.code).toBe(130);
@@ -233,7 +289,9 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   expect(ack).toBeGreaterThan(0);
   expect(studio.requests.findIndex(r => r.path.endsWith('/posture'))).toBeGreaterThan(ack);
   expect(fs.existsSync(path.join(root, '.' + runtime, 'hooks/osuite_pretool.mjs'))).toBe(true);
-  expect(second.code, second.stderr).toBe(runtime === 'cursor' ? 1 : 0);
+  // Cursor starts by only watching. That is a working connection, and the text says what is missing.
+  expect(second.code, second.stderr).toBe(0);
+  if (runtime === 'cursor') expect(second.stderr).toContain('Connected, but only watching');
   expect(second.stdout).toBe('');
   expect(second.stderr).not.toContain('Installing project files into');
   expect(second.stderr).toMatch(/Approve this terminal[\s\S]*Approved in Studio[\s\S]*Install hooks[\s\S]*3\/3  Test/);
@@ -293,7 +351,7 @@ it.each([
   ['claude', '/posture'], ['claude', '/guard'], ['codex', '/guard'], ['cursor', '/guard'], ['codex', '/actions'],
 ])('propagates %s probe revocation at %s without further requests', async (runtime, endpoint) => {
   const bootstrap = await run(['connect', runtime, '--base-url', studio.url, '--no-browser'], { connected: false });
-  expect(bootstrap.code, bootstrap.stderr + bootstrap.stdout).toBe(runtime === 'cursor' ? 1 : 0);
+  expect(bootstrap.code, bootstrap.stderr + bootstrap.stdout).toBe(0);
   studio.failure = 'revoked';
   studio.failAt = endpoint;
   studio.requests.length = 0;

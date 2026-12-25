@@ -346,7 +346,7 @@ describe('doctor installation diagnosis with a simulated local Studio', () => {
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(result.stdout).toMatch(/OK\s+Hook freshness.*this CLI/i);
     expect(result.stdout).toContain('direct hook probe was governed and reached OSuite');
-    expect(result.stdout).toMatch(/does not enumerate.*system-managed.*plugin.*global/i);
+    expect(result.stdout).toMatch(/this project and the setup for the whole computer, not system-managed or plugin hooks/i);
     expect(result.stdout).toMatch(/not.*registry.*latest/i);
     expect(studio.events.some(event => event.event_type === 'tool_allowed')).toBe(true);
   });
@@ -461,14 +461,23 @@ describe('doctor installation diagnosis with a simulated local Studio', () => {
   });
 });
 
-describe('Claude crash and timeout policy defaults', () => {
-  it.each(['claude', 'codex', 'cursor'])('sets onFailure only for a newly generated Claude PreToolUse handler, not other %s events', runtime => {
+describe('crash and timeout policy defaults', () => {
+  it.skipIf(!fs.existsSync('/bin/tcsh'))('says when the login shell keeps Codex from running any hook', async () => {
+    const fixture = installed('codex');
+    const [installation] = findHookInstallations(fixture.root, ['codex'], { diagnose: true });
+    const env = { ...process.env, OSUITE_BASE_URL: 'http://127.0.0.1:1', OSUITE_API_KEY: 'synthetic' };
+    const check = await runHookCheck({ projectRoot: fixture.root, installation, shellEnv: { ...env, SHELL: '/bin/tcsh' } });
+    expect(check.ok).toBe(false);
+    expect(check.steps.at(-1)).toMatchObject({ ok: false, detail: expect.stringContaining('Start Codex with SHELL=/bin/sh') });
+  });
+
+  it.each(['claude', 'codex', 'cursor'])('sets onFailure for a newly generated PreToolUse handler, not for other %s events', runtime => {
     const fixture = installed(runtime);
     const settings = JSON.parse(fixture.bundle.files[fixture.bundle.node_runtime.settings_path]);
     for (const [event, groups] of Object.entries(settings.hooks)) {
       const handlers = runtime === 'cursor' ? groups : groups.flatMap(group => group.hooks);
       for (const handler of handlers) {
-        if (runtime === 'claude' && event === 'PreToolUse') expect(handler.onFailure).toBe('block');
+        if (runtime !== 'cursor' && event === 'PreToolUse') expect(handler.onFailure).toBe('block');
         else expect(handler).not.toHaveProperty('onFailure');
       }
     }

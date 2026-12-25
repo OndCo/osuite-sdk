@@ -113,6 +113,7 @@ event names and reconciliation status.
 | Status | Meaning | SDK result |
 | --- | --- | --- |
 | `needs_approval` | Internal reviews outstanding | `unknown`, pending |
+| `pending` | In the API status list, without a description | `unknown`, pending |
 | `approved` | Internal approvals passed | `unknown`, pending |
 | `processing` | Preparation for execution | `unknown`, pending |
 | `sent` | Sent for processing, posting still unconfirmed | `unknown`, pending |

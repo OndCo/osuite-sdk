@@ -206,6 +206,7 @@ async function toolReply(upstream, res, call, guard, timer) {
     let reply;
     try { reply = JSON.parse(frame.text); } catch { continue; }
     if (!isObject(reply) || reply.jsonrpc !== '2.0') continue;
+    if (sse) guard.tools.learn(reply, call.authorizationDigest);
     const token = reply.params?.progressToken;
     if (reply.method === 'notifications/progress' && token != null && token === params._meta?.progressToken) timer.refresh();
     if (!responseTo(reply, id) || !validReply(reply, true)) continue;
@@ -220,16 +221,55 @@ async function toolReply(upstream, res, call, guard, timer) {
   if (!res.writableEnded) res.end();
 }
 
-async function forward(req, res, setup, headers, path, bytes, call) {
+// A client takes a list of tools from any reply or stream of the server, so each
+// is read on its way through. The client gets nothing before it has been read.
+// Beyond the limit a reply only passes through, and its list counts as unread.
+async function serverReply(upstream, res, tools, user, signal) {
+  const sse = /^text\/event-stream/i.test(upstream.headers['content-type'] || '');
+  const held = [];
+  let size = 0;
+  async function write(chunk) {
+    if (!res.write(chunk)) await once(res, 'drain', { signal });
+  }
+  async function release() {
+    while (held.length) await write(held.shift());
+  }
+  async function* relay() {
+    for await (const chunk of upstream) {
+      yield chunk;
+      held.push(chunk);
+      if (sse || (size += chunk.length) > LIMIT) await release();
+    }
+  }
+  relayHeaders(upstream, res);
+  res.flushHeaders();
+  for await (const frame of sse ? events(relay()) : frames(relay(), null)) {
+    if (frame.large) { tools.unread(user); continue; }
+    try { for (const reply of [JSON.parse(frame.text)].flat()) tools.learn(reply, user); } catch { /* Not a message. The client gets it as it is. */ }
+  }
+  await release();
+  res.end();
+}
+
+const userOf = req => req.headers.authorization ? sha256(req.headers.authorization) : '';
+const carriesMessages = upstream => upstream.statusCode >= 200 && upstream.statusCode < 300
+  && /^(?:text\/event-stream|application\/json)/i.test(upstream.headers['content-type'] || '');
+
+async function forward(req, res, setup, headers, path, bytes, call, mcp) {
   const { endpoint, timeout, guard } = setup;
   const transport = endpoint.protocol === 'https:' ? https : http;
-  if (call) headers['accept-encoding'] = 'identity';
+  const read = mcp && (req.method === 'GET' || req.method === 'POST');
+  if (call || read) headers['accept-encoding'] = 'identity';
   if (bytes) headers['content-length'] = bytes.length;
   const options = { path, method: req.method, headers };
   if (transport === https) options.servername = isIP(endpoint.hostname.replace(/^\[|\]$/g, '')) ? '' : endpoint.hostname;
   const outgoing = transport.request(endpoint.origin, options);
   const timer = call && setTimeout(() => outgoing.destroy(new Error('Timeout')), timeout * 1000);
-  const disconnect = () => outgoing.destroy(new Error('Disconnected'));
+  const closed = new AbortController();
+  const disconnect = () => {
+    closed.abort();
+    outgoing.destroy(new Error('Disconnected'));
+  };
   res.on('close', disconnect);
   try {
     const response = once(outgoing, 'response');
@@ -239,6 +279,10 @@ async function forward(req, res, setup, headers, path, bytes, call) {
     const [upstream] = await response;
     if (call && !(upstream.statusCode >= 300 && upstream.statusCode < 400 && !res.headersSent)) {
       return await toolReply(upstream, res, call, guard, timer);
+    }
+    if (read && carriesMessages(upstream)) {
+      if (/^(?!identity$)./i.test(upstream.headers['content-encoding'] || '')) guard.tools.unread(userOf(req));
+      else return await serverReply(upstream, res, guard.tools, userOf(req), closed.signal);
     }
     relayHeaders(upstream, res);
     res.flushHeaders();
@@ -270,14 +314,14 @@ export async function runMcpProxy(args, env) {
     try { mcp = route(pathname) === route(endpoint.pathname); } catch { return res.writeHead(400).end(); }
     const path = mcp && endpoint.search ? req.url + (req.url.includes('?') ? '&' : '?') + endpoint.search.slice(1) : req.url;
     const form = /^(?:application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(req.headers['content-type'] || '');
-    if (req.method !== 'POST' || (!mcp && form)) return forward(req, res, setup, headers, path);
+    if (req.method !== 'POST' || (!mcp && form)) return forward(req, res, setup, headers, path, undefined, undefined, mcp);
     const post = await readPost(req, res, mcp);
     if (!post || res.destroyed) return;
     const { bytes, message } = post;
-    if (!message) return forward(req, res, setup, headers, path, bytes);
+    if (!message) return forward(req, res, setup, headers, path, bytes, undefined, mcp);
     const controller = new AbortController();
     const call = { message, controller, progress: progressWriter(req, res),
-      authorizationDigest: req.headers.authorization ? sha256(req.headers.authorization) : '' };
+      authorizationDigest: userOf(req) };
     const cancel = () => {
       controller.abort();
       stop(res, message.id, UNCONFIRMED);

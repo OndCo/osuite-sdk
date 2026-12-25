@@ -1,7 +1,8 @@
+import path from 'node:path';
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { MAX_SHELL_COMMAND, shellGoal } from './command-form.mjs';
 import { classifyShell, isStdoutPrintf } from './shell.mjs';
-import { collectGitPublication } from './git.mjs';
+import { collectGitPublication, currentProject, repositoryEvidence, sameProject } from './git.mjs';
 import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
 
 export class InputTooLarge extends Error {
@@ -34,10 +35,13 @@ function summarizeFields(input, redactEdits = true) {
         : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
 }
 
-export function deriveToolUseId(data) {
+function hostCallId(data) {
   const explicit = data.tool_use_id ?? data.event_id ?? data.id;
-  if ((typeof explicit === 'string' || typeof explicit === 'number') && String(explicit)) return String(explicit);
-  return `tool_${sha256(canonicalJson({ session_id: data.session_id || '', tool_name: data.tool_name || '', tool_input: data.tool_input ?? {} })).slice(0, 32)}`;
+  return (typeof explicit === 'string' || typeof explicit === 'number') && String(explicit) ? String(explicit) : undefined;
+}
+
+export function deriveToolUseId(data) {
+  return hostCallId(data) ?? `tool_${sha256(canonicalJson({ session_id: data.session_id || '', tool_name: data.tool_name || '', tool_input: data.tool_input ?? {} })).slice(0, 32)}`;
 }
 
 export function deriveSessionId(data, config) {
@@ -63,8 +67,10 @@ export function autonomySignal(data, config) {
 
 function genericContext(tool, input, capture = 'summary') {
   const serialized = canonicalJson(input), lower = `${tool} ${serialized}`.toLowerCase();
-  let host = '';
-  try { host = new URL(serialized.match(/https?:\/\/[^\s"\\<>]+/)?.[0]).hostname.toLowerCase(); } catch { /* No literal destination. */ }
+  // A server on this computer is no destination outside it.
+  const host = (serialized.match(/https?:\/\/[^\s"\\<>]+/g) || []).slice(0, 50).flatMap(address => {
+    try { return [new URL(address).hostname.toLowerCase()]; } catch { return []; }
+  }).find(name => !/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[\w-]+\.localhost)$/.test(name)) || '';
   const sensitive = [];
   if (/customer|client.data|user.data|personal.data|\bpii\b/.test(lower)) sensitive.push('customer_data');
   if (/credential|secret|api[_ -]?key|private[_ -]?key|password/.test(lower)) sensitive.push('credentials');
@@ -105,7 +111,10 @@ export function buildActionContext(data, config) {
     if (typeof objectInput.command !== 'string' || !objectInput.command) throw new Error('Missing Bash command evidence');
     if (config.host === 'cursor' && objectInput.working_directory !== undefined
         && (typeof objectInput.working_directory !== 'string' || !objectInput.working_directory || objectInput.working_directory.includes('\0'))) throw new Error('Invalid Shell working directory');
-    const cwd = config.host === 'cursor' ? objectInput.working_directory || data.cwd || process.cwd() : data.cwd || process.cwd();
+    const opened = data.cwd || process.cwd(), named = objectInput.workdir ?? objectInput.working_directory ?? objectInput.cwd;
+    // Claude Code and Codex say in `cwd` where the command runs.
+    const cwd = config.host === 'cursor' ? objectInput.working_directory || opened : opened;
+    const other = config.host !== 'cursor' && typeof named === 'string' && named ? path.resolve(opened, named) : cwd;
     const { command } = objectInput;
     if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge('command', command.length, MAX_SHELL_COMMAND);
     shell = shellGoal(tool, command);
@@ -128,6 +137,9 @@ export function buildActionContext(data, config) {
     }
     const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
+    Object.assign(mapped.summary, repositoryEvidence(command, cwd, hostCallId(data), other));
+    const project = other === cwd || sameProject(cwd, other) ? currentProject(cwd, config.projectRoot) : null;
+    if (project) mapped.summary.project = project;
     // Keep the reference externality hints in addition to structural shell semantics.
     const external = genericContext(tool, input, config.captureToolInput);
     if (!isStdoutPrintf(objectInput.command) && (external.summary.destination_type || external.sensitive_data_categories?.length)) {
@@ -149,6 +161,9 @@ export function buildActionContext(data, config) {
     const toolInputSummary = tool === 'apply_patch' && config.captureToolInput !== 'full'
       ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
     mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ['filesystem'], summary: { tool_input_summary: toolInputSummary } };
+    const opened = config.projectRoot || data.cwd || process.cwd();
+    const project = currentProject(path.dirname(path.resolve(data.cwd || opened, String(file))), opened);
+    if (project) mapped.summary.project = project;
     if (tool === 'apply_patch') { mapped.action_type = 'review'; mapped.risk_score = 40; mapped.summary.classification_status = 'incomplete'; }
   } else {
     mapped = genericContext(tool, input, config.captureToolInput);
@@ -163,7 +178,7 @@ export function buildActionContext(data, config) {
   const signal = autonomySignal(data, config);
   const evidence = { ...summary, ...signal, coding_agent_facts: facts,
     runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' };
-  const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, declared_goal: goal,
+  const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, ...(config.agentName ? { agent_name: config.agentName } : {}), declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config), tool_use_id: deriveToolUseId(data), tool_input_digest: toolInputDigest(tool, input),
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, ...signal,

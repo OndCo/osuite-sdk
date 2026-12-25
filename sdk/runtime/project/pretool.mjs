@@ -19,7 +19,7 @@ export function inputFieldCache(config, toolName) {
   const ttl = seconds > 0 ? Math.min(seconds, 300) * 1000 : 300_000;
   const name = 'input-fields:' + JSON.stringify([config.orgId || '', toolName]);
   let store;
-  try { store = createStateStore(config); } catch { return null; }
+  try { store = createStateStore(config, { wait: true }); } catch { return null; }
   return {
     read() {
       try {
@@ -112,6 +112,6 @@ export function runProjectPreTool(data, config, { apiFactory = createApiClient }
   });
 }
 
-export function runHookCli({ host, installDir, runtimeId }) {
-  return runHookProcess({ host, installDir, runtimeId, event: 'PreToolUse' }, runProjectPreTool);
+export function runHookCli({ host, installDir, runtimeId, scope }) {
+  return runHookProcess({ host, installDir, runtimeId, scope, event: 'PreToolUse' }, runProjectPreTool);
 }

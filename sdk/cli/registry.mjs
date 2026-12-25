@@ -15,6 +15,8 @@ export const globals = [
   bool('quiet', 'Suppress progress messages.', 'q'),
   bool('debug', 'Show command and response diagnostics without credentials.'),
 ];
+const refundGlobals = globals.filter(flag => !['workspace', 'base-url', 'no-browser'].includes(flag.name))
+  .map(flag => flag.name === 'json' ? bool('json', 'Print one JSON report.') : flag);
 const force = bool('force', 'Replace eligible project files, preserving explicit hook disablement.');
 const dryRun = bool('dry-run', 'Preview changes without applying them.');
 const timeout = number('poll-timeout-ms', 'Maximum handoff wait in milliseconds.');
@@ -73,12 +75,24 @@ const flags = {
   'confirmations wait': [wait, noWait],
   'auth login': [wait, noWait, resume, timeout],
   'approvals list': [...page, full], 'approvals show': [full],
+  'refunds check': [
+    value('from', 'Choose the first UTC date or a timestamp with a time zone. This is required.'),
+    value('to', 'Include this entire UTC date or stop at a timestamp with a time zone. The default is now.'),
+    value('id-field', 'Read the customer refund ID from this Stripe metadata key. The default is refund_id.', 'refund_id'),
+    value('columns', 'Map fields to file headers, for example refund_id=Reference,amount=Total.'),
+    number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
+    value('output', 'Save all findings in a new private JSON file.', null, 'o'),
+  ],
   'receipts get': [out],
   'logs tail': [wait, agent, value('type', 'Filter by SSE event type.')],
   'logs export': [since, value('until', 'ISO date or duration.'), value('format', 'csv or json.', 'csv'), out],
   'policies test': [evaluator],
+  'policies prompt': [bool('no-names', 'Leave out the names of actions and tools used in this workspace.')],
+  'policies propose': [bool('check', 'Check the file and send nothing.')],
   'policies simulate': [value('policy-type', 'Policy type.'), value('rules', 'Rules as a JSON object.'), number('days', 'History window.', 7), evaluator],
   api: [value('method', 'GET or HEAD.', 'GET', 'X'), option('query', 'repeat', 'Append a k=v query parameter.', [], 'f')],
+  setup: [wait, noWait, resume, value('runtimes', 'Coding agents to connect, claude or codex or both.'), timeout, bool('no-test', 'Skip the test.')],
+  uninstall: [bool('project-only', 'Remove the setup of this project and keep the one for the computer.'), bool('yes', 'Remove it without a question.')],
   login: [wait, noWait, resume, value('runtimes', 'Comma-separated project runtimes.'), bool('skip-config', 'Only save terminal credentials.'),
     bool('yes', 'Accept eligible local changes.'), timeout, bool('test', 'Record a test decision.'), bool('no-test', 'Skip the test.')],
   demo: [timeout, wait, noWait, resume],
@@ -134,6 +148,7 @@ const examples = {
   'decisions show': 'decisions show act_123', 'decisions trace': 'decisions trace act_123',
   'approvals approve': 'approvals approve act_123 --no-wait --json', 'approvals deny': 'approvals deny act_123',
   'approvals show': 'approvals show act_123', 'receipts get': 'receipts get act_123 -o receipt.json',
+  'policies prompt': 'policies prompt > prompt.md', 'policies propose': 'policies propose rules.yaml',
   'policies show': 'policies show pol_123', 'policies simulate': `policies simulate --policy-type risk_threshold --rules '{"threshold":70}'`,
   'agents show': 'agents show codex', 'runtimes show': 'runtimes show codex', 'runtimes posture get': 'runtimes posture get codex',
   'logs export': 'logs export --since 7d --format csv', 'logs tail': 'logs tail --json',
@@ -142,14 +157,15 @@ const examples = {
   'mcp-proxy': 'mcp-proxy -- npx -y some-mcp-server --flag',
   'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
   'receipts verify': 'receipts verify receipt.json --trust trust.json', 'receipts emit': 'receipts emit --out samples --synthetic refund',
+  'refunds check': 'refunds check refunds.csv --from 2026-01-01 --to 2026-01-31 -o report.json --json',
   'receipts sample': 'receipts sample --out samples', 'external configure': 'external configure --dry-run',
 };
 
 
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
-  'Get started': 'login connect status doctor test',
-  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids',
+  'Get started': 'setup login connect status doctor test uninstall',
+  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp mcp-proxy try explain demo completion help version',
@@ -167,7 +183,7 @@ function identity(path, handler) {
   if (['status', 'doctor'].includes(handler)) return 'both';
   if (['decisions', 'approvals', 'logs', 'policies', 'agents', 'runtimes', 'keys', 'api'].includes(handler)
       || ['receipts get', 'external', 'external status', 'external providers'].includes(path)) return 'personal or project';
-  if (['test', 'try', 'external', 'mcp', 'mcp-proxy', 'login', 'connect', 'codex'].includes(handler)) return 'project credentials';
+  if (['test', 'try', 'external', 'mcp', 'mcp-proxy', 'login', 'setup', 'connect', 'codex'].includes(handler)) return 'project credentials';
   return 'none';
 }
 
@@ -190,15 +206,15 @@ function add(path, summary, usage = '', aliases = []) {
     'confirmations show': 'id', 'confirmations wait': 'id', 'confirmations cancel': 'id',
     'policies export-preapprovals revoke': 'id', 'policies edit': 'id', 'policies delete': 'id',
     'runtimes posture set': 'runtime mode',
-    'ids check': 'id', 'decisions explain': 'actionId',
+    'refunds check': 'file', 'ids check': 'id', 'decisions explain': 'actionId',
     'decisions show': 'id', 'decisions trace': 'id', 'approvals show': 'actionId', 'approvals approve': 'actionId',
-    'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'agents show': 'id',
+    'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'policies propose': 'file', 'agents show': 'id',
     'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
   }[path];
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
-  const person = confirmable.has(path) || ['login', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
+  const person = confirmable.has(path) || ['login', 'setup', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
   registry.push({ path, aliases, summary, ...(person && { person }), ...(fields[path] && { fields: fields[path].split(' ') }), ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...globals, ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    flags: [...(handler === 'refunds' ? refundGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -207,7 +223,9 @@ add('completion', 'Generate shell completion scripts.', '<shell>');
 for (const shell of ['bash', 'zsh', 'fish', 'powershell']) add(`completion ${shell}`, `Generate completion for ${shell}.`);
 add('help', 'Show help for a command.', '[command]');
 add('version', 'Print the installed CLI version.', '', ['--version', '-v']);
-add('login', 'Approve this terminal in Studio and configure detected runtimes.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
+add('setup', 'Connect Claude Code and Codex for every project on this computer.', '[--runtimes LIST] [--no-browser] [--no-test]');
+add('uninstall', 'Remove the setup of this computer or this project.', '[--project-only] [--yes]');
+add('login', 'Approve this terminal in Studio and set up only this project.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
 add('test', 'Record one test decision. It needs no review.');
 add('demo', 'Record a labeled sample in a loopback Demo Studio.', '[--base-url URL]');
 add('doctor', 'Check credentials, Studio and project hooks, or diagnose imports offline.', '[--runtime sdk|mcp] [--controlled-transfers] | --imports [--from DIR]');
@@ -237,8 +255,8 @@ add('approvals', 'List pending approvals or select a review operation.', '[comma
 add('approvals list', 'List pending approvals.', '[--limit N] [--offset N]');
 add('approvals show', 'Render a decision review card.', '<actionId>', ['review']);
 add('approvals watch', 'Poll pending approvals and print changes.', '[--interval SECONDS]');
-add('approvals approve', 'Print the review link and wait for the decision. Only a person in Studio can record it.', '<actionId> [--base-url ORIGIN] [--no-wait]', ['approve']);
-add('approvals deny', 'Deny with your personal login. With --json and no personal login, return the review link.', '<actionId> [--reason TEXT]', ['deny']);
+add('approvals approve', 'Print the review link and wait for the decision. It decides only under a permission that a person gave this agent.', '<actionId> [--base-url ORIGIN] [--no-wait]', ['approve']);
+add('approvals deny', 'Deny with your personal login, or under a permission that a person gave this agent. Otherwise return the review link.', '<actionId> [--reason TEXT]', ['deny']);
 add('confirmations', 'Manage your Studio proposals.', '<command>');
 add('confirmations list', 'List your pending and recent proposals.');
 add('confirmations show', 'Read a proposal and its safe result.', '<id>');
@@ -254,6 +272,8 @@ add('policies test', 'Run Studio tests against active policies. Studio records t
 add('policies preview-amount', 'Preview amount rules in Studio or inspect local SDK bindings.',
   '--tool NAME --amount MINOR --currency ISO [--signed] [--system S] [--kind effect|record] [--local FILE]');
 add('policies simulate', 'Evaluate a policy against past actions without changing policy.', '--policy-type TYPE --rules JSON [--days N]');
+add('policies prompt', 'Print the prompt that lets an AI turn a company policy into a rules file.', '[--no-names]');
+add('policies propose', 'Check a rules file and leave it in Studio until a person adds its rules.', '<file|-> [--check]');
 add('policies create', 'Propose a new policy for confirmation in Studio.',
   '(--name NAME --policy-type TYPE --rules JSON [--active 0|1] [--agent-ids JSON] | --body JSON) [--no-wait]');
 add('policies edit', 'Change at least one of name, rules, active or agent IDs in Studio.',
@@ -289,6 +309,9 @@ add('adapter', 'Work with enterprise adapter mappings.', '<command>');
 add('adapter init', 'Create an enterprise adapter mapping.', '[name] [--force]');
 add('adapter test', 'Validate an adapter mapping.', '[file]');
 add('adapter deploy', 'Validate a mapping and show registration instructions.', '[file]');
+add('refunds', 'Compare local refund records with Stripe.', '<command>');
+add('refunds check', 'Compare a local CSV or JSONL file with Stripe without signing in to OSuite.',
+  'FILE --from DATE [--to DATE] [--id-field NAME] [--columns MAP] [--limit N] [-o FILE] [--json]');
 add('receipts', 'Get receipts online or issue and verify offline.', '<command>', ['receipt']);
 add('receipts get', 'Downloading counts against the workspace receipt quota. Verify basic receipts with --file and a trusted --digest.', '<actionId> [-o FILE]', ['receipt get']);
 add('receipts emit', 'Issue a receipt from synthetic or signed claims.', '--out DIR (--synthetic refund | --input FILE --signing-keys FILE)', ['receipt emit']);
@@ -353,7 +376,7 @@ export function resolvePath(words) {
 }
 
 export function helpText(entry, version) {
-  const lines = entry ? [entry.summary, '', `Usage  ${entry.usage}`] : [`OSuite CLI v${version}`, 'Connect this project with osuite login.'];
+  const lines = entry ? [entry.summary, '', `Usage  ${entry.usage}`] : [`OSuite CLI v${version}`, 'Run osuite in a terminal to connect Claude Code and Codex.'];
   const commands = children(entry?.path).filter(p => paths.get(p).path === p);
   const row = p => `  osuite ${p.padEnd(20)} ${paths.get(p).summary}`;
   if (!entry) {
@@ -363,6 +386,11 @@ export function helpText(entry, version) {
     if (entry.auth !== 'none') {
       lines.push('', 'Identity  ' + entry.auth + (entry.offlineFlag ? ' (none with --' + entry.offlineFlag + ')' : ''));
     }
+    if (entry.handler === 'refunds') lines.push('',
+      'In the Stripe Dashboard, create a restricted key with read access only to Charges (charge_read).',
+      'Set STRIPE_REFUND_READ_KEY to that rk_test_ or rk_live_ key.',
+      'Include refund_id, amount and currency. You can also include payment, limit and stripe_refund_id.',
+      'The command exits with 0 for a match and 1 for differences.');
     if (entry.person) lines.push('', 'Needs a person  With --json or --no-wait it prints a Studio link for them and exits 5. Run the resume command afterwards.');
     if (entry.fields) lines.push('', 'JSON fields  ' + entry.fields.join(', '));
   }
@@ -373,7 +401,7 @@ export function helpText(entry, version) {
     return `  ${label.padEnd(32)} ${flag.description}`;
   }));
   if (entry) lines.push('', 'Examples', ...entry.examples.map(line => `  ${line}`));
-  else lines.push('', 'A person in Studio must finish login, connect, try, auth login, approvals approve and changes to policies, keys or runtimes.',
+  else lines.push('', 'A person in Studio must finish setup, login, connect, try, auth login, approvals approve and changes to policies, keys or runtimes.',
     'These commands print a link for them and exit 5 with --json.', '', 'Topics  osuite help identities | agents | exit-codes | json | environment');
   if (!entry) lines.push('', 'Run "osuite help <command>" for usage.');
   return lines.join('\n');

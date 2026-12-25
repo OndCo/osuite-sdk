@@ -3,10 +3,10 @@
 import { helpText, registry, management, confirmable } from './cli/registry.mjs';
 import { parse, topics, agentGuide } from './cli/parser.mjs';
 import { deviceStep, displayStep, missingSession, scoped, waitMs, handoff } from './cli/handoff.mjs';
-import { setupText } from './cli/text.mjs';
+import { self, setupText } from './cli/text.mjs';
 import { status } from './cli/status.mjs';
 import { decision, decisions, matchedRules, watch, receipt } from './cli/actions.mjs';
-import { inspectStudio, readPath } from './cli/api.mjs';
+import { inspectStudio, readPath, runtimeId } from './cli/api.mjs';
 import { tail, exportLogs } from './cli/logs.mjs';
 import { completion } from './cli/completion.mjs';
 import { output } from './cli/output.mjs';
@@ -24,7 +24,8 @@ import { runTryFlow } from './tryFlow.js';
 import { runDoctorWithMeasurement } from './activationMetrics.js';
 import { auditCodexTrust, codexExecArguments, inspectCodexTrust } from './codexTrust.mjs';
 import { runCodexExec } from './codexExec.mjs';
-import { onboardingWelcome, runOnboardingLogin, runOnboardingTest, setOnboardingOutput } from './onboardingCli.js';
+import { detectHosts, ensureMachineRoot, installedForComputer, machineInstallations, machineRoot, managedPolicy, projectOverlap, removeMachineSetup, removeProjectSetup, setupTargets } from './machineSetup.mjs';
+import { computerSetup, detectProjectRuntimes, onboardingWelcome, projectSetup, runOnboardingLogin, runOnboardingTest, setOnboardingOutput } from './onboardingCli.js';
 import {
   credentialDigest, getInstallationIdentity, migrateMcpInstallation, parseInstallationIdentity,
   readInstallationBundle, readInstallationIdentity, readMcpMigration,
@@ -59,6 +60,7 @@ const ANSI = {
   cyan: '\x1b[36m',
 };
 
+const RUNTIME_LABELS = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor (now Grok Build)' };
 const PROTECTED_REFS = new Set(['main', 'master', 'prod', 'production', 'stable']);
 const OBSERVE_OPS = new Set(['get', 'describe', 'logs', 'top', 'version', 'diff']);
 const PLAN_OPS = new Set(['plan', 'show', 'validate', 'output', 'fmt', 'providers', 'graph']);
@@ -74,6 +76,8 @@ const GIT_OBSERVATION_RISKS = {
 const PUBLIC_FILE_HOST_HINTS = ['transfer.sh', 'file.io', 'tmpfiles.org', '0x0.st', 'ufile.io', 'gofile.io', 'wetransfer.com'];
 const SECURITY_CONTROL_WEAKENING_RE = /(\bspctl\b[\s\S]*(--master-disable|--global-disable|--disable)|\bcsrutil\b[\s\S]*\bdisable\b|Set-MpPreference[\s\S]*Disable(?:RealtimeMonitoring|BehaviorMonitoring|IOAVProtection)[\s\S]*(true|\$true|1)|netsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off|\bsystemctl\b[\s\S]*\b(stop|disable|mask)\b[\s\S]*(auditd|falcon|crowdstrike|osquery|defender|mdatp|sentinel|carbonblack|firewalld|ufw)|\bufw\b[\s\S]*\bdisable\b)/i;
 const DEFAULT_BASE_URL = 'https://studio.osuite.ai';
+// The Studio this shell names, or the one this computer is already connected to.
+const usualStudio = () => readConfig(SHELL_ENV).baseUrl || computerSetup(machineRoot())?.baseUrl || DEFAULT_BASE_URL;
 const CLI_CREDENTIAL_PATHS = [...CREDENTIAL_PATHS, MCP_ENV_PATH, TERMINAL_ENV_PATH];
 const PROJECT_BOOTSTRAPS = {
   codex: {
@@ -154,18 +158,31 @@ function parseEnvBody(body = '') {
   return env;
 }
 
+// An agent's command uses that agent's own key, not one another agent left in the
+// same folder. Two hosts inside each other don't say which one is asking.
+function callingAgent() {
+  const hosts = [SHELL_ENV.CLAUDECODE && '.claude/.env', SHELL_ENV.CODEX_THREAD_ID && '.codex/.env', SHELL_ENV.CURSOR_AGENT && '.cursor/.env'].filter(Boolean);
+  return hosts.length === 1 ? hosts : [];
+}
+
 const credentialSources = new Map();
 function loadProjectEnvironment(command) {
   // Enrollment selects one whole runtime bundle, never a merged global env.
-  if (!command || ['connect', 'codex', 'login', 'test', 'demo'].includes(command) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
-  for (const relativePath of [...CLI_CREDENTIAL_PATHS, '.env']) {
+  if (!command || ['connect', 'codex', 'login', 'setup', 'uninstall', 'test', 'demo'].includes(command) || CONTROLLED_TRANSFER_CLI || NATIVE_RUNTIME_DOCTOR) return;
+  const project = process.cwd();
+  // A project of its own comes first. Never complete one identity with parts of
+  // another, or send this computer's key to an address set somewhere else.
+  const own = callingAgent();
+  for (const [root, relativePath] of [...[...new Set([...own, ...CLI_CREDENTIAL_PATHS, '.env'])].map(file => [project, file]),
+    ...[...own, TERMINAL_ENV_PATH].map(file => [machineRoot(), file])]) {
+    if (root !== project && ['BASE_URL', 'API_KEY', 'AGENT_ID'].some(name => envValue(`OSUITE_${name}`, `DASHCLAW_${name}`))) break;
     let body;
-    try { body = readCredentialFile(process.cwd(), relativePath, { maxBytes: 65536 }); }
+    try { body = root === project || fs.existsSync(root) ? readCredentialFile(root, relativePath, { maxBytes: 65536 }) : null; }
     catch { continue; } // Doctor and connect provide the repair details.
     for (const [key, value] of Object.entries(parseEnvBody(body || ''))) {
       if (!process.env[key]) {
         process.env[key] = value;
-        if (value && ['OSUITE_API_KEY', 'DASHCLAW_API_KEY'].includes(key)) credentialSources.set(key, relativePath);
+        if (value && ['OSUITE_API_KEY', 'DASHCLAW_API_KEY'].includes(key)) credentialSources.set(key, root === project ? relativePath : 'this computer');
       }
     }
   }
@@ -387,12 +404,13 @@ async function postJson(url, body, timeoutMs = 15000) {
   return { response, payload };
 }
 
-async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId, onboarding, sample, requests, expectedOrgId }) {
+async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId, onboarding, sample, requests, expectedOrgId, projectRoot = process.cwd(), installScope }) {
   const { response, payload } = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/start`, {
     runtime,
     agent_id: agentId,
     ...(installationId ? { installation_id: installationId } : {}),
-    project_root: process.cwd(),
+    project_root: projectRoot,
+    ...(installScope ? { install_scope: installScope } : {}),
     protocol_version: 2,
     client_version: pkg.version,
     ...(previousKey ? { previous_key: previousKey } : {}),
@@ -447,6 +465,7 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
   const once = timeoutMs === 0;
   const deadline = Date.now() + (once ? 15000 : timeoutMs);
   const pause = ms => sleep(Math.min(ms, Math.max(0, deadline - Date.now())));
+  let answered = false;
   while (Date.now() < deadline) {
     let result;
     try {
@@ -456,11 +475,14 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
       }, Math.max(1, Math.min(15000, deadline - Date.now())));
     } catch (error) {
       checkIdentity();
+      // The time was up while this check was on its way.
+      if (answered && Date.now() >= deadline) return null;
       if (once || opts.json || protocolVersion !== 2) throw error;
       await pause(Math.max(10, intervalMs));
       continue;
     }
     const { response, payload } = result;
+    answered = true;
 
     if (response.status === 200 && payload.status === 'approved' && payload.credential?.env) {
       if (protocolVersion === 2 && (payload.credential.protocol_version !== 2 || !payload.credential.key_id || !payload.credential.ack_token || !payload.credential.env.OSUITE_API_KEY || !payload.credential.env.OSUITE_PRIVATE_KEY_BASE64)) {
@@ -707,11 +729,10 @@ async function installRuntimeProjectBootstrap(target, args = {}, { nextSteps = t
   return { ok: blockers.length === 0, results, blockers };
 }
 
-async function codexTrustCheck(installation) {
-  const projectRoot = process.cwd();
+async function codexTrustCheck(installation, projectRoot = process.cwd()) {
   const trust = await inspectCodexTrust({ projectRoot, installation, env: SHELL_ENV });
   writeCheckLine(trust.status === 'trusted' ? 'ok' : 'warn', 'Codex hook trust', `${trust.status}${trust.guidance ? ` — ${trust.guidance}` : ''}`);
-  if (installation?.hostEnabled) await auditCodexTrust(projectRoot, SHELL_ENV, trust);
+  if (installation?.hostEnabled) await auditCodexTrust(installation.root || projectRoot, SHELL_ENV, trust);
   return trust;
 }
 
@@ -723,7 +744,7 @@ async function managedCodexExec(raw) {
     throw usage('Usage: osuite codex exec [--strict|--osuite-observe] [--json] [--model NAME] [--sandbox read-only|workspace-write] PROMPT');
   }
   const projectRoot = process.cwd();
-  const [installation] = findHookInstallations(projectRoot, ['codex'], { diagnose: true });
+  const [installation] = [...findHookInstallations(projectRoot, ['codex'], { diagnose: true }), ...machineInstallations({ env: SHELL_ENV, runtimes: ['codex'] })];
   const trust = await inspectCodexTrust({ projectRoot, installation, env: SHELL_ENV });
   const blocked = strict && trust.status !== 'trusted';
   process.stderr.write(`${JSON.stringify({
@@ -731,7 +752,7 @@ async function managedCodexExec(raw) {
     mode: strict ? 'strict' : 'observe', status: blocked ? 'blocked' : trust.status === 'trusted' ? 'hooks_trusted' : 'ungoverned',
     ...(trust.guidance ? { message: trust.guidance } : {}),
   })}\n`);
-  await auditCodexTrust(projectRoot, SHELL_ENV, trust);
+  await auditCodexTrust(installation?.root || projectRoot, SHELL_ENV, trust);
   checkIdentity();
   if (blocked) { process.exitCode = 2; return; }
   if (trust.status === 'trusted') { process.exitCode = await runCodexExec(projectRoot, args, SHELL_ENV, installation, { strict }); return; }
@@ -766,23 +787,29 @@ function writeCheckLine(status, label, detail, fix) {
 }
 
 // A telemetry-only result must never count as successful governance.
+function hookProbeEnv() {
+  const probe = new URL('./cli/probe.mjs', import.meta.url).href;
+  return { ...SHELL_ENV, NODE_OPTIONS: [SHELL_ENV.NODE_OPTIONS, `--import=${probe}`].filter(Boolean).join(' ') };
+}
+
 async function verifyProjectHooks(runtimes) {
-  const installations = findHookInstallations(process.cwd(), runtimes, { diagnose: true });
+  const installations = [...findHookInstallations(process.cwd(), runtimes, { diagnose: true }),
+    ...(runtimes ? [] : machineInstallations({ env: SHELL_ENV }))];
   const checks = [];
   for (const installation of installations) {
     const { diagnostics } = installation;
+    if (installation.scope === 'computer') installation.label += ' (every project)';
     writeCheckLine(diagnostics.status === 'current' ? 'ok' : 'warn', 'Hook freshness', `${installation.label}: ${diagnostics.status === 'current'
       ? 'managed Node runtime and launcher bytes match this CLI; not a registry/latest-version or native-host verification'
       : 'Not verified against this CLI\'s packaged Node runtime; probe success cannot establish installation freshness'}`);
     diagnostics.warnings.forEach(warning => writeCheckLine('warn', 'Install warning', `${installation.label}: ${warning}`));
     if (installation.runtime === 'codex') await codexTrustCheck(installation);
     if (diagnostics.status !== 'current') {
-      writeCheckLine('warn', 'Install next step', `Upgrade the OSuite CLI, then run osuite connect ${installation.runtime}; review preserved custom differences before replacing files. Disabled hooks remain disabled.`);
+      if (installation.scope === 'computer') writeCheckLine('warn', 'Install next step', 'Run osuite setup to update the files for this computer.', 'osuite setup');
+      else writeCheckLine('warn', 'Install next step', `Upgrade the OSuite CLI, then run osuite connect ${installation.runtime}; review preserved custom differences before replacing files. Disabled hooks remain disabled.`);
     }
     checkIdentity();
-    const probe = new URL('./cli/probe.mjs', import.meta.url).href;
-    const shellEnv = { ...SHELL_ENV, NODE_OPTIONS: [SHELL_ENV.NODE_OPTIONS, `--import=${probe}`].filter(Boolean).join(' ') };
-    const check = await runHookCheck({ projectRoot: process.cwd(), installation, shellEnv });
+    const check = await runHookCheck({ projectRoot: installation.root || process.cwd(), installation, shellEnv: hookProbeEnv() });
     check.steps.forEach((step) => writeCheckLine(step.ok ? 'ok' : step.warning ? 'warn' : 'fail', step.label, `${installation.label}: ${step.detail}`));
     (check.warnings || []).forEach((warning) => writeCheckLine('warn', 'Hook warning', `${installation.label}: ${warning}`));
     checks.push({ installation, ...check });
@@ -1264,7 +1291,7 @@ async function doctor() {
 
   write(c('OSuite Doctor', `${ANSI.bold}${ANSI.cyan}`));
   write(c('Checking the local developer entry point.', ANSI.dim));
-  write(c('Project diagnosis does not enumerate system-managed, plugin, or global hook copies.', ANSI.dim));
+  write(c('This covers this project and the setup for the whole computer, not system-managed or plugin hooks.', ANSI.dim));
   write('');
 
   const credentialChecks = [...CLI_CREDENTIAL_PATHS.flatMap((file) => [file, `${file}.identity.json`, `${file}.connect.json`, `${file}.connect.lock`]), MCP_MIGRATION_PATH, '.env']
@@ -1338,8 +1365,12 @@ async function doctor() {
   }
   const hookChecks = await verifyProjectHooks();
   if (!hookChecks.length && ['sdk', 'mcp'].includes(config.runtimeAdapterId)) writeCheckLine('ok', 'Agent hooks', `not needed for the ${config.runtimeAdapterId} runtime`);
-  else if (!hookChecks.length) writeCheckLine('miss', 'Agent hooks', 'none in this project');
+  else if (!hookChecks.length) writeCheckLine('miss', 'Agent hooks', 'none in this project or for this computer', 'osuite setup');
   const hooksOk = hookChecks.every((check) => check.ok);
+  const computer = hookChecks.filter(check => check.installation.scope === 'computer').map(check => check.installation.runtime);
+  for (const runtime of projectOverlap(process.cwd(), computer)) {
+    writeCheckLine('warn', 'Two setups', `${RUNTIME_LABELS[runtime]} runs the checks of this project and of the whole computer, so each action is recorded twice.`, 'osuite uninstall --project-only');
+  }
 
   write('');
   await controlledTransferDiagnosis();
@@ -1454,7 +1485,8 @@ async function review(actionId, client) {
   write(buildReviewSurface(action, { baseUrl: client.baseUrl }));
 }
 
-// A CLI approval is always a handoff, even if a project key could cast a vote.
+// Hands the request to a person in Studio, unless a person let the agent that
+// holds this key decide it.
 function approvalLink(actionId, args, personal, deny) {
   const project = readConfig();
   const baseUrl = validatedBaseUrl(personal?.baseUrl || opts['base-url'] || project.baseUrl || DEFAULT_BASE_URL);
@@ -1603,7 +1635,7 @@ async function connectProject(target = 'auto', args = {}) {
   const liveEnv = args['dry-run'] ? null : readCredentialFile(process.cwd(), envPath);
   const config = connectionConfig(runtime, liveEnv, { dryRun: Boolean(args['dry-run']) });
   // The shell may name a Studio even when its key belongs to another adapter.
-  const baseUrl = validatedBaseUrl(args['base-url'] || config.baseUrl || readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL);
+  const baseUrl = validatedBaseUrl(args['base-url'] || config.baseUrl || usualStudio());
   if (!baseUrl) throw usage('Use a Studio HTTPS URL or a loopback HTTP URL without credentials.');
   const saved = args['dry-run'] ? null : readCredentialFile(process.cwd(), journalPath);
   let storedJournal = saved;
@@ -1776,6 +1808,10 @@ async function connectProject(target = 'auto', args = {}) {
         const { decision, actionId } = checks[0];
         if (actionId && decision) ui.decision(baseUrl, decision, actionId);
         write('  Direct hook probe passed. Host invocation still needs verification.');
+      } else if (checks.length && checks.every((check) => check.ok || check.observing)) {
+        // Only watching is a mode that a person chose or the default, not a broken connection.
+        write(c('Connected, but only watching: OSuite records what this agent does and stops nothing.', ANSI.yellow));
+        write(`  To enforce your rules, set Mode to Enforce at ${baseUrl}/runtimes/${runtimeId(runtime)}`);
       } else {
         write(c('Not connected: credentials are saved, but the hook check failed, so this agent is not governed yet.', ANSI.red));
         write('  Fix the FAIL line above, then run osuite doctor.');
@@ -1796,6 +1832,89 @@ async function connectProject(target = 'auto', args = {}) {
   if (!process.exitCode) ui.next();
 }
 
+// Both setups would run for the same action, and each would ask for its own approval.
+function coveredByComputer(runtimes) {
+  return runtimes.filter(name => installedForComputer(name, SHELL_ENV) && !projectOverlap(process.cwd(), [name]).length);
+}
+
+function reportCovered(runtimes) {
+  const names = runtimes.map(runtime => RUNTIME_LABELS[runtime]).join(' and ');
+  io.data({ status: 'connected', scope: 'computer', runtimes },
+    `${names} already ${runtimes.length > 1 ? 'ask' : 'asks'} OSuite in every project on this computer, this one included. Nothing else is needed.\nNext  osuite status`);
+}
+
+// What osuite setup needs to know about this computer.
+function computerPlace(args) {
+  const detected = detectHosts(SHELL_ENV);
+  const asked = typeof args.runtimes === 'string' ? args.runtimes.split(',') : [];
+  for (const runtime of Object.keys(detected)) {
+    const policy = managedPolicy(runtime);
+    if (!policy || (!detected[runtime] && !asked.includes(runtime))) continue;
+    detected[runtime] = false;
+    io.progress(policy === 'osuite' ? `✓ ${RUNTIME_LABELS[runtime]} is already set up by the administrator of this computer.`
+      : `! ${RUNTIME_LABELS[runtime]} only runs the hooks of the administrator of this computer. Ask them to add OSuite.`);
+    if (asked.includes(runtime)) throw usage(`Leave ${runtime} out of --runtimes. The administrator of this computer manages it.`);
+  }
+  if (!asked.length && !Object.values(detected).some(Boolean)) {
+    throw Object.assign(new Error('Found neither Claude Code nor Codex on this computer.'), { code: 'NO_CODING_AGENT', publicOnboardingError: true,
+      hint: 'Install one of them, or connect an app of your own.', next: ['osuite connect cursor', 'osuite connect sdk', 'osuite connect mcp'] });
+  }
+  const root = ensureMachineRoot();
+  return { root, detected, findOverlap: () => projectOverlap(process.cwd()),
+    async check(runtime, registration) {
+      const command = event => ({ settingsPath: 'this computer', command: registration.hooks[event][0].hooks[0].command });
+      const report = await runHookCheck({ projectRoot: root, shellEnv: hookProbeEnv(), installation: { runtime, label: RUNTIME_LABELS[runtime],
+        installDir: `.${runtime}`, pretool: command('PreToolUse'), posttool: command('PostToolUse'), hostEnabled: true, disabledReasons: [], problems: [] } });
+      return { ok: report.ok, reason: report.steps.find(step => !step.ok)?.detail || '' };
+    } };
+}
+
+async function uninstall(args) {
+  const { computer, project } = setupTargets({ projectRoot: process.cwd(), env: SHELL_ENV });
+  const here = args['project-only'] ? project : computer.length ? computer : project;
+  const scope = here === computer ? 'computer' : 'project';
+  if (!here.length) return io.data({ status: 'nothing_to_remove' }, 'OSuite is not set up here. Nothing was changed.');
+  io.progress(scope === 'computer' ? 'This stops OSuite checking your coding agents in every project on this computer.' : 'This stops OSuite checking your coding agents in this project.');
+  for (const item of here) io.progress(`  - ${item}`);
+  if (!args.yes && !await ask('Remove it? [y/N] ', answer => ['y', 'yes'].includes(answer))) {
+    if (opts.json || opts['no-input'] || !process.stdin.isTTY) throw usage('Nothing was changed. Add --yes to remove it without a question.');
+    return io.line('Nothing was changed.');
+  }
+  const config = scope === 'computer' ? parseEnvBody(readCredentialFile(machineRoot(), TERMINAL_ENV_PATH) || '') : readConfig();
+  const origin = validatedBaseUrl(config.OSUITE_BASE_URL || config.baseUrl);
+  const { removed, kept } = scope === 'computer' ? { removed: removeMachineSetup({ env: SHELL_ENV }), kept: [] } : removeProjectSetup(process.cwd());
+  const left = scope === 'computer' && project.length ? [`This project still has its own setup. Remove it with ${self} uninstall --project-only.`] : [];
+  io.data({ status: 'removed', scope, removed, kept, ...(origin && { studio_url: `${origin}/agents` }) }, [
+    ...removed.map(item => `✓ Removed ${item}`), ...kept.map(item => `! Kept ${item}`), ...left,
+    'Restart coding agents that are open now.',
+    ...(origin ? [`The records stay in Studio. Remove the agents' access at ${origin}/agents`] : []),
+  ].join('\n'));
+}
+
+async function ask(question, read) {
+  if (opts.json || opts['no-input'] || !process.stdin.isTTY || !process.stderr.isTTY) return false;
+  const { createInterface } = await import('node:readline/promises');
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
+  try { return read((await terminal.question(question)).trim().toLowerCase()); }
+  finally { terminal.close(); }
+}
+
+// `osuite` on its own, in a terminal where nothing is connected, starts the setup.
+async function firstRun(argv) {
+  const computer = computerSetup(machineRoot());
+  if (computer?.configured || (!computer && projectSetup())) return null;
+  if (computer) return ['setup', ...argv];
+  const found = Object.entries(detectHosts(SHELL_ENV)).filter(([, present]) => present).map(([runtime]) => runtime);
+  if (!found.length) return null;
+  if (process.cwd() === fs.realpathSync(path.dirname(path.dirname(machineRoot())))) return ['setup', ...argv];
+  process.stderr.write(`OSuite checks what ${found.map(runtime => RUNTIME_LABELS[runtime]).join(' and ')} ${found.length > 1 ? 'are' : 'is'} about to do, and asks you when it matters.\n\n`
+    + `  1  Every project on this computer\n  2  Only this project (${path.basename(process.cwd())})\n\n`);
+  const choice = await ask('Where should it check? [1] ', answer => answer || '1');
+  if (choice === '1') return ['setup', ...argv];
+  if (choice === '2') return ['login', '--runtimes', found.join(','), ...argv];
+  throw usage('Choose 1 or 2. Nothing was changed.');
+}
+
 async function connect(target = 'auto', args = {}) {
   const runtime = detectRuntimeTarget(target);
   if (args['migrate-legacy'] && runtime !== 'mcp') throw new Error('Legacy migration requires osuite connect mcp --migrate-legacy.');
@@ -1803,6 +1922,7 @@ async function connect(target = 'auto', args = {}) {
     if (args['migrate-legacy']) return write(`Dry run: would move legacy MCP credentials, identity and journal from ${SDK_ENV_PATH} to ${MCP_ENV_PATH}; no network or file changes.`);
     return connectProject(runtime, args);
   }
+  if (coveredByComputer([runtime]).length) return reportCovered([runtime]);
   const releases = [];
   try {
     if (args['migrate-legacy']) releases.push(acquireCredentialLock(process.cwd(), SDK_ENV_PATH));
@@ -1896,7 +2016,7 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'auth' || command === 'workspace') {
     const { accountCommand } = await import('./cli/personalAuth.mjs');
     return accountCommand({ entry, args, opts }, io, {
-      defaultOrigin: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL, version: pkg.version, shouldOpenBrowser, openInBrowser,
+      defaultOrigin: usualStudio(), version: pkg.version, shouldOpenBrowser, openInBrowser,
     });
   }
   const selected = () => personal || requireClient();
@@ -1933,12 +2053,12 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
     if (command === 'receipts') return receipt(selected(), args, io, opts);
     return inspectStudio({ entry, args }, selected, io);
   }
-  if (args._.length && ['version', 'completion', 'test', 'login', 'connect', 'init', 'demo', 'status', 'adapters'].includes(command)) {
+  if (args._.length && ['version', 'completion', 'test', 'login', 'setup', 'uninstall', 'connect', 'init', 'demo', 'status', 'adapters'].includes(command)) {
     throw usage(`Usage: ${entry.usage}`);
   }
   if (command === 'explain' && !args._.length) throw usage(entry.usage);
   args._.unshift(...sub);
-  if (['login', 'demo', 'connect', 'init', 'external'].includes(command)) {
+  if (['login', 'setup', 'uninstall', 'demo', 'connect', 'init', 'external'].includes(command)) {
     for (const key of ['base-url', 'no-browser', 'no-input', 'project', 'json']) if (opts[key] !== undefined) args[key] = opts[key];
   }
   if (command === 'completion') return io.data(completion(sub[0]));
@@ -2026,21 +2146,32 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
     return;
   }
   if (command === 'init') return init(args._[0] || 'generic', args);
-  if (['login', 'test', 'demo'].includes(command)) {
+  if (command === 'uninstall') return uninstall(args);
+  if (['login', 'setup', 'test', 'demo'].includes(command)) {
     const sample = command === 'demo';
+    if (command === 'login' && !args.resume && !projectSetup()) {
+      const detected = detectProjectRuntimes(process.cwd());
+      const asked = typeof args.runtimes === 'string' ? args.runtimes.split(',') : Object.keys(detected).filter(runtime => detected[runtime]);
+      const covered = coveredByComputer(asked);
+      if (covered.length) {
+        reportCovered(covered);
+        if (covered.length === asked.length) return;
+        args.runtimes = asked.filter(runtime => !covered.includes(runtime)).join(',');
+      }
+    }
     const deps = { wizard: command !== 'test', writeResult: opts.json ? null : write,
       checkIdentity, startDeviceConnect, pollDeviceConnect, finalizeDeviceConnect, assertConnectionCredentialScope,
-      parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: readConfig(SHELL_ENV).baseUrl || DEFAULT_BASE_URL };
+      parseEnvBody, formatEnvBody, shouldOpenBrowser, openInBrowser, baseUrl: usualStudio() };
     if (opts.json) args['no-input'] = true;
     setOnboardingOutput(io.progress);
     try {
-      const result = command === 'test' ? await runOnboardingTest(args, deps) : await runOnboardingLogin(args, deps, { sample });
+      const result = command === 'test' ? await runOnboardingTest(args, deps, projectSetup() || !computerSetup(machineRoot()) ? {} : { root: machineRoot() }) : await runOnboardingLogin(args, deps, { sample, place: command === 'setup' ? computerPlace(args) : null });
       if (result?.status === 'needs_human') return io.handoff(result);
       if (opts.json) io.data(result || { status: 'connected' });
     } catch (error) {
       checkIdentity();
       const message = error.publicOnboardingError ? error.message : 'Could not finish this step. Check the Studio address and local project files.';
-      throw Object.assign(new Error(message), { code: error.code ?? (error.name === 'TimeoutError' || error.message === 'fetch failed' ? 'NETWORK' : undefined), status: error.status, cause: error.cause, retryAfter: error.retryAfter,
+      throw Object.assign(new Error(message), { code: error.code ?? (error.name === 'TimeoutError' || error.message === 'fetch failed' ? 'NETWORK' : undefined), status: error.status, cause: error.cause, retryAfter: error.retryAfter, hint: error.hint,
         next: error.next || [`osuite ${error.code === 'NOT_CONNECTED' ? 'login' : command}`] });
     }
     return;
@@ -2069,19 +2200,24 @@ async function selectIdentity(parsed) {
     }
   } else if (opts.workspace && entry.path !== 'approvals approve') throw usage('This command does not use personal workspaces.');
   if (!['checkpoint', 'receipts', 'completion', 'version'].includes(command) || entry.path === 'receipts get') loadProjectEnvironment(command);
-  if (opts['base-url'] && !['external configure', 'approvals approve', 'approvals deny'].includes(entry.path) && !['connect', 'login', 'demo'].includes(command)) {
+  if (opts['base-url'] && !['external configure', 'approvals approve', 'approvals deny'].includes(entry.path) && !['connect', 'login', 'setup', 'uninstall', 'demo'].includes(command)) {
     process.env.OSUITE_BASE_URL = opts['base-url'];
   }
 }
 
 async function main() {
-  const parsed = parse(process.argv.slice(2));
+  let parsed = parse(process.argv.slice(2));
+  opts = parsed.opts;
+  if (!parsed.entry && !parsed.help && !parsed.topic && !opts.project && !opts.json && !opts['no-input'] && process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY) {
+    const chosen = await firstRun(process.argv.slice(2));
+    if (chosen) parsed = parse(chosen);
+  }
   const { entry, args, command, help, topic } = parsed;
   opts = parsed.opts;
   if (args['no-wait'] || (args.resume && !help)) opts.json = true;
   opts.command = entry?.path;
   io = output(opts, help ? null : entry, args);
-  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'adapter', 'codex', 'decisions', 'logs', 'agents',
+  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'refunds', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'confirmations', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       return io.data({ topic, text: topics[topic], ...(topic === 'agents' && agentGuide) }, topics[topic]);
@@ -2106,13 +2242,17 @@ async function main() {
   if (!command) {
     if (!process.stdin.isTTY || !process.stdout.isTTY) write('Run osuite help agents for unattended use.');
     setOnboardingOutput(write);
-    onboardingWelcome();
+    onboardingWelcome(computerSetup(machineRoot()));
     return io.flush();
   }
   if (opts.debug) io.progress(`[osuite] ${entry.path}`);
   if (command === 'doctor' && (args.imports || args.from)) {
     const { checkImports } = await import('./cli/imports.mjs');
     return checkImports(pkg, args, io, opts.json);
+  }
+  if (command === 'refunds') {
+    const { checkRefunds } = await import('./cli/refunds.mjs');
+    return checkRefunds(parsed, io);
   }
   if (command === 'ids') {
     const { ids } = await import('./cli/preflight.mjs');
@@ -2130,7 +2270,7 @@ async function main() {
   let resume;
   parsed.onWait = command => { resume = command; };
   const interrupt = () => {
-    const message = ['login', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run osuite ${command} again to resume.` : 'Interrupted.';
+    const message = ['login', 'setup', 'connect', 'demo', 'test'].includes(command) ? `Setup paused. Run ${self} ${command} again to resume.` : 'Interrupted.';
     reportError(Object.assign(new Error(message), { code: 'INTERRUPTED' }, resume && {
       hint: 'Waiting stopped. The proposal was left in Studio. Resume polling with the command below.', next: [resume],
     }), opts.json);

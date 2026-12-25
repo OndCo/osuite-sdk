@@ -8,6 +8,7 @@
             "type": "command",
             "command": "node \"$PLUGIN_ROOT/hooks/osuite_pretool.mjs\"",
             "timeout": 60,
+            "onFailure": "block",
             "statusMessage": "OSuite policy preflight"
           }
         ]

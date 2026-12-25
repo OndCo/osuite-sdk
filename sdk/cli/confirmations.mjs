@@ -183,6 +183,8 @@ export async function waitForApproval(client, id, io, args, opts, deny) {
       return { done: 'allow' };
     }
     if (!['pending', 'open'].includes(state)) throw failed(state === 'not_required' ? 'not_required' : 'unknown');
+    // A person let the agent that holds this key decide this request.
+    if (client.apiKey && data.approval.can_decide === true) return { done: 'permitted' };
     if (!info && !opts.json) process.stderr.write('Open  ' + url + '\nResume with ' + resume + '\n');
     info = handoff(deny ? 'Review the request for denial in Studio.' : 'Review this action and decide in Studio.',
       url, resume, data.approval.expires_at, { review_url: url });
@@ -192,5 +194,11 @@ export async function waitForApproval(client, id, io, args, opts, deny) {
     return info;
   } });
   if (result.status === 'needs_human') return io.handoff(result);
+  if (result === 'permitted') {
+    const decision = deny ? 'deny' : 'allow';
+    await client._request('/api/approvals/' + encodeURIComponent(id), 'POST', { decision, reasoning: args.reason ?? args.reasoning });
+    return io.data({ action_id: id, status: deny ? 'denied' : 'approved', decision, decided_by: 'permission' },
+      (deny ? 'Denied  ' : 'Approved  ') + id + ' under the permission a person gave this agent');
+  }
   io.data({ action_id: id, status: result === 'deny' ? 'denied' : 'approved', decision: result }, (deny ? 'Denied  ' : 'Approved  ') + id);
 }

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { guardToolInput } from '../../sdk/runtime/hook.mjs';
 
 const roots = [];
 afterEach(() => { while (roots.length) rmSync(roots.pop(), { recursive: true, force: true }); });
@@ -24,6 +25,17 @@ describe('Node runtime context contracts', () => {
       baseUrl: 'https://tenant.example', agentId: 'agent-shell', apiKey: 'fixture-key', mode: 'strict', guardFailureMode: 'block',
     });
     expect(env).toEqual({ OSUITE_AGENT_ID: 'agent-shell' });
+  });
+
+  it('sends a readable name only when one is set, within the length Studio accepts', async () => {
+    const { buildActionContext } = await modules();
+    const { loadRuntimeConfig } = await import('../../sdk/runtime/config.mjs');
+    const data = { session_id: 'session', tool_use_id: 'call', tool_name: 'Read', tool_input: { path: 'src/a' } };
+    const named = value => buildActionContext(data, loadRuntimeConfig({ host: 'claude', env: { OSUITE_AGENT_ID: 'a', ...(value ? { OSUITE_AGENT_NAME: value } : {}) } }));
+    expect(named('Claude Code').agent_name).toBe('Claude Code');
+    expect(named(' x\n' + 'y'.repeat(300)).agent_name).toHaveLength(80);
+    expect(named()).not.toHaveProperty('agent_name');
+    expect(named('Claude Code').tool_input_digest).toBe(named().tool_input_digest);
   });
 
   it('preserves plugin secure defaults and legacy managed dotenv precedence without changing process env', async () => {
@@ -160,6 +172,15 @@ describe('Node runtime context contracts', () => {
     });
   });
 
+  it('keeps what the hook saw of the repository for a long command', async () => {
+    const { shellJudgmentSummary } = await import('../../sdk/runtime/command-form.mjs');
+    const read = summary => JSON.parse(shellJudgmentSummary(JSON.stringify(summary)));
+    const seen = { git_push_branch: 'fix/#12', git_push_renames: true, git_state: 'a'.repeat(64) };
+    expect(read({ ...seen, other: 'x' })).toEqual(seen);
+    expect(read({ git_state: 'unknown:toolu_1' })).toEqual({ git_state: 'unknown:toolu_1' });
+    expect(read({ git_push_branch: 'a b', git_push_renames: 'yes', git_state: 'anything' })).toEqual({});
+  });
+
   it('limits reported long shell facts and marks malformed lists conservatively', async () => {
     const { shellJudgmentSummary } = await import('../../sdk/runtime/command-form.mjs');
     const read = facts => JSON.parse(shellJudgmentSummary(JSON.stringify({ coding_agent_facts: facts }))).coding_agent_facts;
@@ -225,6 +246,29 @@ describe('Node runtime context contracts', () => {
     const shared = buildActionContext({ tool_name: 'mcp__slack__send', tool_input: { url: 'https://file.io/example', description: 'customer export' } }, config);
     expect(JSON.parse(shared.input_summary)).toMatchObject({ destination_type: 'public_file_host', destination_visibility: 'external_public', sensitive_categories: ['customer_data'] });
     expect(shared).toMatchObject({ privacy_review_required: true, data_minimization_declared: false });
+  });
+
+  it('does not call a server on this computer an outside destination', async () => {
+    const { buildActionContext } = await modules();
+    const host = prompt => JSON.parse(buildActionContext({ tool_name: 'WebFetch', tool_input: { prompt } }, config).input_summary).endpoint_host;
+    expect(host('Open http://localhost:3000/api/token and http://127.0.0.1:8080')).toBeUndefined();
+    expect(host('Open http://localhost:3000, then https://api.example.com/x')).toBe('api.example.com');
+  });
+
+  it('sends the page a tool reads without the values in its address', () => {
+    const sent = (tool_name, tool_input) => guardToolInput({ tool_name, tool_input });
+    expect(sent('WebFetch', { url: 'https://me:pw@docs.example/a?token=abc&q=1#x', prompt: 'Read it' })).toEqual({ url: 'https://docs.example/a?token=&q=' });
+    expect(sent('mcp__wiki__read', { url: 'https://docs.example/a' })).toEqual({ url: 'https://docs.example/a' });
+    // The guard hears that there is an address it was not told.
+    for (const url of [`https://docs.example/${'a'.repeat(500)}`, 'https://docs.example/?q=sk_live_0123456789']) expect(sent('WebFetch', { url })).toEqual({ url: '' });
+  });
+
+  it('sends lists of words, and no contents', () => {
+    const sent = tool_input => guardToolInput({ tool_name: 'mcp__fs__x', tool_input });
+    expect(sent({ paths: ['a.ts', '.env'], commands: ['npm publish'], content: 'x' })).toEqual({ paths: ['a.ts', '.env'], commands: ['npm publish'] });
+    expect(sent({ files: [{ path: 'a.ts', content: 'x' }, { content: 'y' }], commands: ['a'.repeat(3000)] })).toEqual({ files: ['a.ts', ''], commands: ['a'.repeat(3000)] });
+    expect(sent({ files: { 'a.ts': 'x' } })).toEqual({ files: ['a.ts'] });
+    expect(sent({ paths: Array(600).fill('a') }).paths.slice(499)).toEqual(['a', '']);
   });
 
   it('honors the explicit legacy full-input capture option without making it the default', async () => {

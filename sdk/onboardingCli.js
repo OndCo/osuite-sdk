@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { deviceStep, displayStep, missingSession, scoped, waitMs } from './cli/handoff.mjs';
-import { setupText } from './cli/text.mjs';
+import { self, setupText } from './cli/text.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
@@ -8,6 +8,7 @@ import { inspectCredentialFile, acquireCredentialLock, readCredentialFile, remov
 import { credentialDigest, getInstallationIdentity, SDK_ENV_PATH, TERMINAL_ENV_PATH } from './installationIdentity.js';
 import { buildNodeRuntimeBootstrap, findHookInstallations, installProjectFile, planProjectFile, resolveProjectPath } from './projectHooks.js';
 import { createApiClient, validatedBaseUrl } from './runtime/protocol.mjs';
+import { applyHostFile, machineBundle, movedBy, planHostFile, tilde } from './machineSetup.mjs';
 
 const hosts = ['claude', 'codex'];
 const labels = { claude: 'Claude Code', codex: 'Codex', sdk: 'SDK' };
@@ -71,6 +72,18 @@ function requestedHosts(args, detected, sample) {
 
 const scopeEnv = { claude: '.claude/.env', codex: '.codex/.env' };
 
+// Files under ~/.osuite/machine belong to OSuite and follow its version. The
+// agent's own settings file comes last, once everything it will run is there.
+function previewMachine(root, runtime, lane, sharedDigest) {
+  const { files, registration } = machineBundle(runtime, { root });
+  const entries = Object.entries(files).map(([file, contents]) => ({ contents, force: true, ...planProjectFile(root, file, contents, { force: true }) }));
+  const host = planHostFile(runtime, { root, registration });
+  const digest = credentialDigest(readCredentialFile(root, scopeEnv[runtime], { maxBytes: 65536 }));
+  const credentialsConflict = digest !== null && digest !== lane?.envDigest && digest !== sharedDigest && !lane?.credential;
+  const problem = host.status === 'error' ? host.error : host.disabled ? `${host.disabled} OSuite left it as it is.` : null;
+  return { entries, host, registration, problem, credentialsConflict, blocked: Boolean(problem) || credentialsConflict };
+}
+
 function previewRuntime(root, runtime, lane, sharedDigest) {
   try {
     const { files } = buildNodeRuntimeBootstrap(runtime, {}, { projectRoot: root });
@@ -97,6 +110,7 @@ function syncSharedCredential(root, runtime, lane, envPath) {
 
 function writePreview(runtime, preview) {
   if (!preview) return;
+  if (preview.problem) print(`     ! ${preview.problem}`);
   if (preview.credentialsConflict) print(`     ! ${scopeEnv[runtime]} has existing credentials. Review this runtime's connection before retrying.`);
   if (preview.unreadable) print(`     ! Could not safely read the ${labels[runtime]} project files.`);
   const entries = preview.entries.filter(entry => ['created', 'merged', 'kept', 'error'].includes(entry.status));
@@ -164,8 +178,7 @@ function testResponse(result, { orgId, actionId, sample }) {
   return receipt;
 }
 
-export async function runOnboardingTest(args, deps, { sample = false } = {}) {
-  const root = process.cwd();
+export async function runOnboardingTest(args, deps, { sample = false, root = process.cwd() } = {}) {
   const envPath = sample ? demoEnv : TERMINAL_ENV_PATH;
   const { api, orgId, baseUrl } = apiFromEnv(root, envPath, deps);
   const pendingPath = `${envPath}.test.json`;
@@ -178,7 +191,7 @@ export async function runOnboardingTest(args, deps, { sample = false } = {}) {
     }
     if (!saved) writeCredentialFile(root, pendingPath, `${JSON.stringify(run)}\n`);
     const ui = setupText(print);
-    ui.test();
+    if (!deps.computer) ui.test();
     const response = await api.request('POST', endpoint, { operation: 'test', action_id: run.actionId });
     const receipt = testResponse(response, { orgId, actionId: run.actionId, sample });
     removeCredentialFile(root, pendingPath);
@@ -186,7 +199,7 @@ export async function runOnboardingTest(args, deps, { sample = false } = {}) {
     if (!writeResult) return receipt;
     if (deps.wizard && !sample) {
       setupText(writeResult).decision(baseUrl, receipt.decision, receipt.action_id);
-      ui.next();
+      if (!deps.computer) ui.next();
       return receipt;
     }
     const decision = { allow: 'Allowed', warn: 'Allowed with warnings', block: 'Blocked', require_approval: 'Review required',
@@ -203,9 +216,27 @@ export async function runOnboardingTest(args, deps, { sample = false } = {}) {
   } finally { release(); }
 }
 
-export function onboardingWelcome() {
+/** The saved setup of the whole computer, or null. */
+export function computerSetup(root) {
+  try { return fs.existsSync(root) ? readState(root, TERMINAL_ENV_PATH) : null; } catch { return null; }
+}
+
+/** Anything already connected in this project, by any earlier command. */
+export function projectSetup(root = process.cwd()) {
+  return [TERMINAL_ENV_PATH, SDK_ENV_PATH, ...Object.values(scopeEnv)].some(file => {
+    try { return readCredentialFile(root, file) !== null; } catch { return true; }
+  });
+}
+
+export function onboardingWelcome(computer = null) {
   const root = process.cwd();
   print('OSuite');
+  if (computer?.configured && !projectSetup(root)) {
+    status('done', `Connected to ${computer.workspace.name} · every project on this computer`);
+    print(`Next  ${self} status · ${self} approvals list · ${self} uninstall`);
+    print('Help  osuite --help');
+    return;
+  }
   try {
     const state = readState(root, TERMINAL_ENV_PATH);
     if (state?.lanes.sdk.envDigest && state.lanes.sdk.envDigest === credentialDigest(readCredentialFile(root, TERMINAL_ENV_PATH))) {
@@ -218,8 +249,8 @@ export function onboardingWelcome() {
       status('attention', 'Existing runtime credentials found');
       print('Next  osuite login   Set up terminal access for this project');
     } else {
-      print('Connect this project and record your first decision.');
-      print('Next  osuite login');
+      print('Connect Claude Code or Codex on this computer, or only this project.');
+      print('Next  osuite setup · osuite login');
     }
   } catch {
     status('attention', 'Check the saved project connection');
@@ -276,8 +307,68 @@ function handoffLink(session, baseUrl) {
   return link.href;
 }
 
-export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
-  const root = process.cwd();
+// A hook that cannot run would stop every action on this computer. So each one is
+// tested first, and the coding agent's settings change only after it has worked.
+async function installOnComputer({ place, state, wanted, root, envPath, args, deps, save, ui }) {
+  const { api } = apiFromEnv(root, envPath, deps);
+  const ready = [];
+  ui.test();
+  for (const runtime of wanted) {
+    const lane = state.lanes[runtime];
+    try {
+      const preview = previewMachine(root, runtime, lane, lane?.shared ? state.lanes.sdk.envDigest : undefined);
+      if (preview.blocked || !lane) {
+        if (!lane) { state.renew = true; save(); }
+        status('attention', `${labels[runtime]} is not checked yet.${lane ? '' : ' Run osuite setup again to approve it.'}`);
+        writePreview(runtime, preview);
+        continue;
+      }
+      if (lane.shared) syncSharedCredential(root, runtime, lane, envPath);
+      else await deliver({ lane, state, envPath: scopeEnv[runtime], root, args, deps, save, terminal: false });
+      save();
+      for (const entry of preview.entries) installProjectFile(root, entry.relativePath, entry.contents, { expectedDigest: entry.before, force: true });
+      const check = args['no-test'] ? { ok: true, skipped: true } : await place.check(runtime, preview.registration);
+      ui.checked(runtime, check);
+      if (check.ok) ready.push({ runtime, host: preview.host });
+    } catch (error) {
+      deps.checkIdentity?.();
+      if (['DEVICE_CONNECT_EXPIRED', 'DEVICE_CONNECT_NOT_FOUND', 'RUNTIME_APPROVAL_FAILED'].includes(error.code)) {
+        state.renew = true;
+        save();
+      }
+      if (args.json) throw error;
+      status('attention', `${labels[runtime]} is not checked yet. ${error.publicOnboardingError ? error.message : 'Run osuite setup again.'}`);
+    }
+  }
+  if (ready.length && !args['no-test']) await runOnboardingTest(args, { ...deps, writeResult: print, computer: true }, { root });
+  if (ready.length) ui.install();
+  for (const { runtime, host } of ready) {
+    applyHostFile(host);
+    state.lanes[runtime].installed = true;
+    save();
+    ui.added(runtime, tilde(host.file), movedBy(runtime));
+    if (host.others) print('     ! This file also has OSuite hooks from another setup. An action can be recorded twice until you remove one of them.');
+  }
+  for (const runtime of place.findOverlap()) {
+    print(`! This project has its own ${labels[runtime]} setup too, so its actions are recorded twice. Remove that one with ${self} uninstall --project-only`);
+  }
+  const complete = ready.length === wanted.length;
+  if (complete && !state.configured) {
+    const progress = await api.request('POST', endpoint, { operation: 'configured' });
+    if (!progress.ok || !progress.body.configured) throw failure('CONFIGURED', 'Studio could not confirm the setup. Run osuite setup again.');
+    state.configured = true;
+    save();
+  }
+  ui.nextComputer(ready.map(item => item.runtime), complete);
+  if (args.json && !complete) {
+    throw Object.assign(failure('CONFIGURATION_PENDING', 'This computer is approved, but not every coding agent is checked yet.'), { next: ['osuite doctor --json'] });
+  }
+  return { status: complete ? 'connected' : 'pending', scope: 'computer', workspace: state.workspace, runtimes: ready.map(item => item.runtime) };
+}
+
+/** `place` installs for every project on this computer instead of the current one. */
+export async function runOnboardingLogin(args, deps, { sample = false, place = null } = {}) {
+  const root = place?.root || process.cwd();
   const envPath = sample ? demoEnv : TERMINAL_ENV_PATH;
   const releases = [];
   try {
@@ -287,14 +378,22 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     if (!baseUrl || new URL(baseUrl).origin !== baseUrl || (sample && !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(baseUrl).hostname))) {
       throw failure('STUDIO_URL', sample ? 'Demo needs a loopback Studio URL.' : 'Use a Studio HTTPS origin or a loopback HTTP origin.');
     }
-    if (state && state.baseUrl !== baseUrl) throw failure('STUDIO_CHANGED', 'This project has a saved setup for a different Studio. Resume with its original URL.');
+    if (state && state.baseUrl !== baseUrl) throw failure('STUDIO_CHANGED', place
+      ? `This computer is connected to ${state.baseUrl}. Run osuite uninstall before connecting it to another Studio.`
+      : 'This project has a saved setup for a different Studio. Resume with its original URL.');
     const save = () => writeCredentialFile(root, statePath(envPath), `${JSON.stringify(state)}\n`);
-    const detected = sample ? {} : detectProjectRuntimes(root);
-    const wanted = state?.wanted || requestedHosts(args, detected, sample);
-    const ui = setupText(print);
-    ui.start(Object.keys(detected).filter(key => detected[key]));
+    const detected = sample ? {} : place?.detected || detectProjectRuntimes(root);
+    const requested = state && !place ? [] : requestedHosts(args, detected, sample);
+    // A coding agent installed after the first run needs an approval of its own.
+    if (place && state?.configured && requested.some(runtime => !state.lanes[runtime])) {
+      state.wanted = hosts.filter(runtime => state.wanted.includes(runtime) || requested.includes(runtime));
+      state.renew = true;
+    }
+    const wanted = state?.wanted || requested;
+    const ui = setupText(print, Boolean(place));
+    ui.start(place ? wanted : Object.keys(detected).filter(key => detected[key]), Boolean(state?.lanes.sdk.envDigest && !state.renew));
     for (const runtime of wanted) releases.push(acquireCredentialLock(root, scopeEnv[runtime]));
-    const command = [sample ? 'demo' : 'login'];
+    const command = [sample ? 'demo' : place ? 'setup' : 'login'];
     if (args.resume && (state?.renew || state?.code !== args.resume)) {
       throw missingSession(scoped(args, ...command));
     }
@@ -328,7 +427,7 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
         lanes[runtime] = { runtime, agentId: host.agent_id, before: null };
       }
       const session = await deps.startDeviceConnect({ baseUrl, runtime: primary, agentId: identity.agent_id, installationId: identity.installation_id,
-        onboarding: true, sample, requests, expectedOrgId: state?.workspace?.id,
+        ...(place ? { projectRoot: root, installScope: 'computer' } : {}), onboarding: true, sample, requests, expectedOrgId: state?.workspace?.id,
         previousKey: primaryEnv ? deps.parseEnvBody(primaryEnv).OSUITE_API_KEY : undefined });
       handoffLink(session, baseUrl);
       if (session.protocol_version !== 2 || session.sample !== sample || !Array.isArray(session.runtime_requests)) {
@@ -392,6 +491,7 @@ export async function runOnboardingLogin(args, deps, { sample = false } = {}) {
     save();
     ui.approved();
     if (sample) status('done', `Connected to ${state.workspace.name} · Sample`);
+    if (place) return await installOnComputer({ place, state, wanted, root, envPath, args, deps, save, ui });
     if (wanted.length) ui.install();
     else ui.saved(inspectCredentialFile(root, envPath).storagePath);
 

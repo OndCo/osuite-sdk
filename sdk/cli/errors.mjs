@@ -1,7 +1,7 @@
 import { errorInfo } from '../errorInfo.mjs';
 
 export const nextSteps = {
-  NOT_CONNECTED: ['Connect this project in Studio.', 'osuite login'],
+  NOT_CONNECTED: ['Connect this computer or this project in Studio.', 'osuite setup', 'osuite login'],
   UNAUTHORIZED: ['Check the credentials with the workspace owner. Stop if access was revoked.', 'osuite help identities'],
   FORBIDDEN: ['Check access with your workspace administrator.', 'osuite status'],
   ADMIN_REQUIRED: ['This command needs a workspace admin key.', 'osuite status'],
@@ -11,6 +11,7 @@ export const nextSteps = {
   WAIT_TIMEOUT: ['Check the saved handoff again after approval.', 'osuite status --json'],
   HUMAN_APPROVER_REQUIRED: ['A person must review this action in Studio.', 'osuite approvals list'],
   POLICY_BLOCKED: ['Review the policy in Studio.', 'osuite policies list'],
+  RULES_FILE_NEEDS_CORRECTION: ['Nothing was sent. Correct the file, then run this command again.', 'osuite policies prompt'],
   NOT_FOUND: ['Check the identifier and Studio URL.', 'osuite status'],
   USAGE: ['Check command usage.', 'osuite help'],
   INTERRUPTED: ['The operation was interrupted.', 'osuite status'],
@@ -47,7 +48,7 @@ export function reportError(error, json) {
     detail.next = [command];
   }
   if (['EACCES', 'EPERM', 'EROFS', 'ENOSPC'].includes(code)) {
-    const step = error.command?.startsWith('connect') || ['login', 'demo'].includes(error.command)
+    const step = error.command?.startsWith('connect') || ['login', 'setup', 'demo'].includes(error.command)
       ? 'save the project connection or its recovery journal'
       : /^(auth|workspace)/.test(error.command) ? 'save the personal session or workspace selection'
         : 'access the requested local file';
@@ -57,7 +58,7 @@ export function reportError(error, json) {
   if (code === 'NETWORK') detail.message = 'Could not reach Studio. Check the address and network connection.';
   if (info.retryable) detail.hint = 'Wait before repeating the read. Check the outcome before repeating a write.';
   if (code === 'NOT_SIGNED_IN' && json) detail.next = ['osuite auth login --json'];
-  if (code === 'NOT_CONNECTED' && json) detail.next = ['osuite login --json'];
+  if (code === 'NOT_CONNECTED' && json) detail.next = ['osuite setup --json', 'osuite login --json'];
   if (group === 'NOT_FOUND' && error.command && !error.next) {
     const area = error.command.split(' ')[0];
     if (['decisions', 'approvals', 'policies', 'agents', 'runtimes', 'confirmations', 'keys'].includes(area)) {

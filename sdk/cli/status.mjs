@@ -1,8 +1,9 @@
 import { findHookInstallations, hookCredentials } from '../projectHooks.js';
 import { inspectCodexTrust } from '../codexTrust.mjs';
+import { machineInstallations } from '../machineSetup.mjs';
 import { OBSERVE_WARNING } from '../runtime/posture.mjs';
 import { disconnected } from './errors.mjs';
-import { posture, runtimeId } from './api.mjs';
+import { http, posture, runtimeId } from './api.mjs';
 
 async function workspace(client) {
   // Device keys from login can read terminal progress. Other deployments
@@ -46,13 +47,23 @@ export async function status({ config, getClient, source, env, version, io, pers
     result.workspace = await workspace(client);
     result.project.identity = 'active';
   }
-  for (const installation of findHookInstallations(root, undefined, { diagnose: true })) {
+  for (const installation of [...findHookInstallations(root, undefined, { diagnose: true }), ...machineInstallations({ env })]) {
     const id = installation.runtime;
     const trust = id === 'codex' ? (await inspectCodexTrust({ projectRoot: root, installation, env })).status : 'unconfirmed';
-    const mode = hookCredentials(root, installation, env).hookMode;
+    const { hookMode, ...own } = hookCredentials(installation.root || root, installation, env);
+    // Each coding agent has its own key and its own setting in Studio.
+    let mode = hookMode, posture_source = 'local';
+    if (client && own.apiKey && own.agentId && own.baseUrl === studio.url.replace(/\/$/, '')) {
+      try {
+        const path = `/api/runtimes/${runtimeId(id)}/posture?${new URLSearchParams({ agent_id: own.agentId })}`;
+        const document = await (await http(own, path)).json();
+        const remote = document.effective_posture?.mode ?? document.posture?.mode;
+        if (remote) { mode = remote; posture_source = 'studio'; }
+      } catch { /* The local setting is shown with its source. */ }
+    }
     runtimes.push({
-      id, hooks: !installation.pretool ? 'missing' : installation.hostEnabled ? 'installed' : 'disabled',
-      posture: mode, posture_source: 'local', host_trust: trust === 'trusted' ? 'confirmed' : trust,
+      id, scope: installation.scope || 'project', hooks: !installation.pretool ? 'missing' : installation.hostEnabled ? 'installed' : 'disabled',
+      posture: mode, posture_source, host_trust: trust === 'trusted' ? 'confirmed' : trust,
     });
   }
   if (client && config.runtimeAdapterId) {
@@ -79,7 +90,7 @@ export async function status({ config, getClient, source, env, version, io, pers
     `Credentials  ${source || 'missing'}`,
     `Agent        ${config.agentId} · ${result.project.identity}`,
     `Workspace    ${result.workspace?.name || result.workspace?.id || 'unknown'}`,
-    ...runtimes.map(r => `${r.id.padEnd(12)} hooks ${r.hooks} · ${r.posture} (${r.posture_source || 'unavailable'}) · host trust ${r.host_trust}`),
+    ...runtimes.map(r => `${r.id.padEnd(12)} hooks ${r.hooks}${r.scope === 'computer' ? ' for every project' : ''} · ${r.posture} (${r.posture_source || 'unavailable'}) · host trust ${r.host_trust}`),
     ...(!runtimes.length ? ['Runtimes     none configured'] : []),
     ...(runtimes.some(r => r.posture === 'observe') ? [OBSERVE_WARNING] : []),
     `Pending approvals  ${result.pending_approvals ?? 'unknown'}`,

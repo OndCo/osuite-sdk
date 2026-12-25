@@ -117,6 +117,16 @@ describe('explicit SDK scoped rollout client negotiation', () => {
     expect(f.state.get('posture').document.rule_rollout).toMatchObject({ enabled: true, version: 2 });
   });
 
+  it('uses the newer verified document that a parallel call saved first', async () => {
+    const f = negotiationFixture();
+    const older = structuredClone(f.document);
+    f.document.issued_at = new Date(f.now + 1000).toISOString();
+    expect(await resolveRemotePosture(config, f)).toMatchObject({ available: true, source: 'remote' });
+    const api = { request: async method => ({ ok: true, status: 200, body: method === 'PUT' ? f.acknowledgement : older }) };
+    expect(await resolveRemotePosture(config, { ...f, api })).toMatchObject({ available: true, blocked: false, source: 'cache' });
+    expect(f.state.get('posture').document.issued_at).toBe(f.document.issued_at);
+  });
+
   it.each(['missing binding', 'unknown expiry', 'wrong current key'])('rejects %s in capability negotiation', async kind => {
     const f = negotiationFixture();
     if (kind === 'missing binding') delete f.acknowledgement.device_binding;

@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { canonicalJson, isObject, isTransientFailure, safeId, sha256, HOOK_RECORDS_CAPABILITY, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
+import { canonicalJson, isObject, isTransientFailure, safeId, sha256, HOOK_RECORDS_CAPABILITY, HOOK_START_CAPABILITY, RULE_ROLLOUT_CAPABILITY } from './protocol.mjs';
 
 export const POSTURE_SCHEMA = 'osuite.runtime_posture.v1';
 const MAX_FRESHNESS_MS = 300000;
@@ -107,6 +107,7 @@ function configurationOnly(document) {
     'schema_version', 'runtime_id', 'org_id', 'credential_id', 'credential_fingerprint',
     'targeting', 'posture', 'revision', 'issued_at', 'valid_until',
     ...(document.rule_rollout ? ['rule_rollout'] : []),
+    ...(document.hook_start ? ['hook_start'] : []),
   ].map(key => [key, document[key]]));
 }
 
@@ -184,11 +185,44 @@ export function invalidatePostureCache(config, store, now = Date.now()) {
   }), config, now);
 }
 
+function savePosture(config, store, document, { id, generation }, now) {
+  // The comparison and replacement share a cross-process lock. A stale
+  // response must not replace a stronger configuration published meanwhile.
+  return cacheEntry(store.update('posture', value => {
+    const latest = cacheEntry(value, config, now), previous = latest?.document;
+    // A request that began before a rejection cannot clear that rejection.
+    const currentFence = readFence(store, config);
+    if (!currentFence.valid || currentFence.id !== id || (latest?.generation || 0) !== generation) return value;
+    return previous && (Date.parse(previous.issued_at) > Date.parse(document.issued_at) || !preservesRolloutFloor(previous, document))
+      ? value : signedCache(document, config, generation, false, id);
+  }), config, now);
+}
+
+// The settings of the last check, for a request in which the server confirms
+// that they still apply before it decides. On their own they allow nothing, so
+// it does not matter that they may be too old for a call without the server.
+function keptPosture(config, { store, now = Date.now() }, local) {
+  const rejectionFence = captureRejectionFence(config, store);
+  const document = readEntry(store, config, now)?.document;
+  if (!rejectionFence.valid || rejectionFence.rejected || document?.hook_start !== HOOK_START_CAPABILITY
+      || document.rule_rollout?.enabled || effectiveMode(local, document.posture.mode).mode === 'observe') return null;
+  return { available: true, blocked: false, source: 'cache', posture: document.posture, remote_mode: document.posture.mode,
+    revision: document.revision, validUntil: document.valid_until, orgId: document.org_id, credentialId: document.credential_id,
+    ruleRollout: document.rule_rollout, bundleHookRecords: true, rejectionFence,
+    // Keep them fresh for a call that cannot reach the server.
+    confirm({ revision, issued_at, valid_until } = {}) {
+      const renewed = { ...document, issued_at, valid_until };
+      if (revision === document.revision && Date.parse(document.valid_until) - now < 30000 && validDocument(renewed, config, now)) {
+        savePosture(config, store, renewed, rejectionFence, now);
+      }
+    } };
+}
+
 // Cache only the verified workspace document. A local floor belongs to this
 // invocation and must be reapplied even when the same key reuses a cache.
 export async function resolveRemotePosture(config, dependencies) {
   const local = config.mode === config.defaultMode ? null : config.mode;
-  const result = await readRemotePosture(config, dependencies, local);
+  const result = (dependencies.kept && keptPosture(config, dependencies, local)) || await readRemotePosture(config, dependencies, local);
   const remote = result.remote_mode ?? (result.source === 'remote' ? result.posture.mode : null);
   const selected = remote ? effectiveMode(local, remote) : effectiveMode(result.posture.mode, null);
   const posture = { ...result.posture, mode: selected.mode };
@@ -249,17 +283,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
       && (!cached || Date.parse(response.body.issued_at) >= Date.parse(cached.issued_at))) {
     const document = configurationOnly(response.body);
     try {
-      // The comparison and replacement share a cross-process lock. A stale
-      // response must not replace a stronger configuration published meanwhile.
-      const saved = store.update('posture', value => {
-        const latest = cacheEntry(value, config, now), previous = latest?.document;
-        // A request that began before a rejection cannot clear that rejection.
-        const currentFence = readFence(store, config);
-        if (!currentFence.valid || currentFence.id !== startedFence.id || (latest?.generation || 0) !== startedGeneration) return value;
-        return previous && (Date.parse(previous.issued_at) > Date.parse(document.issued_at) || !preservesRolloutFloor(previous, document))
-          ? value : signedCache(document, config, startedGeneration, false, startedFence.id);
-      });
-      entry = cacheEntry(saved, config, now); cached = entry?.document;
+      entry = savePosture(config, store, document, rejectionFence, now); cached = entry?.document;
       if (rejectionFenceUnchanged(config, store, rejectionFence) && cached && canonicalJson(cached) === canonicalJson(document)) {
         return { available: true, blocked: false, source: 'remote', posture: document.posture, revision: document.revision,
           ...(response.body.hook_records === HOOK_RECORDS_CAPABILITY ? { bundleHookRecords: true } : {}),
@@ -273,7 +297,9 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   const posture = offlinePosture(localPosture(config), cached?.posture);
   // Rejection is retained across requests; a fresh valid response must clear it.
   const fenced = !rejectionFenceUnchanged(config, store, rejectionFence);
-  if (!rejected && !entry?.rejected && !fenced && !(capable && response.ok) && cached && Date.parse(cached.valid_until) > now
+  // A call that runs in parallel may have saved a newer verified document meanwhile.
+  const superseded = validResponse && cached && Date.parse(cached.issued_at) >= Date.parse(response.body.issued_at);
+  if (!rejected && !entry?.rejected && !fenced && !(capable && response.ok && !superseded) && cached && Date.parse(cached.valid_until) > now
       && validNegotiation(cached, config, now)) {
     if (capable && !matchesAcknowledgement(cached, acknowledged)) return { available: false, blocked: true, source: 'unavailable', posture, revision: cached.revision };
     return { available: true, blocked: false, source: 'cache', posture, remote_mode: cached.posture.mode, revision: cached.revision,

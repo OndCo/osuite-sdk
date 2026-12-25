@@ -39,7 +39,7 @@ export async function runCodexExec(projectRoot, args, env, installation, { stric
     else if (!arg.startsWith('-')) prompt = arg;
   }
   if (strict) env = { ...env, OSUITE_HOOK_MODE: 'strict' };
-  const config = loadRuntimeConfig({ host: 'codex', installDir: path.join(projectRoot, '.codex'), env });
+  const config = loadRuntimeConfig({ host: 'codex', installDir: path.join(installation.root || projectRoot, '.codex'), env, ...(installation.root && { scope: 'user' }) });
   const store = createStateStore(config);
   const api = createApiClient(config);
   if (strict) {

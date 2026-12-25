@@ -3,7 +3,7 @@ import { safeId, sha256 } from '../runtime/protocol.mjs';
 
 export const paymentFields = Object.freeze(['type', 'direction', 'originating_account_id', 'receiving_account_id', 'amount', 'currency']);
 export const paymentStates = Object.freeze({ committed: 'completed', absent: Object.freeze(['failed', 'denied', 'cancelled']) });
-const pending = ['needs_approval', 'approved', 'processing', 'sent', 'held'];
+const pending = ['pending', 'needs_approval', 'approved', 'processing', 'sent', 'held'];
 export const paymentExceptions = Object.freeze(['returned', 'reversed', 'stopped']);
 const identifier = value => safeId(value) && value.length <= 128;
 export const validPaymentRequestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value);
