@@ -30,10 +30,13 @@ export function currencyCode(value) {
 }
 
 export function formatMoney(amount, code) {
-  const digits = scale(code);
+  return formatUnits(amount, scale(code), whole(code));
+}
+
+export function formatUnits(amount, digits, omitFraction = false) {
   const s = String(amount).padStart(digits + 1, '0');
   if (!digits) return s;
-  if (whole(code)) return s.slice(0, -digits);
+  if (omitFraction) return s.slice(0, -digits);
   return s.slice(0, -digits) + '.' + s.slice(-digits);
 }
 
@@ -41,11 +44,15 @@ function invalid(line, column) {
   throw usage('Check line ' + line + ', column ' + column + '.');
 }
 
-function money(value, code, line, column) {
-  if (!/^\d+(\.\d+)?$/.test(value)) invalid(line, column);
+export function minorUnits(value, digits, integersOnly = false) {
+  if (!/^\d+(\.\d+)?$/.test(value)) return null;
   const [units, fraction = ''] = value.split('.');
-  if (fraction.length > scale(code) || (whole(code) && /[1-9]/.test(fraction))) invalid(line, column);
-  const amount = BigInt(units + fraction.padEnd(scale(code), '0'));
+  if (fraction.length > digits || (integersOnly && /[1-9]/.test(fraction))) return null;
+  return BigInt(units + fraction.padEnd(digits, '0'));
+}
+
+function money(value, code, line, column) {
+  const amount = minorUnits(value, scale(code), whole(code));
   if (!amount) invalid(line, column);
   return amount;
 }
@@ -53,7 +60,7 @@ function money(value, code, line, column) {
 const required = ['refund_id', 'amount', 'currency'];
 const fields = [...required, 'payment', 'limit', 'stripe_refund_id'];
 
-function columns(mapping) {
+function columns(mapping, fields) {
   const names = new Map();
   if (mapping !== undefined) for (const pair of mapping.split(',')) {
     const index = pair.indexOf('=');
@@ -82,17 +89,17 @@ function record(values, line) {
 }
 
 // Read one field at a time. Only a newline outside quotes ends a record.
-function* csv(text, names) {
-  let pos = 0, line = 1, header, indexes;
+export function* csvRows(text, fail = invalid) {
+  let pos = 0, line = 1;
   const delimiter = /[",\r\n]/g;
   while (pos < text.length) {
-    const start = line, row = [];
+    const start = line, row = [], blank = /[\r\n]/.test(text[pos]);
     for (;;) {
       const first = pos;
       if (text[pos] === '"') {
         for (;;) {
           pos = text.indexOf('"', pos + 1);
-          if (pos < 0) invalid(start, row.length + 1);
+          if (pos < 0) fail(start, row.length + 1);
           if (text[++pos] !== '"') break;
         }
         const value = text.slice(first + 1, pos - 1).replaceAll('""', '"');
@@ -106,10 +113,17 @@ function* csv(text, names) {
       if (text[pos] !== ',') break;
       pos++;
     }
-    if (pos < text.length && !/[\r\n]/.test(text[pos])) invalid(start, row.length);
+    if (pos < text.length && !/[\r\n]/.test(text[pos])) fail(start, row.length);
     if (text[pos] === '\r') pos++;
     if (text[pos] === '\n') pos++;
     line++;
+    if (!blank) yield { row, line: start };
+  }
+}
+
+function* csv(text, names, { fields, required, record }) {
+  let header, indexes;
+  for (const { row, line: start } of csvRows(text)) {
     if (row.length === 1 && !row[0]) continue;
     if (!header) {
       header = row;
@@ -147,7 +161,7 @@ export function* jsonFields(text) {
   }
 }
 
-function* jsonLines(contents, names) {
+function* jsonLines(contents, names, { fields, record }) {
   const found = new Set();
   let line = 0;
   for (const [text] of contents.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)) {
@@ -171,23 +185,25 @@ function* jsonLines(contents, names) {
   });
 }
 
-export function readInput(file, mapping) {
+const refundSchema = { fields, required, record, bytes: limits.bytes, noun: 'refund' };
+
+export function readInput(file, mapping, schema = refundSchema) {
   const format = extname(file).toLowerCase();
   if (!['.csv', '.jsonl'].includes(format)) throw usage('Choose a .csv or .jsonl file.');
-  const names = columns(mapping);
+  const names = columns(mapping, schema.fields);
   let bytes, text;
   try {
     const stat = statSync(file);
-    if (!stat.isFile() || stat.size > limits.bytes) throw new Error();
+    if (!stat.isFile() || stat.size > schema.bytes) throw new Error();
     bytes = readFileSync(file);
-    if (bytes.length > limits.bytes) throw new Error();
+    if (bytes.length > schema.bytes) throw new Error();
     text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch { throw usage('Choose a readable UTF-8 file of at most 20 MB.'); }
+  } catch { throw usage('Choose a readable UTF-8 file of at most ' + schema.bytes / 1024 / 1024 + ' MB.'); }
   const rows = [];
-  for (const row of (format === '.csv' ? csv : jsonLines)(text, names)) {
-    if (rows.length >= limits.records) throw usage('Use at most 50,000 refund records.');
+  for (const row of (format === '.csv' ? csv : jsonLines)(text, names, schema)) {
+    if (rows.length >= limits.records) throw usage('Use at most 50,000 ' + schema.noun + ' records.');
     rows.push(row);
   }
-  if (!rows.length) throw usage('Include at least one refund record.');
+  if (!rows.length) throw usage('Include at least one ' + schema.noun + ' record.');
   return { rows, input: { file: basename(file), sha256: sha256(bytes), records: rows.length } };
 }

@@ -7,7 +7,7 @@ import { terminalReview } from '../approvalStatus.mjs';
 import { cavaFingerprint } from '../runtime/admission.mjs';
 import { OperationJournal } from './journal.mjs';
 import { createStudioAuthority } from './authority.mjs';
-import { amountBinding, GovernedToolError, canonicalInputSummary, jsonSnapshot, makeInvocation, publicStatus, reject, scopeFor } from './contract.mjs';
+import { amountBinding, compareOrders, GovernedToolError, canonicalInputSummary, jsonSnapshot, makeInvocation, orderCode, orderSnapshot, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
 import { approvedPlan, customMarker, targetAction, verifyTargetReceipt } from './custom-target-receipt.mjs';
 import { buildOwnerClosure, CUSTOM_RECEIPT_SCHEMA, ownerReceiptKey, verifyOwnerClosure, verifyOwnerReceipt, KEYED_READBACK_SCHEMA, OWNER_CLOSURE_RECEIPT_SCHEMA, OWNER_RECEIPT_SCHEMA } from './owner-receipt.mjs';
@@ -67,6 +67,29 @@ function principalDelegationBinding(descriptor) {
       || typeof authorize !== 'function' || types.isProxy(authorize)) reject('INVALID_MAPPING');
   return Object.freeze({ resourceId, objectPath, authorize });
 }
+
+// Three answers about one order. `expected` comes from the application's own
+// record of what the customer asked for, never from the agent.
+function orderBinding(descriptor, { ownerReceipt, recovery }) {
+  if (!descriptor) return undefined;
+  if (!Object.hasOwn(descriptor, 'value') || !descriptor.value || typeof descriptor.value !== 'object'
+      || types.isProxy(descriptor.value) || recovery || ownerReceipt?.target) reject('INVALID_MAPPING');
+  const fields = Object.getOwnPropertyDescriptors(descriptor.value), keys = ['expected', 'sent', 'confirmed'];
+  if (Reflect.ownKeys(fields).length !== keys.length || keys.some(key => !Object.hasOwn(fields[key] || {}, 'value')
+      || typeof fields[key].value !== 'function' || types.isProxy(fields[key].value))) reject('INVALID_MAPPING');
+  return Object.freeze(Object.fromEntries(keys.map(key => [key, fields[key].value])));
+}
+
+// An answer that fails or comes late is no answer.
+async function askOrder(ask, ...input) {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(resolve, 10_000); });
+  try { return orderSnapshot(await Promise.race([Promise.resolve().then(() => ask(...input)), late])); }
+  catch { return {}; }
+  finally { clearTimeout(timer); }
+}
+
+const orderDigest = order => sha256(canonicalJson(order));
 
 function registrySnapshot(bindings, orgId, scope) {
   if (!bindings || types.isProxy(bindings) || typeof bindings !== 'object') reject('INVALID_MAPPING');
@@ -141,8 +164,9 @@ function registrySnapshot(bindings, orgId, scope) {
     const recovery = recoveryAdapter(fields.recovery);
     if (principalDelegation && ((ownerReceipt && ownerReceipt.resource.resource_id !== principalDelegation.resourceId)
         || (recovery && recovery.resourceId !== principalDelegation.resourceId))) reject('INVALID_MAPPING');
+    const order = orderBinding(fields.order, { ownerReceipt, recovery });
     Object.defineProperty(result, name, { value: Object.freeze({ revision: fields.revision.value,
-      describe: fields.describe.value, amount, businessKey, ownerReceipt, documentClaim, delegation, principalDelegation, coverage, recovery }), enumerable: true });
+      describe: fields.describe.value, amount, businessKey, ownerReceipt, documentClaim, delegation, principalDelegation, coverage, recovery, order }), enumerable: true });
   }
   return Object.freeze(result);
 }
@@ -164,7 +188,7 @@ function checkPrior(prior, record) {
 function authorityRecord(record, { context, marker, recovery }) {
   return record && { ...record, recovery, nativeAmount: context.native_amount,
     delegationDigest: context.business_authority_assertion && sha256(canonicalJson(context.business_authority_assertion.claims)),
-    target: marker.target, document: marker.document, revocationEntry: marker.revocation_entry,
+    target: marker.target, document: marker.document, orderDigest: marker.order_digest, revocationEntry: marker.revocation_entry,
     principalTarget: marker.principal_delegation, nativeResource: context.native_resource };
 }
 
@@ -259,6 +283,42 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       record: { ...record, contextDigest: sha256(canonicalJson(boundContext)) } };
   }
 
+  // The note has an ID of its own, so the same operation can still run once the
+  // order is right. The same mistake twice is one note.
+  async function noteRefused({ params, record }, check, orders, signal) {
+    if (bindings[params.name].principalDelegation) return;
+    try {
+      const note = makeInvocation({ config, namespace, bindings, params,
+        operationId: `refused_${sha256(canonicalJson([record.operationId, record.inputDigest, orders]))}` });
+      const marker = { ...note.marker, order_check: orderCode(check) };
+      const context = jsonSnapshot({ ...note.context, input_summary: canonicalInputSummary({ ...note.summary, osuite_native_call: marker }) });
+      await authority.noteRefused({ context, marker, record: note.record, signal });
+    } catch { /* The call is stopped either way. */ }
+  }
+
+  // Compares the call with the order before anybody is asked to approve it. The
+  // digest is signed with the call, so an approval holds for this order only.
+  async function bindOrder(invocation, signal) {
+    const binding = bindings[invocation.params.name].order;
+    if (!binding) return invocation;
+    const { operationId } = invocation.record;
+    const request = Object.freeze({ operationId, params: invocation.params });
+    const read = () => askOrder(binding.expected, request);
+    const [expected, sent] = await Promise.all([read(), askOrder(binding.sent, request)]);
+    const check = compareOrders(expected, sent);
+    if (check.state !== 'match') {
+      await noteRefused(invocation, check, [expected, sent], signal);
+      reject(check.state === 'different' ? 'ORDER_DIFFERENT' : 'ORDER_UNCONFIRMED', status(local(operationId)), { phase: 'request', fields: check.fields });
+    }
+    const digest = orderDigest(expected);
+    const marker = { ...invocation.marker, order_digest: digest };
+    const summary = { ...invocation.summary, osuite_native_call: marker };
+    const context = jsonSnapshot({ ...invocation.context, input_summary: canonicalInputSummary(summary) });
+    return { ...invocation, marker, summary, context, record: { ...invocation.record, contextDigest: sha256(canonicalJson(context)) },
+      order: { again: async () => compareOrders(expected, await read()),
+        confirm: async result => compareOrders(expected, await askOrder(binding.confirmed, result, request)) } };
+  }
+
   async function bindInvocation(invocation) {
     const bound = await bindDelegation(invocation);
     const { record } = bound;
@@ -351,7 +411,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
     const local = operationId => authorityRecord(journal.get(scope, operationId), invocation);
     if (aborted()) reject('ABORTED');
     const started = performance.now(), deadline = started + waitMs, owner = randomUUID();
-    let record = journal.prepare(invocation.record);
+    let record = journal.prepare(invocation.record), waited = false;
     const waiting = () => reject('AWAITING_APPROVAL', { ...status(local(operationId)), elapsedMs: Math.round(performance.now() - started) });
     while (true) {
       record = local(operationId); stopForState(record);
@@ -377,6 +437,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         }
         if (action.status === 'pending_approval') {
           if (performance.now() >= deadline) waiting();
+          waited = true;
           try { await delay(Math.min(200, deadline - performance.now()), undefined, { signal }); }
           catch { reject('ABORTED', status(record)); }
           continue;
@@ -384,13 +445,20 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         if (action.status !== 'running' || action.timestamp_end != null || action.approval_redeemed_at != null
             || !action.approved_by || !action.approved_at) reject('OUTCOME_UNKNOWN', status(record));
       }
+      // The customer may have changed the order while somebody was deciding.
+      if (waited && invocation.order) {
+        const again = await invocation.order.again();
+        if (again.state === 'different') reject('CONFLICT', status(record), { field: 'order' });
+        if (again.state !== 'match') reject('ORDER_UNCONFIRMED', status(record), { phase: 'request', fields: again.fields });
+      }
       let admitted;
       try { admitted = await authority.admit(invocation, journal, owner, settings); }
       catch (error) {
         if (error instanceof GovernedToolError) throw new GovernedToolError(error.code, status(local(operationId)), error.details);
         reject('OUTCOME_UNKNOWN', status(local(operationId)));
       }
-      if (!admitted) { if (performance.now() >= deadline) waiting(); continue; }
+      // Somebody has to decide, however soon they do.
+      if (!admitted) { waited = true; if (performance.now() >= deadline) waiting(); continue; }
       const args = [invocation.params];
       if (resource?.receipt_schema) {
         const actionId = admitted.confirmedActionId ?? admitted.response.action.action_id;
@@ -429,7 +497,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         catch { /* The committed dispatch fence still forbids replay if cleanup cannot write. */ }
         reject(aborted() ? 'ABORTED' : 'OUTCOME_UNKNOWN', status(local(operationId)));
       }
-      let result, resultDigest = null, state = 'completed', thrown = false;
+      let result, resultDigest = null, state = 'completed', thrown = false, failed = false;
       try { result = await execute(...args); }
       catch { thrown = true; state = 'uncertain'; }
       if (!thrown) {
@@ -437,20 +505,28 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           if (types.isProxy(result)) state = 'uncertain';
           else {
             const errorFlag = Object.getOwnPropertyDescriptor(result, 'isError');
-            if (errorFlag && (!Object.hasOwn(errorFlag, 'value') || errorFlag.value !== false)) state = 'uncertain';
+            if (errorFlag && (!Object.hasOwn(errorFlag, 'value') || ![false, undefined].includes(errorFlag.value))) state = 'uncertain';
+            failed = errorFlag?.value === true;
           }
         }
         try {
           const value = jsonSnapshot(result);
           resultDigest = sha256(canonicalJson(value));
-          if (value?.isError === true) state = 'uncertain';
+          if (value?.isError === true) { state = 'uncertain'; failed = true; }
         } catch { if (recovery || target) state = 'uncertain'; /* Recovery cannot claim success from opaque output. */ }
       }
       // Some targets require a separate read even after a clean return.
       if (customTarget || (target && targetConnectors[target.connector].requireReadback)) state = 'uncertain';
-      if (!journal.settle(scope, operationId, owner, 'dispatching', state, { resultDigest, reportState: 'uncertain' })) reject('OUTCOME_UNKNOWN', status(local(operationId)));
+      let order = null;
+      if (invocation.order) {
+        // A tool that says it failed proves nothing about the order, and the caller
+        // sees that. Any other answer is compared, whatever its form.
+        order = thrown || failed ? { state: 'unknown', fields: [] } : await invocation.order.confirm(result);
+        if (order.state !== 'match') state = 'uncertain';
+      }
+      if (!journal.settle(scope, operationId, owner, 'dispatching', state, { resultDigest, reportState: 'uncertain', ...(order ? { errorCode: orderCode(order) } : {}) })) reject('OUTCOME_UNKNOWN', status(local(operationId)));
       let confirmed = false;
-      try { confirmed = await authority.report(local(operationId), state, resultDigest); } catch { /* Keep the observed native outcome. */ }
+      try { confirmed = await authority.report(local(operationId), state, resultDigest, order); } catch { /* Keep the observed native outcome. */ }
       try { if (confirmed) journal.settle(scope, operationId, owner, state, state, { reportState: 'confirmed' }); }
       catch { /* Reporting bookkeeping cannot hide a durably observed native return. */ }
       const unknown = thrown || ((recovery || target) && state !== 'completed');
@@ -462,6 +538,8 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           reject('OUTCOME_UNKNOWN', status(local(operationId)), { document: confirmation });
         }
       } else if (unknown) reject('OUTCOME_UNKNOWN', status(local(operationId)));
+      if (order?.state === 'different') reject('ORDER_DIFFERENT', status(local(operationId)), { phase: 'result', fields: order.fields });
+      if (order?.fields.length) reject('ORDER_UNCONFIRMED', status(local(operationId)), { phase: 'result', fields: order.fields });
       return result;
     }
   }
@@ -540,7 +618,9 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           const document = await documentResult(invocation, false, settings.signal);
           if (document.state !== 'open') reject('DOCUMENT_CLAIMED', status(prior), { document });
         }
-        return perform(await bindInvocation(invocation), execute, settings);
+        const { order } = bindings[invocation.params.name], prior = order && local(operationId);
+        if (prior) { checkPrior(prior, invocation.record); stopForState(prior); }
+        return perform(await bindInvocation(await bindOrder(invocation, settings.signal)), execute, settings);
       });
     },
     async recover(operationId, params, options = {}) {

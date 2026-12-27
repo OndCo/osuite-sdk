@@ -2,7 +2,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
 import { signNativeRuntimeCall } from './native-evidence.mjs';
-import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/guard-timeout.mjs';
+import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/common.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
 import { createStateStore } from '../runtime/state.mjs';
 import { admitAction, actionAdmission, cavaFingerprint } from '../runtime/admission.mjs';
@@ -94,6 +94,25 @@ export function createStudioAuthority(config, journalPath) {
     return { available: true, body: response.body, action: response.body.action || response.body };
   }
 
+  const startSession = (api, effective, record, options) => api.request('POST', '/api/runtime-sessions', {
+    runtime_session_id: record.sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
+    runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper', client_name: 'osuite/governed-tools',
+    governance_posture: effective.mode, metadata: effective.modeEvidence, signature_mode: 'required', status: 'active',
+  }, options);
+
+  // Studio keeps a closed action for a call that the SDK stopped by itself. This
+  // releases nothing, and the call stays stopped if Studio can't be reached.
+  async function noteRefused({ context, marker, record, signal: caller }) {
+    const timeout = AbortSignal.timeout(receiptWindow.timeoutMs), signal = caller ? AbortSignal.any([timeout, caller]) : timeout;
+    const { api, effective } = await current(() => signal.aborted);
+    const options = { ...receiptWindow, signal };
+    const session = await startSession(api, effective, record, options);
+    if (!session.ok) return;
+    await api.request('POST', '/api/guard', { ...context, native_guard_replay: 'v1',
+      native_runtime_evidence: signNativeRuntimeCall(effective, { ...record, operationDigest: sha256(record.operationId),
+        document: marker.document, revocationEntry: marker.revocation_entry }) }, options);
+  }
+
   async function admit(invocation, journal, owner, { aborted, signal, requireActionReadback }) {
     const record = { ...journal.get(invocation.record.scope, invocation.record.operationId),
       nativeAmount: invocation.context.native_amount,
@@ -108,11 +127,7 @@ export function createStudioAuthority(config, journalPath) {
     const { api, effective } = await current(aborted);
     if (aborted()) reject('ABORTED');
     const runtimeEvidence = signNativeRuntimeCall(effective, { ...record, operationDigest: sha256(record.operationId) });
-    const session = await api.request('POST', '/api/runtime-sessions', {
-      runtime_session_id: record.sessionId, agent_id: config.agentId, runtime_adapter_id: config.runtimeId,
-      runtime_family: 'sdk_tool_runtime', adapter_mode: 'sdk_wrapper', client_name: 'osuite/governed-tools',
-      governance_posture: effective.mode, metadata: effective.modeEvidence, signature_mode: 'required', status: 'active',
-    });
+    const session = await startSession(api, effective, record);
     const actualSession = session.body?.session || session.body?.runtime_session;
     if (!session.ok || actualSession?.runtime_session_id !== record.sessionId
         || actualSession?.org_id !== config.orgId || actualSession?.agent_id !== config.agentId
@@ -246,13 +261,14 @@ export function createStudioAuthority(config, journalPath) {
     }
   }
 
-  async function report(record, state, resultDigest) {
+  async function report(record, state, resultDigest, order = null) {
     const response = await baseApi.request('PATCH', `/api/actions/${encodeURIComponent(record.actionId)}`, {
       status: state === 'completed' ? 'completed' : 'failed',
       timestamp_end: new Date().toISOString(),
       output_summary: JSON.stringify({ schema_version: 'osuite.native_tool_observation.v1',
         observation: state === 'completed' ? 'native_return' : 'outcome_unknown',
         result_digest: resultDigest, result_retained: false, independent_resource_verification: false,
+        ...(order ? { order_check: order } : {}),
         ...(record.recovery ? { recovery: record.recovery, recovery_evidence_digest: record.errorCode?.slice('recovery_'.length) ?? null } : {}) }),
       ...(state === 'uncertain' ? { error_message: 'Native call outcome is uncertain; no automatic resend.' } : {}),
     }, receiptWindow);
@@ -299,5 +315,5 @@ export function createStudioAuthority(config, journalPath) {
     return response.body;
   }
 
-  return { admit, read, report, closeOwnerOutcome, reportVerification, documentRequest, checkReview };
+  return { admit, read, report, noteRefused, closeOwnerOutcome, reportVerification, documentRequest, checkReview };
 }

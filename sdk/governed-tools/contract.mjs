@@ -3,7 +3,7 @@ import { exactFields } from './dsse.mjs';
 import { types } from 'node:util';
 import { INPUT_SUMMARY_LIMIT, reservedSummaryField } from '../action-contract.cjs';
 import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
-import { NATIVE_AMOUNT_SCHEMA, agreesWithUsdAmount, displaysAmount, nativeAmountIssue, previewArguments, usdMinorToMajor, validNativePath, validUsdMapping } from './amount.mjs';
+import { NATIVE_AMOUNT_SCHEMA, agreesWithAmount, displaysAmount, minorToMajor, nativeAmountIssue, previewArguments, validAmountMapping, validNativePath } from './amount.mjs';
 import { isPrincipalDelegationCode } from './principal-delegation.mjs';
 import { validDocument } from './document-claim.mjs';
 
@@ -37,6 +37,17 @@ function unknownOutcomeMessage(phase) {
 }
 
 function recoveryGuidance(code, state, details) {
+  if (code === 'ORDER_DIFFERENT' || code === 'ORDER_UNCONFIRMED' || (code === 'CONFLICT' && details?.field === 'order')) {
+    const sent = details?.phase === 'result', named = details?.fields?.length ? ` (${details.fields.join(', ')})` : '';
+    if (sent) return Object.freeze({ nextStep: 'reconcile_without_resend', preserveOperationId: true,
+      message: code === 'ORDER_DIFFERENT'
+        ? `The call was sent, and the recorded order differs from what was asked for${named}. Do not send it again. Correct the order with the merchant.`
+        : `The call was sent, and nothing shows what was ordered${named}. Do not treat it as done and do not send it again. Ask the merchant for the order.` });
+    return Object.freeze({ nextStep: 'stop', preserveOperationId: code !== 'CONFLICT',
+      message: code === 'CONFLICT' ? 'What was asked for has changed since this call was reviewed. Nothing was sent. Start a new operation for the new order.'
+        : code === 'ORDER_DIFFERENT' ? `This call would not place the order that was asked for${named}. Nothing was sent.`
+          : `The call cannot be compared with the order that was asked for${named}. Nothing was sent.` });
+  }
   if (code === 'CONFLICT' && details?.field === 'contextDigest') {
     return Object.freeze({ nextStep: 'reconcile_without_resend', preserveOperationId: true,
       message: 'Keep the operation ID and journal. Reconcile the original action without resending. If the original context cannot be verified, obtain fresh approval before any new execution.' });
@@ -233,6 +244,47 @@ function readOwnPath(input, path) {
   return path.reduce((object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined, input);
 }
 
+// An order as the customer placed it, as a call would place it, or as the
+// merchant recorded it. Missing parts stay missing, so they can never agree.
+export function orderSnapshot(value) {
+  if (!value || typeof value !== 'object') return {};
+  const text = field => typeof field === 'string' && field.trim() && field.length <= 200 && wellFormed(field) ? field : undefined;
+  const { payee, currency, total_minor: total, lines } = value;
+  const items = new Map();
+  let whole = Array.isArray(lines) && lines.length > 0 && lines.length <= 200;
+  for (const line of whole ? lines : []) {
+    const item = text(line?.item), quantity = line?.quantity;
+    const sum = Number.isSafeInteger(quantity) && quantity > 0 ? (items.get(item) ?? 0) + quantity : NaN;
+    if (!item || !Number.isSafeInteger(sum)) { whole = false; break; }
+    items.set(item, sum);
+  }
+  return {
+    ...(text(payee) ? { payee } : {}),
+    ...(typeof currency === 'string' && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
+    ...(Number.isSafeInteger(total) && total >= 0 ? { total_minor: total } : {}),
+    ...(whole ? { lines: [...items].map(([item, quantity]) => ({ item, quantity })).sort((a, b) => (a.item < b.item ? -1 : 1)) } : {}),
+  };
+}
+
+export const orderFields = Object.freeze(['payee', 'currency', 'total_minor', 'lines']);
+
+/** A single difference decides. Without one, every part has to be there. */
+export function compareOrders(expected, actual) {
+  const has = (order, field) => Object.hasOwn(order, field);
+  const different = orderFields.filter(field => has(expected, field) && has(actual, field)
+    && canonicalJson(expected[field]) !== canonicalJson(actual[field]));
+  if (different.length) return Object.freeze({ state: 'different', fields: Object.freeze(different) });
+  const missing = orderFields.filter(field => !has(expected, field) || !has(actual, field));
+  return Object.freeze({ state: missing.length ? 'unknown' : 'match', fields: Object.freeze(missing) });
+}
+
+// The journal keeps the answer in one short identifier.
+export const orderCode = ({ state, fields }) => ['order', state, ...fields].join('.');
+export function orderCheck(code) {
+  const [kind, state, ...fields] = typeof code === 'string' ? code.split('.') : [];
+  return kind === 'order' ? Object.freeze({ state, fields: Object.freeze(fields) }) : null;
+}
+
 export function amountBinding(fields) {
   let amount;
   if (fields.amount) {
@@ -249,16 +301,15 @@ export function amountBinding(fields) {
 
 function nativeAmount(binding, native, description, inputDigest) {
   if (binding.amount === undefined) return {};
-  if (!validUsdMapping(binding.amount)) return { issue: 'NATIVE_AMOUNT_UNSUPPORTED' };
-  const { path } = binding.amount;
+  if (!validAmountMapping(binding.amount)) return { issue: 'NATIVE_AMOUNT_UNSUPPORTED' };
+  const { path, currency } = binding.amount;
   const owner = readOwnPath(native.arguments, path.slice(0, -1));
   const value = readOwnPath(owner, path.slice(-1));
   // A binding may also describe non-financial variants. A monetary policy
   // independently requires evidence before any of those variants can execute.
   if (value == null) return {};
-  if (value !== 0 && usdMinorToMajor(value) === null) return { issue: 'NATIVE_AMOUNT_INVALID' };
-  if (!agreesWithUsdAmount(owner, value) || !agreesWithUsdAmount(native.arguments, value)
-      || !agreesWithUsdAmount(description.input_summary, value)) return { issue: 'NATIVE_AMOUNT_CONFLICT' };
+  if (value !== 0 && minorToMajor(value, currency) === null) return { issue: 'NATIVE_AMOUNT_INVALID' };
+  if ([owner, native.arguments, description.input_summary].some(source => !agreesWithAmount(source, value, currency))) return { issue: 'NATIVE_AMOUNT_CONFLICT' };
   if (value === 0) return {};
   const amount = { schema_version: NATIVE_AMOUNT_SCHEMA, mapping: binding.amount, value,
     tool_name: native.name, binding_revision: binding.revision, input_digest: inputDigest };
@@ -292,7 +343,7 @@ export function previewAmountMapping(registry, input) {
     if (!id(key) || !value || typeof value !== 'object' || types.isProxy(value)) reject('INVALID_MAPPING');
     const fields = Object.getOwnPropertyDescriptors(value);
     const binding = { ...amountBinding(fields), revision: fields.revision?.value, describe: fields.describe?.value };
-    const mapped = validUsdMapping(binding.amount);
+    const mapped = validAmountMapping(binding.amount);
     const args = Object.hasOwn(sample, 'arguments') ? sample.arguments : previewArguments(binding.amount, request);
     const native = checkedParams({ name: key, arguments: args });
     let description = {};
@@ -404,6 +455,7 @@ function matchesStoredSummary(value, record) {
   return marker?.schema_version === CALL_SCHEMA && marker.operation_digest === sha256(record.operationId)
     && marker.input_digest === record.inputDigest && marker.binding_digest === record.bindingDigest
     && (!record.target || canonicalJson(marker.target) === canonicalJson(record.target))
+    && (!record.orderDigest || marker.order_digest === record.orderDigest)
     && (!record.document || canonicalJson(marker.document) === canonicalJson(record.document))
     && (!record.revocationEntry || canonicalJson(marker.revocation_entry) === canonicalJson(record.revocationEntry))
     && (!record.principalTarget || canonicalJson(marker.principal_delegation) === canonicalJson(record.principalTarget))
@@ -435,8 +487,9 @@ export function matchesStoredAction(payload, record, config) {
 
 export function publicStatus(record, baseUrl, failureCode = null) {
   if (!record) return null;
+  const order = orderCheck(record.errorCode);
   return Object.freeze({ operationId: record.operationId, actionId: record.actionId, state: record.state,
-    resultDigest: record.resultDigest || null, reportState: record.reportState,
+    resultDigest: record.resultDigest || null, reportState: record.reportState, ...(order ? { order } : {}),
     reviewUrl: `${baseUrl}/approvals?action=${encodeURIComponent(record.actionId)}`,
     replayUrl: `${baseUrl}/replay/${encodeURIComponent(record.actionId)}`,
     admissionPath: ADMISSION_PATH, coverage: COVERAGE, retryAutomatically: false,

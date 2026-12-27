@@ -918,7 +918,7 @@ journalTest('database, WAL, SHM and rollback-journal links are rejected even whe
 
 for (const suffix of ['-wal', '-shm', '-journal']) {
   for (const replacement of ['absent', 'private-file']) {
-    for (const retiredReads of [1, 2, 7]) {
+    for (const retiredReads of [1, 2, 7, 40]) {
       journalTest(`startup accepts ${suffix} (${retiredReads} retired, then ${replacement})`, t => {
         const f = storage(t), retired = retiredSidecarStat(f, suffix), target = f.path + suffix;
         if (replacement === 'private-file') writeFileSync(target, '', { mode: 0o600 });
@@ -954,6 +954,7 @@ journalTest('a sidecar recheck still rejects unsafe replacement paths', t => {
       if (kind === 'public-file' || kind === 'unlinked-public-file') chmodSync(target, 0o644);
     }
     let reads = 0;
+    const started = performance.now();
     withLstat(t, (original, file, ...args) => {
       if (file === target) {
         if (reads++ === 0 || kind === 'still-unlinked') return retired;
@@ -964,7 +965,9 @@ journalTest('a sidecar recheck still rejects unsafe replacement paths', t => {
       }
       return original(file, ...args);
     }, () => rejectsCode(() => f.open(), 'JOURNAL_PERMISSIONS'));
-    assert.equal(reads, kind === 'still-unlinked' ? 8 : 2, kind);
+    // One that never goes away is refused too, after a limited time.
+    if (kind === 'still-unlinked') assert.ok(reads > 8 && performance.now() - started >= 500, `${reads} reads`);
+    else assert.equal(reads, 2, kind);
     assert.equal(readFileSync(other, 'utf8'), 'must-not-change');
   }
 });

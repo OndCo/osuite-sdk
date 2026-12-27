@@ -180,7 +180,8 @@ export async function personalClient(opts) {
         const error = await failure(res, body);
         if (error.code === 'HUMAN_CONFIRMATION_REQUIRED') {
           const { confirmation_id, confirm_url, expires_in, summary } = body;
-          error.confirmation = { confirmation_id, confirm_url, expires_in, summary };
+          const ignored_fields = url.pathname === '/api/policies' ? body.ignored_fields : undefined;
+          error.confirmation = { confirmation_id, confirm_url, expires_in, summary, ignored_fields };
         }
         throw error;
       }

@@ -4,7 +4,7 @@ import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { actionAdmission, admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { loadRuntimeConfig } from './config.mjs';
-import { buildActionContext, summarizeToolInput } from './context.mjs';
+import { buildActionContext, hiddenPaymentCodes, summarizeToolInput, withPaymentCodes } from './context.mjs';
 import { emitRuntimeEvent, openSession } from './hook.mjs';
 import { recordOutcome } from './outcome.mjs';
 import { canonicalJson, createApiClient, isObject, sha256, validatedBaseUrl } from './protocol.mjs';
@@ -45,7 +45,7 @@ function proposal(config, target, params, receipt, definition) {
   // An MCP server can name a tool Bash or Edit without implementing a host hook.
   const context = buildActionContext({ session_id: receipt.runtime_session_id, tool_use_id: receipt.tool_use_id,
     tool_name: ('MCP:' + name).slice(0, 128), tool_input: { arguments: input } }, config);
-  const summary = value => canonicalJson({ tool_call: { name, input: value }, runtime_adapter_id: config.runtimeId });
+  const summary = (value, codes) => canonicalJson({ tool_call: { name, input: value }, ...codes, runtime_adapter_id: config.runtimeId });
   let input_summary = summary(input);
   if (input_summary.length > 4000) {
     const compact = summarizeToolInput(input);
@@ -53,7 +53,7 @@ function proposal(config, target, params, receipt, definition) {
     for (const key of Object.keys(input)) {
       if (/^(sql|query|statement|command|sql_query|sqlQuery|method)$/i.test(key)) compact[key] = input[key];
     }
-    input_summary = summary(compact);
+    input_summary = withPaymentCodes(hiddenPaymentCodes(input, name), codes => summary(compact, codes));
     if (input_summary.length > 4000) throw new Error('Review summary exceeds Studio limit');
   }
   return { ...context, ...receipt, declared_goal: `Run ${name}`, systems_touched: [target, name], input_summary,

@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -221,4 +222,21 @@ it.each(['observe', 'enforce', 'strict'])('does not authorize revoked identities
   const response = await bridge.callTool('osuite_preflight_action', args);
   expect(response.structuredContent).toMatchObject({ decision, code, authorized: false, effect_executed: false });
   expect(requests.some(entry => entry.endpoint.startsWith('/api/actions'))).toBe(false);
+});
+
+it('rechecks package scripts at MCP release after registration', async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'mcp-script-'));
+  const save = text => writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { build: text } }));
+  try {
+    for (const change of [false, true]) {
+      save('echo original');
+      const { bridge } = await server({ onRequest: ({ endpoint }) => {
+        if (change && endpoint === '/api/actions') save('echo changed');
+      } });
+      const result = await bridge.callTool('osuite_preflight_action', {
+        ...args, tool_input: { command: `npm --prefix "${cwd}" run build` },
+      });
+      expect(result.structuredContent.authorized).toBe(!change);
+    }
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

@@ -296,7 +296,7 @@ export async function collectMcpDestination(data, config, { env = process.env, m
   const base = { schema_version: schema, server_name: validServerName(name) ? name : null,
     transport: 'unknown', source: 'unknown', pin_strength: 'none', observed_at: new Date().toISOString() };
   if (!base.server_name) return { ...base, ...ambiguous };
-  const failure = { ...base, evidence_state: 'unreadable' };
+  const unread = () => { config.service?.unread(); return { ...base, evidence_state: 'unreadable' }; };
   const check = () => requireConfig(performance.now() < deadline);
   async function collect() {
     const home = env.HOME || homedir(), cwd = path.resolve(data.cwd || process.cwd());
@@ -314,8 +314,8 @@ export async function collectMcpDestination(data, config, { env = process.env, m
   let timer;
   try {
     return await Promise.race([collect(), new Promise(resolve => {
-      timer = setTimeout(() => resolve(failure), Math.max(0, deadline - performance.now()));
+      timer = setTimeout(() => resolve(unread()), Math.max(0, deadline - performance.now()));
     })]);
-  } catch (error) { return error === ambiguous ? { ...base, ...ambiguous } : failure; }
+  } catch (error) { return error === ambiguous ? { ...base, ...ambiguous } : unread(); }
   finally { clearTimeout(timer); }
 }

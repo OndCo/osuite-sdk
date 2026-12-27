@@ -15,7 +15,7 @@ export const globals = [
   bool('quiet', 'Suppress progress messages.', 'q'),
   bool('debug', 'Show command and response diagnostics without credentials.'),
 ];
-const refundGlobals = globals.filter(flag => !['workspace', 'base-url', 'no-browser'].includes(flag.name))
+const checkGlobals = globals.filter(flag => !['workspace', 'base-url', 'no-browser'].includes(flag.name))
   .map(flag => flag.name === 'json' ? bool('json', 'Print one JSON report.') : flag);
 const force = bool('force', 'Replace eligible project files, preserving explicit hook disablement.');
 const dryRun = bool('dry-run', 'Preview changes without applying them.');
@@ -75,6 +75,22 @@ const flags = {
   'confirmations wait': [wait, noWait],
   'auth login': [wait, noWait, resume, timeout],
   'approvals list': [...page, full], 'approvals show': [full],
+  'records check': [
+    value('calls', 'Read tool calls or MCP requests from a local JSONL file.'),
+    value('effects', 'Read the target system export from a local CSV or JSONL file.'),
+    option('key', 'repeat', 'Supply one to eight trusted Ed25519 public keys as 64 hex digits or a hex or PEM file.', []),
+    value('tool', 'Compare only calls to this tool. All receipts are checked.'),
+    value('match', 'Map arguments to columns, for example order.id=Order,amount=Total. The first pair identifies the action.'),
+    value('time', 'Compare the ISO 8601 timestamps in this column. Each must include a time zone.'),
+    number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
+    value('output', 'Save all findings in a new private JSON file.', null, 'o'),
+  ],
+  'payments check': [
+    option('statement', 'repeat', 'Read a local camt.053 XML file. Supply one to 31 statements.', []),
+    value('columns', 'Map fields to file headers, for example payment_id=Reference,amount=Total.'),
+    number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
+    value('output', 'Save all findings in a new private JSON file.', null, 'o'),
+  ],
   'refunds check': [
     value('from', 'Choose the first UTC date or a timestamp with a time zone. This is required.'),
     value('to', 'Include this entire UTC date or stop at a timestamp with a time zone. The default is now.'),
@@ -157,6 +173,8 @@ const examples = {
   'mcp-proxy': 'mcp-proxy -- npx -y some-mcp-server --flag',
   'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
   'receipts verify': 'receipts verify receipt.json --trust trust.json', 'receipts emit': 'receipts emit --out samples --synthetic refund',
+  'records check': 'records check records.json --calls calls.jsonl --effects ledger.csv --key issuer.pem --tool pay --match order.id=Order,amount=Total',
+  'payments check': 'payments check payments.csv --statement statement.xml -o report.json --json',
   'refunds check': 'refunds check refunds.csv --from 2026-01-01 --to 2026-01-31 -o report.json --json',
   'receipts sample': 'receipts sample --out samples', 'external configure': 'external configure --dry-run',
 };
@@ -165,7 +183,7 @@ const examples = {
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
   'Get started': 'setup login connect status doctor test uninstall',
-  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds',
+  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds payments records',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp mcp-proxy try explain demo completion help version',
@@ -206,7 +224,7 @@ function add(path, summary, usage = '', aliases = []) {
     'confirmations show': 'id', 'confirmations wait': 'id', 'confirmations cancel': 'id',
     'policies export-preapprovals revoke': 'id', 'policies edit': 'id', 'policies delete': 'id',
     'runtimes posture set': 'runtime mode',
-    'refunds check': 'file', 'ids check': 'id', 'decisions explain': 'actionId',
+    'refunds check': 'file', 'payments check': 'file', 'records check': 'records', 'ids check': 'id', 'decisions explain': 'actionId',
     'decisions show': 'id', 'decisions trace': 'id', 'approvals show': 'actionId', 'approvals approve': 'actionId',
     'approvals deny': 'actionId', 'receipts get': 'actionId', 'policies show': 'id', 'policies propose': 'file', 'agents show': 'id',
     'runtimes show': 'runtime', 'runtimes posture get': 'runtime', api: 'path', 'codex exec': 'prompt', explain: 'command',
@@ -214,7 +232,7 @@ function add(path, summary, usage = '', aliases = []) {
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   const person = confirmable.has(path) || ['login', 'setup', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
   registry.push({ path, aliases, summary, ...(person && { person }), ...(fields[path] && { fields: fields[path].split(' ') }), ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...(handler === 'refunds' ? refundGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    flags: [...(['refunds', 'payments', 'records'].includes(handler) ? checkGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -312,6 +330,12 @@ add('adapter deploy', 'Validate a mapping and show registration instructions.', 
 add('refunds', 'Compare local refund records with Stripe.', '<command>');
 add('refunds check', 'Compare a local CSV or JSONL file with Stripe without signing in to OSuite.',
   'FILE --from DATE [--to DATE] [--id-field NAME] [--columns MAP] [--limit N] [-o FILE] [--json]');
+add('payments', 'Compare recorded payments with local bank statements.', '<command>');
+add('payments check', 'Compare a local CSV or JSONL file with camt.053 statements offline.',
+  'FILE --statement STATEMENT [--columns MAP] [--limit N] [-o FILE] [--json]');
+add('records', 'Compare signed tool decisions with a target system export offline.', '<command>');
+add('records check', 'Check Agent Governance Toolkit receipts against tool calls and a target system export offline.',
+  'RECORDS --calls CALLS --effects EFFECTS --key KEY --tool NAME --match MAP [--time COLUMN] [--limit N] [-o FILE] [--json]');
 add('receipts', 'Get receipts online or issue and verify offline.', '<command>', ['receipt']);
 add('receipts get', 'Downloading counts against the workspace receipt quota. Verify basic receipts with --file and a trusted --digest.', '<actionId> [-o FILE]', ['receipt get']);
 add('receipts emit', 'Issue a receipt from synthetic or signed claims.', '--out DIR (--synthetic refund | --input FILE --signing-keys FILE)', ['receipt emit']);
@@ -386,6 +410,14 @@ export function helpText(entry, version) {
     if (entry.auth !== 'none') {
       lines.push('', 'Identity  ' + entry.auth + (entry.offlineFlag ? ' (none with --' + entry.offlineFlag + ')' : ''));
     }
+    if (entry.handler === 'records') lines.push('',
+      'Supply the JSON array from the Agent Governance Toolkit mcp-receipt-governed ReceiptStore.export() in issue order.',
+      'Obtain issuer keys independently. No account or network connection is needed.',
+      'The command exits with 0 for a match, 1 for differences and 2 for invalid input.');
+    if (entry.handler === 'payments') lines.push('',
+      'Include payment_id, amount, currency and account. You can also include reference and date (YYYY-MM-DD).',
+      'Use --statement once per camt.053 XML file. No credentials or network connection are needed.',
+      'The command exits with 0 for a match, 1 for differences and 2 for invalid input.');
     if (entry.handler === 'refunds') lines.push('',
       'In the Stripe Dashboard, create a restricted key with read access only to Charges (charge_read).',
       'Set STRIPE_REFUND_READ_KEY to that rk_test_ or rk_live_ key.',

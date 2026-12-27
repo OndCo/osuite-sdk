@@ -223,12 +223,16 @@ interpreting the summary.
 | Review open or quorum incomplete | Wait for the same review. |
 | Approved and `released: false` | Approval alone gives no evidence of dispatch. |
 
-### Bind a USD amount
+### Bind an amount
 
 For a USD tool that takes integer cents, configure the binding with
 `amount: { currency: 'USD', unit: 'minor', path: ['amount_cents'] }`. `path`
 selects a field in the original JSON arguments and can include nested keys.
-The wrapper signs the integer cents, field path, mapping revision and native
+For another currency, name it instead of `USD`, for example `BRL` or `EUR`. The
+value is then the smallest unit of that currency. For `JPY` and `KRW` that is the
+whole amount. An amount rule compares only amounts in its own currency. A Studio
+that does not know the currency refuses the call.
+The wrapper signs the integer value, field path, mapping revision and native
 input digest in both governance requests. Studio uses this evidence for
 `amount_usd` threshold policies. `input_summary` can display the amount. If it
 also specifies `amount_cents`, `amount_usd` or `currency`, the values must agree
@@ -292,6 +296,73 @@ workspace. `--signed` models signed evidence. An applicable native amount
 rule can reject a display-only amount even with `on_missing: "allow"`.
 Scope the monetary rule to the real financial effect and give the record
 tool its own accurate policy scope. Never invent an amount to pass a check.
+
+### Check what was ordered
+
+An approval shows that a person agreed to a call. It does not show that the call
+buys what the customer asked for, or that the merchant recorded the right item. A
+payment can be correct to the cent and still be for the wrong product. Add
+`order` to a binding and the wrapper compares the order before the call is sent
+and again after the tool returns.
+
+```js
+const bindings = {
+  'shop.checkout': {
+    revision: 'v1',
+    amount: { currency: 'BRL', unit: 'minor', path: ['amount_minor'] },
+    describe: args => ({ action_type: 'payment', declared_goal: 'Buy what the customer chose',
+      systems_touched: ['shop'], input_summary: { items: args.items.map(line => `${line.quantity} x ${line.sku}`) } }),
+    order: {
+      // What the customer asked for, from your own record of their choice.
+      expected: ({ operationId }) => requests.orderFor(operationId),
+      // What this call would order.
+      sent: ({ params }) => toOrder(params.arguments),
+      // What the merchant recorded. Read it from the merchant if the tool's answer has no lines.
+      confirmed: async (result, { operationId }) => toOrder(await merchant.readOrder(result.order_id)),
+    },
+  },
+};
+```
+
+Each function returns `{ payee, currency, total_minor, lines: [{ item, quantity }] }`
+or a Promise for it. `payee` is the merchant or account that receives the money and
+`item` is the product ID. For a supplier payment, use the account as `payee` and the
+invoice with its version as `item`. The order of the lines does not matter. All three
+functions are required. Each has 10 seconds to answer. A missing part, an error or a
+late answer counts as unknown and never as a match. The wrapper compares these fields
+and no others. If the size, the colour or the delivery date matters, make it part of
+`item`, as in `SKU-1042/M/2027-01-15`.
+
+| When | Finding | What happens |
+| --- | --- | --- |
+| Before sending | The call would order something else | `ORDER_DIFFERENT`. No review is opened and nothing is sent. |
+| Before sending | Something is missing on either side | `ORDER_UNCONFIRMED`. No review is opened and nothing is sent. |
+| While a person reviews | The customer changes the order | `CONFLICT`. The approval holds only for the order that was reviewed. |
+| After the approval | Your record can't be read again | `ORDER_UNCONFIRMED` with the phase `request`. Nothing is sent. Run the same operation again when the record is back. |
+| After the tool returns | The merchant recorded something else | `ORDER_DIFFERENT` with `details.phase` set to `result`. The operation stays `uncertain` and is never sent again. |
+| After the tool returns | The answer does not say what was ordered | `ORDER_UNCONFIRMED` with the phase `result`. The operation stays `uncertain`. |
+
+`error.details.fields` names what differs or is missing. `tools.status(operationId)`
+reports `order: { state, fields }` apart from `state`, and Studio shows the finding
+in the replay of the action. A digest of the expected order is signed with the call.
+The order itself is not sent to Studio. Put what a reviewer has to see into
+`input_summary`, as in the example.
+
+Studio keeps a call that was stopped before sending as a blocked action. It says
+which fields differ or are missing, runs no rule and uses up no limit. The same
+mistake twice is one record, and the operation can still run once the order is
+right. The SDK waits up to 5 seconds for Studio, or until your `signal` stops the
+call. If Studio can't be reached, the call stays stopped but there is no record of
+it. A binding with `principalDelegation` leaves no record either. If the order
+changes while a person reviews the call, the action that was under review is the
+record.
+
+The check is as good as its sources. Never take `expected` from the agent, because
+an agent that chose the wrong product would confirm its own choice. `confirmed`
+repeats what the merchant's system says and is no independent proof of delivery.
+`order` cannot be combined with `recovery` or with a connected `ownerReceipt`.
+Finish the operations that wait for an approval before you add `order` to a binding.
+The approval covers the call without it, so afterwards they end with `CONFLICT`.
 
 ### Limit The Cumulative Amount Per Request
 
@@ -518,12 +589,27 @@ input digest to the original observation and proof. A committed finding names th
 resource reference. An absent finding comes from a complete read with a write
 fence in that same scope.
 
+When Studio records a refusal before dispatch, there is no owner receipt or
+closure. The verifier checks Studio's signed `outcome.non_execution` against
+the runtime's signed input, the decision time and the approval or policy
+evidence. It reports `outcome: "refused"` and a `refusal` object with
+`source`, `actor_id` and `decided_at`. The source can be `approver`, `policy`,
+`callback` or `revocation`. The count `outcomes.refused` appears only when
+the range contains a verified refusal.
+
+A refusal tells you what Studio recorded. Someone could still have acted
+directly on the target system. Compare the action and input with the target
+system's own logs to check for changes outside Studio. A signed owner finding
+of `committed` that contradicts a refusal fails verification.
+
 `RUNTIME_SIGNING_NOT_CONFIGURED` means the action had no configured signing
 identity. `RUNTIME_SIGNATURE_MISSING` means the record lacks the runtime DSSE
 evidence. This includes historical native records with only HTTP signatures.
 `PROOF_SIGNING_NOT_CONFIGURED` reports a missing Studio export key.
-The overall result fails if any required signature or owner finding is missing.
-The outcome stays `unknown` when the owner finding cannot be verified.
+Missing required signatures fail verification. Without a verified refusal,
+a missing or invalid owner finding leaves the outcome `unknown` and fails
+the range. Pending, expired and cancelled requests and execution errors alone
+do not establish a refusal.
 
 Existing single-action exports still use `verifyNativeOwnerClosure`. Existing
 `from` and `to` native windows still use `verifyNativeProofCohort` and their

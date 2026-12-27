@@ -135,7 +135,12 @@ export async function recordOutcome(config, data, { api, store, now = Date.now, 
       ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(endedAt).toISOString() }
       : terminalOutcome(config, data, endedAt);
     if (!outcome && codexShell && data.hook_event_name === 'PostToolUse' && data.tool_name === 'Bash') {
-      const code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      let code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      // Codex writes its record at about the time it calls this. The service is there sooner than a hook would be.
+      for (let tries = 0; code === null && config.service && tries < 5; tries++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      }
       if (code !== null) {
         provenance.source = SESSION_SOURCE;
         outcome = { status: code === 0 ? 'completed' : 'failed', timestamp_end: new Date(endedAt).toISOString(),

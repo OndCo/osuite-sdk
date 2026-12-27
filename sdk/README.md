@@ -114,6 +114,13 @@ agent or a new version of OSuite. Codex skips new hooks until you trust them in 
 already checked needs your approval to run it. If an administrator manages the hooks of a
 coding agent on this computer, setup says so and leaves that agent alone.
 
+On macOS and Linux, the setup also keeps a small service running between tool calls, so a
+check does not have to start Node first. A hook starts it when Studio has answered. It ends
+after 15 minutes without a call, after an update and when you uninstall. It listens on a
+socket in `~/.osuite/machine` that only you can open. Each event is judged with the
+environment of its own session, and the service keeps nothing of it afterwards. A hook that
+cannot use the service does the check itself. Set `OSUITE_HOOK_SERVICE=0` to do without it.
+
 To connect only the current project, start from its directory.
 
 ```bash
@@ -760,10 +767,31 @@ shell completions. See `osuite help identities`, `help agents`, `help json`,
 | Section | Commands |
 | --- | --- |
 | Get started | login, connect, status, doctor, test |
-| Govern | approvals, confirmations, decisions, policies, agents, runtimes, keys, logs, ids, refunds |
+| Govern | approvals, confirmations, decisions, policies, agents, runtimes, keys, logs, ids, refunds, payments, records |
 | Proofs | receipts, checkpoint |
 | Account | auth, workspace |
 | More | api, adapters, adapter, external, init, codex, mcp, try, explain, demo, completion, help, version |
+
+### Check signed tool decisions offline
+
+Run `osuite records check records.json --calls calls.jsonl --effects ledger.csv --key issuer.pem --tool pay --match order.id=Order,amount=Total --time At -o report.json --json`.
+Use the JSON array from Agent Governance Toolkit’s `mcp-receipt-governed` `ReceiptStore.export()` in issue order.
+Supply one to eight independently obtained Ed25519 public keys with `--key` (64 hex digits or a hex or PEM file).
+Each call line contains `name` and `arguments` or an MCP request. Only `tools/call` requests are compared.
+The first pair identifies the action in the CSV or JSONL export. Further pairs compare values. Optional `--time` requires ISO 8601 timestamps with a time zone.
+The command checks every receipt and compares one tool. It exits with 0 for a match, 1 for differences and 2 for invalid input.
+The report is unsigned. It cannot establish export completeness or detect a missing receipt suffix from the chain alone.
+External authorizer signatures are not checked. No account or network connection is needed.
+
+### Check outgoing payments offline
+
+Run `osuite payments check payments.csv --statement statement.xml -o report.json --json`.
+Use UTF-8 CSV or JSONL with `payment_id`, `amount`, `currency` and `account`. Optional fields are `reference` and `date` (YYYY-MM-DD).
+Map headers with `--columns payment_id=ID,amount=Total`. Repeat `--statement` for up to 31 camt.053 XML files.
+Supply every page. The command reads only local files and checks booked entries against opening and closing balances when shown.
+It exits with 0 for a match, 1 for differences (including balance discrepancies) and 2 for invalid input or missing pages.
+The screen shows 20 findings by default. `-o` saves all findings privately. Each shows up to five bank records and `bank_total` if truncated.
+A booked debit does not prove that the supplier received the money.
 
 ### Check Stripe refunds locally
 

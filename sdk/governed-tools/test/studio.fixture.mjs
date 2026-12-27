@@ -76,6 +76,7 @@ export async function studioFixture({ ownerPublicKey } = {}) {
             org_id: config.orgId, agent_id: body.agent_id, runtime_session_id: body.runtime_session_id,
             tool_use_id: body.tool_use_id, input_summary: body.input_summary,
             ...(body.native_resource ? { native_resource: body.native_resource } : {}),
+            ...(body.native_amount ? { native_amount: body.native_amount } : {}),
             cava: { fingerprint: sha256(body.tool_input_digest) } },
           ...(body.native_resource ? { timestamp_start: new Date().toISOString() } : {}),
           timestamp_end: null, approval_redeemed_at: null };

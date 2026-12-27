@@ -4,7 +4,6 @@ import { dirname, join } from 'node:path';
 import { usage } from './errors.mjs';
 import { shell } from './handoff.mjs';
 import { formatMoney, readInput } from './refundInput.mjs';
-import { readStripe, stripeOptions } from './refundStripe.mjs';
 
 const messages = {
   not_found: 'No refund matched in this period.',
@@ -146,9 +145,9 @@ function describe(report, total, output) {
 
 const outputError = () => usage('Choose a new report file in a writable directory.');
 
-function save(path, report) {
+function save(path, report, command) {
   // Publish the complete file without replacing a path created during the read.
-  const temp = join(dirname(path), '.refunds-' + randomUUID());
+  const temp = join(dirname(path), '.' + command + '-' + randomUUID());
   let fd;
   try {
     fd = openSync(temp, 'wx', 0o600);
@@ -177,21 +176,32 @@ function nextCommand(args, opts, source) {
 export async function checkRefunds({ args, entry, opts }, io) {
   const limit = Number(args.limit ?? 20);
   if (args._.length !== 1 || !limit || typeof opts.json === 'string' || opts.workspace || opts['base-url']) throw usage(entry.usage);
+  const { readStripe, stripeOptions } = await import('./refundStripe.mjs');
   const options = stripeOptions(args);
   const { input, rows } = readInput(args._[0], args.columns);
-  if (args.output) {
+  checkOutput(args.output);
+  const { source, refunds } = await readStripe(options);
+  const { counts, items } = reconcile(rows, refunds);
+  reportCheck({ args, opts, io, source, input, counts, items }, 'refunds', nextCommand, describe);
+}
+
+export function checkOutput(output) {
+  if (output) {
     let existing;
     try {
-      existing = lstatSync(args.output, { throwIfNoEntry: false });
-      accessSync(dirname(args.output), constants.W_OK);
+      existing = lstatSync(output, { throwIfNoEntry: false });
+      accessSync(dirname(output), constants.W_OK);
     }
     catch { throw outputError(); }
     if (existing) throw usage('The report file already exists. Choose a new file.');
   }
-  const { source, refunds } = await readStripe(options);
-  const { counts, items } = reconcile(rows, refunds);
-  const report = { ok: !items.length, source, input, counts, items, has_more: false, next: null };
-  if (args.output) save(args.output, report);
+}
+
+export function reportCheck({ args, opts, io, source, input, counts, items, ok = !items.length, order }, command, nextCommand, describe) {
+  const limit = Number(args.limit ?? 20);
+  const report = { ok, source, input, counts, items, has_more: false, next: null };
+  if (args.output) save(args.output, report, command);
+  if (order && !opts.json) items.sort(order);
   if (items.length > limit) {
     report.items = items.slice(0, limit);
     report.has_more = true;

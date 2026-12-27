@@ -7,6 +7,10 @@ const root = '/api/cli/confirmations';
 const validId = id => typeof id === 'string' && /^clc_[\w-]{22,}$/.test(id);
 const states = ['pending', 'executing', 'done', 'declined', 'failed', 'expired', 'cancelled'];
 const clean = text => text.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+function ignoredFields(names) {
+  return Array.isArray(names) && names.length && names.every(name => typeof name === 'string')
+    ? { ignored_fields: names.map(clean) } : {};
+}
 const invalid = () => new Error('Studio returned an invalid confirmation.');
 const outcomeError = (code, message, next) => Object.assign(new Error(code + '  ' + message), {
   code, exit: 1, hint: 'Check the current state in Studio.', next: [next],
@@ -27,7 +31,7 @@ export function proposal(origin, data) {
   }
   if (!validId(confirmation_id) || !Number.isSafeInteger(expires_in) || expires_in < 1 || expires_in > 600
       || typeof summary !== 'string' || !summary.trim()) throw invalid();
-  return { status: 'needs_human', confirmation_id, confirm_url, expires_in, summary };
+  return { status: 'needs_human', confirmation_id, confirm_url, expires_in, summary, ...ignoredFields(data.ignored_fields) };
 }
 
 // Never pass a route response through to stdout. A key creation can return
@@ -42,7 +46,7 @@ function record(data, expected) {
   if (row.result) {
     const { status, code, resource_id, id, key_id, policy_id, scope_id } = row.result;
     const resource = resource_id ?? id ?? key_id ?? policy_id ?? scope_id;
-    safe.result = {};
+    safe.result = ['policy.create', 'policy.edit'].includes(row.operation) ? ignoredFields(row.result.ignored_fields) : {};
     if (Number.isInteger(status)) safe.result.status = status;
     if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(code)) safe.result.code = code;
     if (typeof resource === 'string' && /^[\w.:-]+$/.test(resource)) safe.result.resource_id = resource;
@@ -124,8 +128,9 @@ export async function waitForConfirmation(client, id, io, onWait, options) {
   } });
   if (row.status === 'needs_human') return io.handoff(row);
   if (client.baseUrl) pending(key, null);
-  const resource_id = row.result?.resource_id;
-  io.data({ status: 'done', confirmation_id: id, resource_id }, 'Confirmed  ' + (resource_id || id));
+  const { resource_id, ignored_fields } = row.result || {};
+  const warning = ignored_fields ? '\nIgnored fields: ' + ignored_fields.join(', ') : '';
+  io.data({ status: 'done', confirmation_id: id, resource_id, ignored_fields }, 'Confirmed  ' + (resource_id || id) + warning);
 }
 
 const confirmationKey = (client, id) => [client.baseUrl, client.userId, client.workspace, id].join('/');
@@ -145,6 +150,7 @@ export async function handleProposal(client, error, { entry, args, opts, onWait,
   if (!shouldWait(args, opts)) return io.handoff(info);
 
   process.stderr.write(redactTokens(clean(info.summary) + '\nOpen  ' + info.confirm_url + '\nResume with ' + info.resume + '\nWaiting for confirmation with your passkey…\n'));
+  if (info.ignored_fields) io.progress('Ignored fields: ' + info.ignored_fields.join(', '));
   openBrowser(info.confirm_url);
   return waitForConfirmation(client, info.confirmation_id, io, onWait, { deadline, retryAfter: error.retryAfter, maxWait: waitMs(args, Infinity) });
 }

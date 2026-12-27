@@ -4,10 +4,9 @@ import { createApiClient, isObject, safeId, sha256 } from './protocol.mjs';
 import { loadRuntimeConfig } from './config.mjs';
 import { createStateStore } from './state.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
-import { applyPosture, emitRuntimeEvent, openSession, trackPostureRejections } from './hook.mjs';
+import { applyPosture, emitRuntimeEvent, openSession, trackPostureRejections, validateRelease } from './hook.mjs';
 import { buildActionContext } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
-import { validateGitPublication } from './git.mjs';
 
 const COVERAGE = 'Advisory MCP governance bridge, not an execution gateway. Direct resource access and alternative tools are outside coverage.';
 const string = { type: 'string' };
@@ -156,7 +155,7 @@ export function createMcpServer(localConfig, dependencies = {}) {
       const eventContext = { ...context, tool_name: args.tool_name };
       await emitRuntimeEvent(api, config, eventContext, 'tool_preflight', null, { tool_input_digest: context.tool_input_digest, source: 'mcp_bridge' });
       if (!fenceUnchanged(active)) return accessChanged();
-      const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: response => validateGitPublication(context, response) });
+      const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: response => validateRelease(context, response, data, config) });
       if (admitted.identityRefused) {
         await emitRuntimeEvent(api, config, eventContext, 'tool_blocked', admitted.actionId, {
           decision: admitted.observeOnly ? 'observe_would_block' : 'block', reason: admitted.reason, source: 'mcp_bridge' });

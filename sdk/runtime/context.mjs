@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { MAX_SHELL_COMMAND, shellGoal } from './command-form.mjs';
+import { collectPackageEvidence, foldScripts } from './package-scripts.mjs';
+import { findPaymentCodes, UNREAD_CODE } from './common.mjs';
 import { classifyShell, isStdoutPrintf } from './shell.mjs';
 import { collectGitPublication, currentProject, repositoryEvidence, sameProject } from './git.mjs';
 import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
@@ -33,6 +35,138 @@ function summarizeFields(input, redactEdits = true) {
       : contentKeys.has(key) || (redactEdits && key === 'edits') ? contentSummary(value)
       : typeof value === 'string' ? value.length <= 500 ? value : { ...contentSummary(value) }
         : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
+}
+
+// The summary leaves out long texts and what lies inside other values. The text of
+// a merchant's payment code says who is paid, so that part goes along, and nothing
+// around it. Whoever writes a file pays nobody.
+export function hiddenPaymentCodes(input, tool = '') {
+  if (/(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_'))) return [];
+  const isHidden = ([key, value]) => typeof value !== 'string' || value.length > 500 || contentKeys.has(key) || key === 'edits';
+  const entries = Object.entries(isObject(input) ? input : {});
+  const { codes, unread } = findPaymentCodes(Object.fromEntries(entries.filter(isHidden)));
+  // Studio sees the other arguments, but not where a code was in these.
+  const shown = codes.length ? findPaymentCodes(Object.fromEntries(entries.filter(entry => !isHidden(entry)))).codes : [];
+  const both = shown.some(code => codes.some(({ text }) => text === code.text)) ? findPaymentCodes(input).codes : codes;
+  const again = new Set(both.filter(code => code.again).map(code => code.text));
+  const texts = codes.flatMap(code => again.has(code.text) ? [code.text, code.text] : [code.text]);
+  return [...texts.slice(0, 3), ...(unread || texts.length > 3 ? [UNREAD_CODE] : [])];
+}
+
+// Studio takes 4,000 characters. If no code fits, Studio learns that there is one.
+export function withPaymentCodes(codes, write) {
+  if (!codes.length) return write({});
+  const whole = write({ payment_codes: codes });
+  return whole.length <= 4000 ? whole : write({ payment_codes: [UNREAD_CODE] });
+}
+
+// Words for who is paid, how much and how someone signs in, and words that change what
+// such a word means next to it. A field name leaves this machine as these words only,
+// with `…` for the rest: `Maya Chen salary` goes out as `… salary`.
+const WORDS = new Set(`price prices pricing pricebook pricebooks pricelist pricelists salary salaries wage wages compensation pay hourly commission rate bonus bonuses
+  discount discounts coupon coupons promo promotion code codes percent off ad bid amount budget budgets credit spend spending transaction card purchase withdrawal
+  limit limits cap line ceiling quota list lists book books payee payees beneficiary beneficiaries counterparty counterparties iban bic swift sort bank banking account accounts
+  number numbers details info information routing vendor supplier settlement payroll direct deposit deposits destination recipient remittance disbursement payout payment
+  ach wire external instructions address method mfa 2fa 2sv 2 fa sv sso saml totp otp passkey passkeys authenticator two multi second factor step auth authentication
+  verification sign login in on single password policy rule rules requirement requirements complexity expiry
+  unitprice unitprices listprice listprices saleprice saleprices salesprice salesprices baseprice baseprices retailprice retailprices costprice costprices
+  purchaseprice purchaseprices sellingprice sellingprices bankaccount bankaccounts bankaccountnumber bankaccountnumbers routingnumber routingnumbers ibannumber ibannumbers
+  accountnumber accountnumbers creditlimit creditlimits spendlimit spendlimits spendinglimit spendinglimits basesalary percentoff discountpercent discountrate hourlyrate payrate
+  2factor twofactor multifactor secondfactor id cpc min max minimum maximum old previous expected filter threshold target show hide
+  alert alerts notification notifications format formats color colour colors colours exposure motion latency time error token tokens thinking reasoning
+  performance retry crawl bundle context memory compute size ms seconds bytes kb`.split(/\s+/));
+const WORDS_CJK = /收款(?:人|方|[银銀]行|[信資]息|資訊|[账帳][户戶]|[账帳帐][号號])|受益人|[银銀]行(?:[账帳][户戶]|[账帳帐][号號]|卡|信息|資訊|情報)|(?:[结結]算|代[发發]|工[资資]|打款|[汇匯]款)(?:[账帳][户戶]|[账帳][号號])|口座|振り?込(?:み)?先|受取人|支払先|[价價]格|定[价價]|[单單][价價]|售[价價]|工[资資]|薪[资資酬水]|[奖獎]金|[额額]度|限[额額]|[预預]算|折扣|価格|単価|給与|給料|賃金|時給|限度額|与信枠|予算|割引|クーポン|(?:多|双|雙|二|两|兩|2)(?:重|因素|因子|步|次)(?:身份)?(?:验证|認證|驗證|认证)|单点登[录陆]|單一登入|密[码碼](?:规则|規則|策略|要求|复杂度)|(?:多|二|2)(?:段階|要素)認証|シングルサインオン|パスワード/g;
+// A name with one of these goes out once more, in the second list.
+const NEWER = new Set('caps restriction restrictions allowance allowances micros cpm enabled disabled enable disable required enforced enforce enforcement optional mandatory mode modes setting settings config'.split(' '));
+const DECIDES = /[^\x00-\x7f…]|pric(?:e|ing)|salar|wage|compensation|bonus|discount|coupon|promo|percent ?off|\bbid\b|budget|credit|spend|withdrawal|(?:transaction|card|purchase) (?:limit|cap|restriction|allowance)|(?:pay|hourly|commission) ?rate|payee|beneficiar|counterpart|iban|\bbic\b|swift|sort code|bank|routing|account ?number|direct deposit|(?:external|destination|recipient) account|(?:settlement|payroll|remittance|disbursement|payout|payment|ach|wire) (?:account|destination|detail|instruction|recipient|address|method)|mfa|2 ?(?:fa|sv|step|factor)|(?:two|multi|second) ?(?:step|factor)|sso|saml|otp|passkey|authenticator|sign on|password/;
+
+function listedWords(name, newer) {
+  return name.slice(0, 120).replace(/([a-z])(?=2(?:fa|sv|factor|step))/gi, '$1 ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').toLowerCase()
+    .replace(/([a-z])(?=[^\x00-\x7f])|([^\x00-\x7f])(?=[a-z]|2(?:fa|sv|factor|step))/g, '$1$2 ')
+    .split(/[^\p{L}\p{M}\p{N}ー]+/u).filter(Boolean).flatMap(word => WORDS.has(word) || (newer && NEWER.has(word)) ? [word] : word.match(WORDS_CJK) ?? ['…'])
+    .filter((word, at, all) => word !== '…' || all[at - 1] !== '…').join(' ');
+}
+
+// These select, show, sort, translate or map a field and change none.
+const ONLY_NAMES = /^(?:where|filters?|select|schema|translations?|i18n|l10n|locali[sz]ations?|labels|(?:column_?)?widths?|column_?order|(?:visible|hidden)_?(?:columns|fields)|sort(?:_?by)?|order_?by|(?:field_?|column_?)?mappings?|return_?fields)$/i;
+const HOLDS_JSON = /^(?:payload|data|fields|properties|records?|attributes|(?:column_?)?values|updates?|patch|changes|set|params|parameters|variables|arguments|args|input|body|settings|config)$|json$/i;
+
+const WAS = /^(?:old|previous|expected)\b[^.]*$/;
+
+// Which of the fields that the summary replaces with a digest decide a payment or a
+// sign-in. `{ bank: { account } }` gives `bank.account`. The second list has what a
+// table, a string of JSON or a newer word names, and what the first has no room for.
+// Studio reads each list for itself, so that a name in one hides none in the other.
+function nestedFields(input) {
+  const names = new Set(), more = new Set(), read = new Map(), strings = [];
+  const words = name => {
+    if (!read.has(name)) read.set(name, [listedWords(name), listedWords(name, true)]);
+    return read.get(name);
+  };
+  const add = (field, parent, to) => {
+    const [above] = words(parent), [own, newer] = words(field);
+    for (const [name, list] of newer === own ? [[own, to]] : [[own, to], [newer, more]]) {
+      if (name !== '…' && DECIDES.test(`${above} ${name}`)) list.add(/^…?$/.test(above) ? name : `${above}.${name}`);
+    }
+  };
+  const scan = (pending, to) => {
+    let left = 20000;
+    for (const [object, parent] of pending) {
+      if (Array.isArray(object)) {
+        for (const value of object) if (value && typeof value === 'object') pending.push([value, parent ?? '']);
+        continue;
+      }
+      // `{ "name": "price", "value": 5 }` and a JSON patch have the name in a value.
+      if (parent !== null && ('value' in object || 'new_value' in object || 'newValue' in object)) {
+        for (const key of ['field', 'field_name', 'fieldName', 'name', 'property', 'key', 'path', 'column', 'attribute']) {
+          if (typeof object[key] === 'string') add(object[key], '', to);
+        }
+      }
+      // A table names its fields once, above rows that are lists.
+      if (['rows', 'records', 'values', 'data'].some(key => Array.isArray(object[key]?.[0]))) {
+        for (const column of ['columns', 'headers', 'fields'].flatMap(key => Array.isArray(object[key]) ? object[key].slice(0, 1000) : [])) {
+          const name = [column, column?.name, column?.key].find(value => typeof value === 'string');
+          if (name) add(name, '', more);
+        }
+      }
+      for (const key of Object.keys(object)) {
+        if (!left--) return;
+        if (parent !== null) add(key, parent, to);
+        if (ONLY_NAMES.test(key)) continue;
+        if (object[key] && typeof object[key] === 'object') pending.push([object[key], key]);
+        else if (typeof object[key] === 'string' && HOLDS_JSON.test(key) && !isFile(object, key)) {
+          const value = parsed(object[key]);
+          if (value && typeof value === 'object') strings.push([value, key]);
+        }
+      }
+    }
+  };
+  scan([[input, null]], names);
+  for (const string of strings) scan([string], more);
+  // A retry with its keys in another order sends the same names. `old price` decides
+  // nothing and goes last.
+  const first = [...names].sort(), rest = [...first.slice(64), ...[...more].filter(name => !names.has(name))].sort();
+  return { nested_fields: first.slice(0, 64), other_nested_fields: rest.sort((a, b) => WAS.test(a) - WAS.test(b)).slice(0, 64) };
+}
+
+// What `{ path, data }` writes to a file is no field, unless the path is one of an API.
+const isFile = (object, key) => key === 'data' && ('file_path' in object || 'filename' in object
+  || (typeof object.path === 'string' && /\.\w{1,8}$/.test(object.path) && !/^https?:|^\/?(?:api|admin|rest|v\d+)\//.test(object.path)));
+
+function parsed(text) {
+  if (text.length > 500000 || !/^\s*[[{]/.test(text)) return null;
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+// The arguments and the payment codes come first. As many names go along as fit.
+function withNestedFields(text, lists) {
+  for (const [key, names] of Object.entries(lists)) {
+    const write = () => `${text.slice(0, -1)},"${key}":${JSON.stringify(names)}}`;
+    while (names.length && write().length > 4000) names.pop();
+    if (names.length) text = write();
+  }
+  return text;
 }
 
 function hostCallId(data) {
@@ -102,6 +236,15 @@ function genericContext(tool, input, capture = 'summary') {
   return { action_type: risk >= 35 ? 'api' : 'other', risk_score: risk, reversible: true, systems_touched: ['tool_runtime', tool, ...(host ? [host] : [])], summary, ...extra };
 }
 
+export function shellFolders(data, config) {
+  const opened = data.cwd || process.cwd(), input = data.tool_input;
+  const named = input.workdir ?? input.working_directory ?? input.cwd;
+  // Claude Code and Codex say in `cwd` where the command runs.
+  const cwd = config.host === 'cursor' ? input.working_directory || opened : opened;
+  const other = config.host !== 'cursor' && typeof named === 'string' && named ? path.resolve(opened, named) : cwd;
+  return { cwd, other };
+}
+
 export function buildActionContext(data, config) {
   if (!isObject(data) || typeof data.tool_name !== 'string' || !data.tool_name || !safeId(config.agentId) || config.agentId.length > 128) throw new Error('Invalid tool invocation evidence');
   const tool = data.tool_name, input = data.tool_input ?? {}, objectInput = isObject(input) ? input : {};
@@ -111,10 +254,7 @@ export function buildActionContext(data, config) {
     if (typeof objectInput.command !== 'string' || !objectInput.command) throw new Error('Missing Bash command evidence');
     if (config.host === 'cursor' && objectInput.working_directory !== undefined
         && (typeof objectInput.working_directory !== 'string' || !objectInput.working_directory || objectInput.working_directory.includes('\0'))) throw new Error('Invalid Shell working directory');
-    const opened = data.cwd || process.cwd(), named = objectInput.workdir ?? objectInput.working_directory ?? objectInput.cwd;
-    // Claude Code and Codex say in `cwd` where the command runs.
-    const cwd = config.host === 'cursor' ? objectInput.working_directory || opened : opened;
-    const other = config.host !== 'cursor' && typeof named === 'string' && named ? path.resolve(opened, named) : cwd;
+    const { cwd, other } = shellFolders(data, config);
     const { command } = objectInput;
     if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge('command', command.length, MAX_SHELL_COMMAND);
     shell = shellGoal(tool, command);
@@ -138,6 +278,7 @@ export function buildActionContext(data, config) {
     const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
     Object.assign(mapped.summary, repositoryEvidence(command, cwd, hostCallId(data), other));
+    Object.assign(mapped.summary, collectPackageEvidence(command, cwd, other));
     const project = other === cwd || sameProject(cwd, other) ? currentProject(cwd, config.projectRoot) : null;
     if (project) mapped.summary.project = project;
     // Keep the reference externality hints in addition to structural shell semantics.
@@ -178,12 +319,14 @@ export function buildActionContext(data, config) {
   const signal = autonomySignal(data, config);
   const evidence = { ...summary, ...signal, coding_agent_facts: facts,
     runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' };
+  const leavesOut = /^(?:mcp__|MCP:)/.test(tool) && config.captureToolInput !== 'full';
   const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, ...(config.agentName ? { agent_name: config.agentName } : {}), declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config), tool_use_id: deriveToolUseId(data), tool_input_digest: toolInputDigest(tool, input),
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, ...signal,
     ...(shell?.command_form ? { command_form: shell.command_form } : {}),
-    input_summary: shell ? fitShellSummary(evidence, shell) : JSON.stringify(evidence) };
+    input_summary: shell ? fitShellSummary(evidence, shell)
+      : withNestedFields(withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool) : [], codes => JSON.stringify({ ...evidence, ...codes })), leavesOut && isObject(input) ? nestedFields(input) : {}) };
   if (context.input_summary.length > 4000) throw new InputTooLarge('input_summary', context.input_summary.length, 4000);
   if (context.tool_use_id.length > 128) throw new InputTooLarge('tool_use_id', context.tool_use_id.length, 128);
   if (!safeId(context.tool_use_id)) throw new Error('Invalid tool use ID');
@@ -197,6 +340,36 @@ export function buildActionContext(data, config) {
   return context;
 }
 
+function withoutScriptText(scripts) {
+  return scripts.map(({ name, sha256, more, secret }) =>
+    ({ name, sha256, ...(more && { more }), ...(secret && { cut: true, secret }) }));
+}
+
+// Script evidence yields space before any action does. Only try to shorten a
+// summary here if the command itself fits (or is already marked incomplete).
+function fitScripts(summary, reserve = 0) {
+  const encode = () => JSON.stringify(summary);
+  let result = encode();
+  if (!summary.package_scripts || result.length + reserve <= 4000) return result;
+  if (Array.isArray(summary.package_scripts)) {
+    const scripts = withoutScriptText(summary.package_scripts);
+    summary.package_scripts = scripts;
+    result = encode();
+    if (result.length + reserve <= 4000) return result;
+    if (scripts.length > 1) {
+      summary.package_scripts = [foldScripts(scripts)];
+      result = encode();
+      if (result.length + reserve <= 4000) return result;
+    }
+    summary.package_scripts = 'unknown';
+    delete summary.package_root;
+  }
+  // At the exact boundary make room for the notice with a duplicate of a
+  // top-level context field, never a classifier fact or Git commitment.
+  if (encode().length + reserve > 4000) delete summary.runtime_permission_decision;
+  return encode();
+}
+
 // Preserve the classifier's primary choice (including irreversible tie breaks).
 // Budget the actual JSON, including escaping, array separators and metadata.
 function fitShellSummary(summary, shell) {
@@ -207,9 +380,10 @@ function fitShellSummary(summary, shell) {
   facts.write_paths = paths.slice(0, 32);
   // Every canonical entry takes well over 100 code units. Avoid encoding
   // thousands of copies of the same cwd just to detect overflow.
-  const original = summary.canonical_actions?.length > 40 ? null : JSON.stringify(summary);
-  const overflow = !original || original.length > 4000;
-  if (!overflow && !shell.command_form) return original;
+  const { package_scripts, package_root, ...withoutScripts } = summary;
+  const overflow = summary.canonical_actions?.length > 40 || JSON.stringify(withoutScripts).length > 4000;
+  if (!overflow && !shell.command_form) return fitScripts(summary);
+  if (overflow && Array.isArray(package_scripts)) summary.package_scripts = withoutScriptText(package_scripts);
   const actions = summary.canonical_actions || [summary.canonical_action];
   const primaryIndex = actions.indexOf(summary.canonical_action);
   const long = Boolean(shell.command_form);
@@ -252,8 +426,8 @@ function fitShellSummary(summary, shell) {
   }
   if (!overflow) {
     if (summary.canonical_actions) summary.canonical_actions = actions.map(compact);
-    const serialized = JSON.stringify(summary);
-    if (serialized.length <= 4000) return serialized;
+    const plain = { ...summary, package_scripts: undefined, package_root: undefined };
+    if (JSON.stringify(plain).length <= 4000) return fitScripts(summary);
   }
 
   delete summary.tool_input_summary;
@@ -278,7 +452,8 @@ function fitShellSummary(summary, shell) {
     }
     return JSON.stringify(target);
   }
-  let available = 4000 - JSON.stringify(summary).length;
+  const primarySize = JSON.stringify(compact(actions[primaryIndex])).length;
+  let available = 4000 - fitScripts(summary, primarySize).length;
   const keep = action => {
     const item = compact(action);
     const cost = JSON.stringify(item).length + Number(summary.canonical_actions.length > 0);
@@ -291,7 +466,7 @@ function fitShellSummary(summary, shell) {
     const { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class } = summary;
     const executable = summary.canonical_action.executable.slice(0, 64);
     const first = { executable, tool_category: summary.tool_category };
-    const minimal = { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class,
+    const minimal = { package_scripts: summary.package_scripts, package_root: summary.package_root, endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class,
       coding_agent_facts: facts, classification_status: 'incomplete', canonical_actions_total: actions.length,
       canonical_actions_truncated: true, canonical_actions_sha256: summary.canonical_actions_sha256 };
     const withPrimary = { ...minimal, tool_name: executable, tool_category: first.tool_category,
@@ -304,7 +479,7 @@ function fitShellSummary(summary, shell) {
       facts.unresolved_egress = true;
       facts.egress_domains.pop();
     }
-    return JSON.stringify(minimal);
+    return fitScripts(minimal);
   }
   for (let i = 0; i < actions.length && available > 0; i++) {
     if (i !== primaryIndex && !keep(actions[i])) break;

@@ -71,5 +71,6 @@ export function loadRuntimeConfig({ installDir, env = process.env, host = 'claud
     stateDir: get('STATE_DIR') || undefined,
     captureToolInput: get('CAPTURE_TOOL_INPUT', 'summary'),
     allowInsecureHttp: get('ALLOW_INSECURE_HTTP') === '1',
+    hookService: get('HOOK_SERVICE') !== '0',
   };
 }

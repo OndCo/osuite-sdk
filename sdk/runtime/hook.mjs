@@ -1,16 +1,19 @@
 import { collectMcpDestination } from './mcp-destination.mjs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { writeSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, opendirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { canonicalJson, createApiClient, hookActionId, hookFetch, isObject, safeId, sha256, toolInputDigest, unconfirmedReason } from './protocol.mjs';
+import { actionConflict, ALREADY_RECORDED, BLOCKED_BY_RULE, canonicalJson, createApiClient, hookActionId, hookFetch, isObject, safeId, sha256, toolInputDigest, unconfirmedReason } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 import { loadRuntimeConfig } from './config.mjs';
 import { OBSERVE_WARNING, captureRejectionFence, invalidatePostureCache, rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
-import { buildActionContext, deriveSessionId, InputTooLarge } from './context.mjs';
+import { collectPackageEvidence, foldScripts } from './package-scripts.mjs';
+import { packageScriptIdentity } from './common.mjs';
+import { buildActionContext, deriveSessionId, InputTooLarge, shellFolders } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { recordOutcome } from './outcome.mjs';
-import { projectFolder, validateGitPublication } from './git.mjs';
+import { evidence, projectFolder, validateGitPublication } from './git.mjs';
 
 const ADAPTER_VERSION = '1.0.0';
 const TOOL_INPUT_FIELDS = ['command', 'cmd', 'path', 'file_path', 'notebook_path', 'glob', 'pattern',
@@ -87,7 +90,7 @@ async function sizeResult(error, config, dependencies = {}, data) {
       if (remote.blocked || remote.posture.mode !== 'observe' || remote.ruleRollout?.enabled
           || !rejectionFenceUnchanged(config, store, remote.rejectionFence)) return refused;
     }
-    rememberSizeGap(store, error, data, dependencies.now?.() ?? Date.now());
+    if (!config.service?.handedBack) rememberSizeGap(store, error, data, dependencies.now?.() ?? Date.now());
     return note(`${error.message} Observe only. No decision was made and no authorization is claimed.`);
   } catch { return refused; }
 }
@@ -107,7 +110,9 @@ export function applyPosture(config, posture, resolution = {}) {
 export function trackPostureRejections(api, config, store, now = Date.now, expected = () => false) {
   return { request: async (...args) => {
     const response = await api.request(...args);
-    if (response.status === 409 && expected(...args)) return response;
+    // These are about this one call. Another call that waits for a person goes on.
+    if ((response.status === 409 && (expected(...args) || response.body?.code === ALREADY_RECORDED || actionConflict(response.body)))
+        || (response.status === 403 && response.body?.code === BLOCKED_BY_RULE)) return response;
     // These requests use the same credential, including observational reads and outcome telemetry.
     if ([401, 403, 409].includes(response.status)) invalidatePostureCache(config, store, now());
     return response;
@@ -236,7 +241,23 @@ function placeOf(data, context) {
   const file = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit)$/.test(data.tool_name) && (data.tool_input?.file_path ?? data.tool_input?.notebook_path);
   const summary = JSON.parse(context.input_summary);
   const folder = /^mcp(?:__|:)/i.test(data.tool_name) || (typeof file === 'string' && path.isAbsolute(file)) ? null : data.cwd || process.cwd();
-  return sha256(canonicalJson([folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null]));
+  const place = [folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null];
+  if (summary.package_scripts !== undefined) place.push(packageScriptIdentity(summary.package_scripts));
+  if (summary.package_root) place.push(summary.package_root);
+  return sha256(canonicalJson(place));
+}
+
+export function validateRelease(context, response, data, config) {
+  if (!validateGitPublication(context, response)) return false;
+  if (data.tool_name !== 'Bash' && !(config.host === 'cursor' && data.tool_name === 'Shell')) return true;
+  const { package_scripts: expected, package_root } = JSON.parse(context.input_summary);
+  if (expected === 'unknown') return true;
+  const { cwd, other } = shellFolders(data, config);
+  const current = collectPackageEvidence(data.tool_input.command, cwd, other);
+  if (current.package_root !== package_root) return false;
+  let scripts = current.package_scripts;
+  if (expected?.length === 1 && Array.isArray(scripts) && scripts.length > 1) scripts = [foldScripts(scripts)];
+  return canonicalJson(packageScriptIdentity(expected)) === canonicalJson(packageScriptIdentity(scripts));
 }
 
 // A call that waited for a person gets a new ID when the agent sends it again.
@@ -337,6 +358,11 @@ export async function runHook(data, localConfig, dependencies = {}) {
     // from event data, the input digest and local operation identity.
     const destination = pre && ['claude', 'codex'].includes(localConfig.host)
       ? collectMcpDestination(data, localConfig) : undefined;
+    // The service answers only what it could read in full.
+    if (localConfig.service) {
+      await destination;
+      if (localConfig.service.handedBack) return note('');
+    }
     const store = dependencies.store || createStateStore(localConfig, { wait: true });
     const now = dependencies.now || Date.now;
     const apiFactory = dependencies.apiFactory || createApiClient;
@@ -434,7 +460,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
     // The host knows this call, and everything it reports about it, by the new ID.
     const call = { ...context, tool_use_id: initialContext.tool_use_id };
     if (!remote.available) {
-      rememberGap(store, 'posture_unavailable', now());
+      if (!config.service?.handedBack) rememberGap(store, 'posture_unavailable', now());
       return checkedNote('Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.');
     }
     await flushSizeGaps(api, config, context, store, bundle ? pendingGaps : store.read(SIZE_GAPS));
@@ -480,7 +506,10 @@ export async function runHook(data, localConfig, dependencies = {}) {
       recollectDestination: () => collectMcpDestination(data, localConfig),
       explicitServerName: config.host === 'claude' && data.mcp_server?.name !== undefined,
       ...dependencies.admission, rememberOperation,
-      beforeRelease: response => validateGitPublication(context, response) });
+      beforeRelease: response => {
+        // An unknown script list has no digest to recheck. Git is always rechecked.
+        return validateRelease(context, response, data, config);
+      } });
     if (start && !result.authorized) store.remove(receiptKey);
     // The rules changed since the review, so the old request cannot be used. Ask anew.
     if (resumed && result.reason === 'admission_unconfirmed' && result.rejectedStatus === 409) {
@@ -498,7 +527,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
       }, { timeoutMs: 1500 });
     };
     if (result.degraded) {
-      rememberGap(store, result.reason, now());
+      if (!config.service?.handedBack) rememberGap(store, result.reason, now());
       await emitRuntimeEvent(api, config, call, 'governance_unavailable', null, { decision: result.decision === 'allow' ? 'guard_unavailable' : 'guard_unavailable_blocked',
         phase: result.phase || 'guard', retry_same_operation: result.retrySameOperation === true,
         retry_after_seconds: result.retryAfterSeconds ?? null });
@@ -556,7 +585,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
     if (result.reason === 'long_command_unsupported') {
       const message = `long_command_unsupported (${result.commandLength} UTF-16 code units). The server must be upgraded to evaluate commands longer than 2,000 characters.`;
       if (result.observeOnly && fenceUnchanged()) {
-        rememberSizeGap(store, { reason: result.reason, field: 'command', size: result.commandLength,
+        if (!config.service?.handedBack) rememberSizeGap(store, { reason: result.reason, field: 'command', size: result.commandLength,
           limit: 2000, unit: 'UTF-16 code units' }, data, now());
         return checkedNote(`${message} Observe only. No decision was made and no authorization is claimed.`);
       }
@@ -566,6 +595,9 @@ export async function runHook(data, localConfig, dependencies = {}) {
     }
     await emitRuntimeEvent(api, config, call, 'tool_blocked', result.actionId, { decision: result.observeOnly === true ? 'observe_would_block' : 'block', reason: result.reason,
       phase: result.phase || null, retry_same_operation: result.retrySameOperation === true, retry_after_seconds: result.retryAfterSeconds ?? null });
+    if (result.reason === 'action_evidence_changed' && !JSON.parse(context.input_summary).git_publication) {
+      return deny('Package scripts changed before execution (action_evidence_changed). Submit a new request for review.');
+    }
     const ended = result.reason === 'approval_closed' && reviewEnded(result.review);
     if (ended) return result.observeOnly === true ? checkedNote(ended) : deny(ended);
     if (result.reason === 'action_not_registered') {
@@ -586,6 +618,7 @@ export async function runHook(data, localConfig, dependencies = {}) {
       : deny(`OSuite policy did not authorize this exact action (${result.reason}). Do not retry automatically.`);
   } catch (error) {
     if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies, data);
+    localConfig?.service?.unread();
     return pre ? deny('Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.')
       : note('Runtime evidence could not be recorded. No completion or authorization is claimed.');
   } finally {
@@ -622,43 +655,46 @@ export async function readHookInput(input = process.stdin) {
   return value;
 }
 
-// A hook CLI handles a single event. The process deadline also covers a stalled
-// stdin, approval polling, retries and sockets that outlive a cancelled fetch.
-// Synchronous store updates finish their finally blocks before this timer runs.
-export async function runHookProcess(options, handle, formatError = result => result) {
-  const pre = options.event === 'PreToolUse' || options.event === 'preToolUse';
-  let result;
-  function output(reply) {
-    // The exit code is the decision. It holds when the host reads no more text.
-    process.exitCode = reply.exitCode;
-    for (const [to, text] of [[1, JSON.stringify(reply.stdout)], [2, reply.stderr]]) {
-      try { if (text) writeSync(to, `${text}\n`); } catch { /* closed by the host */ }
-    }
-  }
-  let deadline;
+const timedOut = pre => pre ? unconfirmed('hook_timeout') : note('hook_timeout: Runtime event unconfirmed.');
+const isPre = event => event === 'PreToolUse' || event === 'preToolUse';
+
+// The deadline also covers a stalled stdin, approval polling, retries and
+// sockets that outlive a cancelled fetch. Synchronous store updates finish their
+// finally blocks before it runs. `output` answers the host, and process.exit()
+// then ends what still runs: the hook, or one thread of the service.
+// `mayAsk` says before each request whether the host still waits for the answer.
+async function answerEvent(options, handle, formatError, { input, started, output, mayAsk = () => true, service }) {
+  const pre = isPre(options.event);
+  const elapsed = () => performance.now() - started;
+  let result, deadline;
   function arm(at) {
     clearTimeout(deadline);
     deadline = setTimeout(() => {
-      if (!result) output(formatError(pre ? unconfirmed('hook_timeout')
-        : note('hook_timeout: Runtime event unconfirmed.')));
+      if (!result) output(formatError(timedOut(pre)));
       process.exit(process.exitCode);
-    }, Math.max(1, at - performance.now()));
+    }, Math.max(1, at - elapsed()));
   }
   arm(WORK_DEADLINE_MS);
   function beginApprovalWait(waitMs) {
-    const start = performance.now();
+    const start = elapsed();
     const allowance = Math.min(waitMs, 57_000 - WORK_DEADLINE_MS);
     arm(WORK_DEADLINE_MS + allowance);
     // Only the actual polling interval is exempt, never the redemption POST.
-    return () => arm(WORK_DEADLINE_MS + Math.min(allowance, performance.now() - start));
+    return () => arm(WORK_DEADLINE_MS + Math.min(allowance, elapsed() - start));
   }
   let config;
   try {
     // Leave the dispatch request (2 s) and final event (1.5 s) their usual budgets.
-    config = { ...loadRuntimeConfig(options), fetchImpl: hookFetch, beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
-    const data = await readHookInput();
+    config = { ...loadRuntimeConfig(options), beginApprovalWait, ...(service ? { service } : {}),
+      fetchImpl: async (url, request) => {
+        if (!mayAsk(url, request)) throw new Error('Nobody waits for this answer');
+        try { return await hookFetch(url, request); } catch (error) { service?.lost(error, url, request); throw error; }
+      },
+      registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 + started };
+    const data = await readHookInput(input);
     result = await handle(data, config);
   } catch (error) {
+    service?.unread();
     if (pre && error instanceof InputTooLarge) {
       result = formatError(await sizeResult(error, config));
     } else {
@@ -668,13 +704,302 @@ export async function runHookProcess(options, handle, formatError = result => re
   }
   deadline.unref();
   output(result);
+  return { config, deadline };
 }
 
+const lines = reply => [`${JSON.stringify(reply.stdout)}\n`, reply.stderr ? `${reply.stderr}\n` : ''];
+
+// A hook CLI handles a single event.
+export async function runHookProcess(options, handle, formatError = result => result) {
+  // osuite_send.pl waited for the service before it started this.
+  const late = Number(process.env.OSUITE_HOOK_LATE_MS);
+  delete process.env.OSUITE_HOOK_LATE_MS;
+  // The host has ended, or it ended the shell in front of this hook, so it has given up on the call.
+  // A program that stands for Node in PATH may run it as a child. Then both have to be there.
+  const agent = Number(process.env.OSUITE_AGENT_PID), parent = process.ppid, ended = agent === 1 && process.platform === 'darwin';
+  const mayAsk = () => !isPre(options.event) || process.platform === 'win32'
+    || (process.ppid === parent && !ended && (!agent || agent === parent || (parent !== 1 && runs(agent))));
+  const { config } = await answerEvent(options, handle, formatError, { input: process.stdin, started: late > 0 ? -late : 0, mayAsk,
+    output(reply) {
+      // The exit code is the decision. It holds when the host reads no more text.
+      process.exitCode = reply.exitCode;
+      for (const [at, text] of lines(reply).entries()) {
+        try { if (text) writeSync(at + 1, text); } catch { /* closed by the host */ }
+      }
+    } });
+  if (options.scope === 'user' && config?.hookService) startHookService(options.installDir);
+}
+
+const ALLOWED_EVENTS = { PostToolUse: ['PostToolUse', 'PostToolUseFailure'] };
+const handlerOf = event => (data, config) => {
+  if (data.hook_event_name && !(ALLOWED_EVENTS[event] || [event]).includes(data.hook_event_name)) throw new Error('Unexpected hook event');
+  data.hook_event_name ||= event;
+  return runHook(data, config);
+};
+
 export function runHookCli({ host, installDir, event = 'PreToolUse', runtimeId, scope } = {}) {
-  return runHookProcess({ host, installDir, event, runtimeId, scope }, (data, config) => {
-    const allowedEvents = event === 'PostToolUse' ? ['PostToolUse', 'PostToolUseFailure'] : [event];
-    if (data.hook_event_name && !allowedEvents.includes(data.hook_event_name)) throw new Error('Unexpected hook event');
-    data.hook_event_name ||= event;
-    return runHook(data, config);
+  return runHookProcess({ host, installDir, event, runtimeId, scope }, handlerOf(event));
+}
+
+// --- One service for all hooks of a coding agent on this computer -----------
+// Starting Node takes longer than a decision does. So one process stays, and
+// hooks/osuite_send.pl hands it each event through a socket in the folder that
+// also holds the credentials, which only this person can open. Every event gets
+// a thread to itself, with the environment of the session it comes from, so it
+// is judged as the hook would judge it alone. Whatever the service cannot read
+// or judge in full, it hands back, and the hook does the check. Nothing depends
+// on the service: without it the hook runs on its own.
+const SERVICE_IDLE_MS = 15 * 60_000;
+const SERVICE_RETRY_MS = 60_000;
+const SERVICE_THREADS = 4;
+const SPARE_THREADS = 1;
+// An event is at most 1 MB. A thread that needs more than this ends, and the hook runs on its own.
+const THREAD_MEMORY = { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 6 };
+const CONNECTION_IDLE_MS = 30_000;
+const HEADER_LIMIT = 4 * 1_048_576;
+// The stack of a thread and the stack of a process end at different depths.
+const DEPTH_LIMIT = 500;
+const NEVER_LEFT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EPERM', 'EACCES']);
+// osuite_send.pl gives up after 5 seconds without a sign of life.
+const SILENT_MS = 4000;
+
+const identity = file => { try { const { dev, ino, size, mtimeMs, ctimeMs } = lstatSync(file); return [dev, ino, size, mtimeMs, ctimeMs].join(); } catch { return ''; } };
+
+function startHookService(installDir) {
+  try {
+    const script = path.join(installDir, 'hooks/osuite_service.mjs'), starting = path.join(installDir, 'service.starting');
+    // Studio answered this process, so a child of it can reach Studio as well. One
+    // that starts in a sandbox without a network would refuse every later call.
+    if (!hookFetch.answered || !['darwin', 'linux'].includes(process.platform) || !existsSync(script)
+        // osuite_run.sh does without a service then.
+        || !existsSync('/usr/bin/perl') || Object.keys(process.env).some(name => /^(PERL(5OPT|IO|_)|LD_)/.test(name))
+        || Buffer.byteLength(path.join(installDir, 'service.sock.4194304')) > 100) return;
+    // Many hooks can find no service at the same time. One of them starts it, and
+    // removes nothing when that fails, so the next attempt has to wait.
+    try { mkdirSync(starting, { mode: 0o700 }); } catch {
+      if (Math.abs(Date.now() - lstatSync(starting).mtimeMs) < SERVICE_RETRY_MS) return;
+      rmdirSync(starting);
+      mkdirSync(starting, { mode: 0o700 });
+    }
+    // It outlives the session, so it keeps nothing else that the session knows.
+    const env = Object.fromEntries(['HOME', 'PATH', 'USER', 'LOGNAME', 'TMPDIR'].filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
+    spawn(process.execPath, [script], { cwd: installDir, detached: true, stdio: 'ignore', env }).on('error', () => {}).unref();
+  } catch { /* The next hook tries again. */ }
+}
+
+// The same words as in osuite_send.pl.
+function standsIn() {
+  if (process.platform !== 'linux') return String(statSync('/').ino);
+  const spaces = ['mnt', 'net', 'pid', 'user'].map(name => { try { return readlinkSync(`/proc/self/ns/${name}`); } catch { return ''; } });
+  let status = '';
+  try { status = readFileSync('/proc/self/status', 'latin1'); } catch { /* It is as empty there. */ }
+  return [statSync('/').ino, ...spaces, ...[...status.matchAll(/^(?:NoNewPrivs|Seccomp):\s*(\d+)/gm)].map(found => found[1])].join(' ');
+}
+// macOS opens no sandbox inside one that forbids something. A service that
+// started there would read less than the sessions after it.
+const confined = () => process.platform === 'darwin'
+  && spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { stdio: 'ignore', timeout: 5000 }).status !== 0;
+
+const frame = bytes => { const head = Buffer.alloc(4); head.writeUInt32BE(bytes.length); return [head, bytes]; };
+const encode = (mark, reply) => Buffer.concat([Buffer.from(mark), Buffer.from([reply.exitCode]), ...lines(reply).flatMap(text => frame(Buffer.from(text)))]);
+function deep(bytes) {
+  let depth = 0;
+  for (let at = 0; at < bytes.length; at++) {
+    const byte = bytes[at] | 0x20;
+    if (byte === 0x7b) { if (++depth > DEPTH_LIMIT) return true; } else if (byte === 0x7d && depth) depth--;
+  }
+  return false;
+}
+// When a sign of life went to the hook, by the clock that runs on and by the one on the wall.
+function sign(pulse, alive) {
+  Atomics.store(pulse, 0, alive ? process.hrtime.bigint() : 0n);
+  Atomics.store(pulse, 1, alive ? BigInt(Date.now()) : 0n);
+}
+const runs = pid => { try { return process.kill(pid, 0); } catch (error) { return error.code !== 'ESRCH'; } };
+const hears = pulse => process.hrtime.bigint() - Atomics.load(pulse, 0) < BigInt(SILENT_MS * 1e6) && Math.abs(Date.now() - Number(Atomics.load(pulse, 1))) < SILENT_MS;
+
+export async function runHookService({ host, runtimeId, installDir, script, preTool = handlerOf('PreToolUse') }) {
+  const { isMainThread, parentPort, Worker, workerData } = await import('node:worker_threads');
+  const events = Object.fromEntries([['pretool', 'PreToolUse', preTool], ...[['posttool', 'PostToolUse'], ['session', 'SessionStart'], ['stop', 'Stop']]
+    .map(([name, event]) => [name, event, handlerOf(event)])].map(([name, event, handle]) => [`osuite_${name}.mjs`, { event, handle }]));
+  if (!isMainThread) return serveEvents(parentPort, workerData, { host, runtimeId, installDir, events });
+
+  const { connect, createServer } = await import('node:net');
+  process.umask(0o077);
+  const socket = path.join(installDir, 'service.sock'), own = `${socket}.${process.pid}`, place = standsIn();
+  // It answers for the files that it was started from. When an update or anybody
+  // else changes one of them, it leaves, and the next hook runs the new ones.
+  const files = () => ['hooks', 'runtime', 'runtime/project'].flatMap(folder => {
+    try { return readdirSync(path.join(installDir, folder)).sort().map(name => `${name}:${identity(path.join(installDir, folder, name))}`); } catch { return ['']; }
+  }).join('\n');
+  const running = files();
+  // A file that was replaced while this process loaded it may not be the one it runs.
+  if (['hooks', 'runtime', 'runtime/project'].some(folder => readdirSync(path.join(installDir, folder))
+    .some(name => lstatSync(path.join(installDir, folder, name)).ctimeMs > performance.timeOrigin)) || confined()) return;
+  const threads = new Set(), waiting = new Set();
+  const free = () => [...threads].filter(thread => !thread.busy);
+  let leaving = false, last = performance.now(), listening = '';
+  const leave = () => {
+    if (leaving) return;
+    leaving = true;
+    // Another service may have taken the place in the meantime.
+    if (listening && identity(socket) === listening) try { unlinkSync(socket); } catch { /* It is gone. */ }
+    server.close(() => process.exit(0));
+    for (const thread of free()) thread.end();
+  };
+
+  function startThread() {
+    const pulse = new BigInt64Array(new SharedArrayBuffer(16)), worker = new Worker(script, { resourceLimits: THREAD_MEMORY, workerData: pulse });
+    const thread = { client: null, pulse, send: message => worker.postMessage(message),
+      // Between two steps, so it leaves no file half written. A step that hangs gets no more time.
+      end() { sign(pulse, false); threads.delete(thread); worker.postMessage({ end: true }); setTimeout(() => worker.terminate(), 3000).unref(); } };
+    threads.add(thread);
+    worker.on('error', () => {}).on('exit', () => {
+      threads.delete(thread);
+      // The sender runs the hook on its own when nobody answered.
+      thread.client?.destroy();
+    }).on('message', ({ reply, done }) => {
+      if (done === undefined) {
+        const client = thread.client;
+        sign(pulse, false);
+        thread.client = null;
+        clearInterval(client?.beat);
+        client?.end(reply ? encode('=', reply) : '!');
+        return;
+      }
+      last = performance.now();
+      thread.busy = false;
+      if (!done) leave();
+      if (leaving || free().length > Math.max(SPARE_THREADS, waiting.size)) thread.end();
+    });
+    return thread;
+  }
+
+  const server = createServer(client => {
+    let bytes = Buffer.alloc(0), event = null, handed = false;
+    const next = limit => {
+      if (bytes.length < 4) return null;
+      const length = bytes.readUInt32BE(0);
+      if (length > limit) return false;
+      if (bytes.length < 4 + length) return null;
+      const value = bytes.subarray(4, 4 + length);
+      bytes = bytes.subarray(4 + length);
+      return value;
+    };
+    const refuse = mark => { handed = true; waiting.delete(client); clearInterval(client.beat); clearTimeout(client.late); client.end(mark); };
+    client.on('error', () => {}).on('close', () => {
+      clearInterval(client.beat);
+      clearTimeout(client.late);
+      waiting.delete(client);
+      // Nobody is there any more to run what a late approval would allow.
+      const thread = [...threads].find(one => one.client === client);
+      if (thread) { thread.client = null; thread.end(); }
+    }).on('data', chunk => {
+      if (handed) return;
+      bytes = bytes.length ? Buffer.concat([bytes, chunk]) : chunk;
+      if (!event) {
+        const head = next(HEADER_LIMIT);
+        if (head === null) return;
+        const [version, name, spent, from, ...pairs] = head ? head.toString().split('\0') : [];
+        const env = Object.fromEntries(pairs.map(pair => [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)]));
+        if (leaving || running !== files()) { refuse('~'); leave(); return; }
+        if (version !== '3' || !Object.hasOwn(events, name) || from !== place
+            // Node looks up the home directory for the whole process.
+            || (env.HOME || '') !== (process.env.HOME || '')
+            // The hook would look for these in the folder that it was started in.
+            || Object.entries(env).some(([key, value]) => /(^|_)(DIR|HOME|ROOT|TMPDIR|TMP|TEMP)$/.test(key) && value && !path.isAbsolute(value))
+            || waiting.size + threads.size - free().length >= SERVICE_THREADS) { refuse('-'); return; }
+        event = { name, env, since: process.hrtime.bigint() - BigInt(Math.trunc(Number(spent) * 1e9) || 0) };
+        waiting.add(client);
+        if (free().length < waiting.size) startThread();
+        last = performance.now();
+        // The sender hears that somebody is at work, and gives this answer if that ends.
+        const fallback = timedOut(name === 'osuite_pretool.mjs');
+        client.write(encode('+', fallback));
+        client.beat = setInterval(() => client.write('.'), 1000);
+        client.late = setTimeout(() => refuse(encode('=', fallback)), Math.max(1, WORK_DEADLINE_MS - Number(process.hrtime.bigint() - event.since) / 1e6));
+      }
+      const input = next(INPUT_LIMIT);
+      if (input === null) return;
+      // A thread gets the event as a whole, so nothing that arrives late can meet another one.
+      const thread = input && !deep(input) && (free()[0] || (threads.size < SERVICE_THREADS && startThread()));
+      // Only the hook itself can say how large it was.
+      if (!thread) { refuse('!'); return; }
+      handed = true;
+      waiting.delete(client);
+      clearInterval(client.beat);
+      clearTimeout(client.late);
+      Object.assign(thread, { client, busy: true });
+      const beat = () => { sign(thread.pulse, true); client.write('.'); };
+      beat();
+      client.beat = setInterval(beat, 1000);
+      thread.send({ ...event, input: new Uint8Array(input) });
+    });
+  });
+  // A hook that waited for the same start may have been faster. One that hangs says nothing.
+  const taken = await new Promise(resolve => {
+    const other = connect(socket, () => other.write(Buffer.concat(frame(Buffer.from('0'))))).on('data', () => resolve(true)).on('error', () => resolve(false)).on('close', () => resolve(false));
+    setTimeout(() => { other.destroy(); resolve(false); }, 1500).unref();
+  });
+  const started = () => { try { rmdirSync(path.join(installDir, 'service.starting')); } catch { /* It was started by hand. */ } };
+  if (taken) { started(); process.exit(0); }
+  await new Promise((resolve, reject) => server.on('error', reject).listen(own, resolve));
+  startThread();
+  // It gets the place in one step, so no event finds it half done.
+  renameSync(own, socket);
+  listening = identity(socket);
+  started();
+  setInterval(() => {
+    const idle = !waiting.size && free().length === threads.size;
+    if (identity(socket) !== listening || running !== files() || (idle && performance.now() - last > SERVICE_IDLE_MS)) leave();
+  }, 10_000);
+}
+
+// One thread. It is to an event what the process of a hook is: the same code,
+// the environment of the session, and an end that stops whatever still runs.
+function serveEvents(port, pulse, { host, runtimeId, installDir, events }) {
+  let last = Date.now();
+  port.on('message', async ({ end, input, name, env, since }) => {
+    if (end) process.exit();
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, env);
+    // A computer that slept did not hear that a connection was closed.
+    if (Date.now() - last > CONNECTION_IDLE_MS) for (const agent of Object.values(hookFetch.agents || {})) agent.destroy();
+    const { event, handle } = events[name];
+    // Once Studio may have acted upon a request, the hook cannot start over.
+    let asked = 0, requests = 0, over = false;
+    const acts = (url, { method }) => method !== 'GET' && /\/api\/(guard|actions)\b/.test(url);
+    const service = { handedBack: false,
+      unread() { if (!asked) service.handedBack = true; },
+      // The hook has a connection of its own. A result can go out twice. The first
+      // request of another event can when it changes nothing or never left.
+      lost(error, url, { method }) {
+        // Studio had its time, unless this process stood still meanwhile. The hook would not ask again either.
+        if (error.name === 'AbortError' && hears(pulse)) return;
+        if (event === 'PostToolUse' || (requests === 1 && (NEVER_LEFT.has(error.code) || (error.reused && method === 'GET')))) service.handedBack = true;
+      } };
+    evidence.unread = service.unread;
+    const waits = Number(env.OSUITE_AGENT_PID);
+    const mayAsk = (url, request) => {
+      // A result counts even when the clock jumps or the agent has ended.
+      if (over || service.handedBack || (event !== 'PostToolUse' && !hears(pulse)) || (event === 'PreToolUse' && waits && !runs(waits))) return false;
+      requests++;
+      if (acts(url, request)) asked++;
+      return true;
+    };
+    const { config, deadline } = await answerEvent({ host, runtimeId, installDir, event, scope: 'user' }, async (data, settings) => {
+      // The hook would look for these in the folder that it was started in.
+      if (![data.cwd, settings.stateDir ?? '/'].every(folder => typeof folder === 'string' && path.isAbsolute(folder))) service.unread();
+      else try { opendirSync(data.cwd).closeSync(); } catch { service.unread(); }
+      return service.handedBack ? note('') : handle(data, settings);
+    }, result => result, { input: { async* [Symbol.asyncIterator]() { yield Buffer.from(input); } }, mayAsk, service,
+      started: performance.now() - Number(process.hrtime.bigint() - since) / 1e6,
+      output: reply => port.postMessage(service.handedBack ? {} : { reply }) });
+    clearTimeout(deadline);
+    over = true;
+    // Nothing else that the session knows stays here.
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    last = Date.now();
+    port.postMessage({ done: config?.hookService !== false });
   });
 }

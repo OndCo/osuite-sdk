@@ -9,7 +9,7 @@ const VERSION = 1;
 const APPLICATION_ID = 0x4f53544a;
 const MAX_DATABASE_BYTES = 256 * 1024 * 1024;
 const MAX_WAL_BYTES = 16 * 1024 * 1024;
-const MAX_SIDECAR_READS = 8;
+const SIDECAR_TIMEOUT_MS = 500;
 const STARTUP_TIMEOUT_MS = 5000;
 const WAIT = new Int32Array(new SharedArrayBuffer(4));
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -111,14 +111,17 @@ function checkFile(stat, expectedLinks = 1) {
 }
 
 function checkSidecar(path) {
-  // Concurrent first opens can retire successive rollback journals during lstat.
-  for (let read = 0; read < MAX_SIDECAR_READS; read++) {
+  // A process that retires a sidecar can lose the processor before the name is
+  // gone. On a busy computer that takes milliseconds: a time limit, not a count.
+  const deadline = performance.now() + SIDECAR_TIMEOUT_MS;
+  for (let read = 0; ; read++) {
     const stat = maybeStat(path);
     if (!stat) return;
     if (stat.nlink !== 0) return checkFile(stat);
     checkFile(stat, 0);
+    if (performance.now() >= deadline) fail('JOURNAL_PERMISSIONS');
+    if (read) Atomics.wait(WAIT, 0, 0, 1);
   }
-  fail('JOURNAL_PERMISSIONS');
 }
 
 function checkAncestor(stat) {

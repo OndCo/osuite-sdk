@@ -75,6 +75,11 @@ async function readJsonBody(response, limit) {
   } catch { return {}; }
 }
 
+// Studio has this very call already. That says nothing about access or settings.
+export const ALREADY_RECORDED = 'HOOK_OPERATION_ALREADY_RECORDED';
+// Neither does the answer that a rule blocks this call.
+export const BLOCKED_BY_RULE = 'ACTION_BLOCKED_BY_RULE';
+
 export function actionConflict(body) {
   if (!isObject(body) || !['EFFECT_UNRESOLVED', 'ALREADY_COMMITTED'].includes(body.code)
       || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
@@ -91,16 +96,22 @@ export async function hookFetch(url, { body, ...options }) {
     return fetch(url, { body, ...options });
   }
   const { Agent, request } = await (url.startsWith('https:') ? import('node:https') : import('node:http'));
-  hookFetch.agent ??= new Agent({ keepAlive: true });
+  // The service of a computer sends the next event over the same connection. An
+  // idle one goes before Studio is likely to close it. A request is never repeated
+  // here: the first one may have arrived.
+  const agent = (hookFetch.agents ??= {})[new URL(url).protocol] ??= new Agent({ keepAlive: true, timeout: 30_000 });
   options.headers = { ...options.headers, 'user-agent': 'node', 'accept-encoding': 'identity', ...(body === undefined ? {} : { 'content-length': Buffer.byteLength(body) }) };
   return new Promise((resolve, reject) => {
-    request(url, { ...options, agent: hookFetch.agent }, response => {
+    const sent = request(url, { ...options, agent }, response => {
+      hookFetch.answered = true;
       const chunks = response.on('error', () => {})[Symbol.asyncIterator]();
       const cancel = async () => { response.destroy(); };
       resolve({ status: response.statusCode, headers: { get: name => response.headers[name] ?? null },
         body: { cancel, getReader: () => ({ read: () => chunks.next(), cancel }) } });
       // It also closes without an answer, for example when the server switches protocols.
-    }).on('error', reject).on('close', () => reject(new Error('The connection closed without a response'))).end(body);
+    }).on('error', error => reject(Object.assign(error, { reused: sent.reusedSocket })))
+      .on('close', () => reject(Object.assign(new Error('The connection closed without a response'), { reused: sent.reusedSocket })));
+    sent.end(body);
   });
 }
 
@@ -198,9 +209,15 @@ export function createApiClient(config, { fetchImpl = config.fetchImpl ?? global
           if (status === 409 && method === 'POST' && endpoint === '/api/actions' && options.readActionConflict === true) {
             // A missing, unreadable or oversized explanation is still the original HTTP rejection.
             const { body } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
-            if (!signal.aborted && body?.code === 'mcp_binding_changed') return { ...failure, body: { code: body.code } };
+            if (!signal.aborted && ['mcp_binding_changed', ALREADY_RECORDED].includes(body?.code)) return { ...failure, body: { code: body.code } };
             const conflict = actionConflict(body);
             return conflict && !signal.aborted ? { ...failure, body: conflict } : failure;
+          }
+          if (status === 403 && method === 'POST' && endpoint === '/api/actions' && options.readActionConflict === true) {
+            const { body } = await readJsonBody(response, maxResponseBytes).catch(() => ({}));
+            // A limit names its own code, once here and once in its decision. A refused credential or agent has no decision like this.
+            return !signal.aborted && body?.decision?.decision === 'block' && body.code === body.decision.code && safeId(body.action_id) && body.action_id === payload.action_id
+              ? { ...failure, body: { code: BLOCKED_BY_RULE } } : failure;
           }
           await response.body?.cancel();
           return failure;

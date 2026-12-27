@@ -197,6 +197,7 @@ export function parse(argv) {
       else raw.push('--' + name, value);
     }
     const dest = globalFlag ? opts : args;
+    if (entry?.path === 'records check' && name === 'tool' && Object.hasOwn(args, name)) throw usage('Specify only one tool.');
     if (name === 'workspace' && Object.hasOwn(opts, name)) throw usage('Specify only one workspace.');
     if (type === 'repeat') (dest[name] ??= []).push(value);
     else dest[name] = value;

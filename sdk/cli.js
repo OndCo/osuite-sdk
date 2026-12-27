@@ -2217,7 +2217,7 @@ async function main() {
   if (args['no-wait'] || (args.resume && !help)) opts.json = true;
   opts.command = entry?.path;
   io = output(opts, help ? null : entry, args);
-  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'refunds', 'adapter', 'codex', 'decisions', 'logs', 'agents',
+  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'refunds', 'payments', 'records', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'confirmations', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       return io.data({ topic, text: topics[topic], ...(topic === 'agents' && agentGuide) }, topics[topic]);
@@ -2249,6 +2249,14 @@ async function main() {
   if (command === 'doctor' && (args.imports || args.from)) {
     const { checkImports } = await import('./cli/imports.mjs');
     return checkImports(pkg, args, io, opts.json);
+  }
+  if (command === 'records') {
+    const { checkRecords } = await import('./cli/records.mjs');
+    return checkRecords(parsed, io);
+  }
+  if (command === 'payments') {
+    const { checkPayments } = await import('./cli/payments.mjs');
+    return checkPayments(parsed, io);
   }
   if (command === 'refunds') {
     const { checkRefunds } = await import('./cli/refunds.mjs');

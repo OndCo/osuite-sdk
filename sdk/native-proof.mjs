@@ -1,5 +1,5 @@
 import { createPrivateKey, verify } from 'node:crypto';
-import { canonicalJson, isObject, safeId, sha256 } from './runtime/protocol.mjs';
+import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './runtime/protocol.mjs';
 import { exactFields, keyPin, openDsse, publicKeyPin, signDsse } from './governed-tools/dsse.mjs';
 import { nativeRuntimeKeyPin, verifyNativeRuntimeCall } from './governed-tools/native-evidence.mjs';
 import { isPrincipalLinkDigest, verifyPrincipalDelegation } from './governed-tools/principal-delegation.mjs';
@@ -8,6 +8,7 @@ import { ownerClosureObservation, ownerReceiptKey, verifyOwnerClosure, verifyOwn
 import { customMarker, targetAction, targetTiming, targetReceiptIssue } from './governed-tools/custom-target-receipt.mjs';
 import { checkedPlan } from './governed-tools/custom-target-engine.mjs';
 import { readbackScope } from './governed-tools/target-verification.mjs';
+import { verifyApprovalReceipt } from './governed-tools/approval-input.mjs';
 import { proofManifestPayload } from './governed-tools/proof-digest.mjs';
 import { openHybridEvidence } from './receipt-crypto.mjs';
 
@@ -158,6 +159,31 @@ function checkCustom(statement, roots, archives, authorityIds) {
   catch { return fail('INVALID_TARGET_RECEIPT'); }
 }
 
+function checkCustomDeclaration(p, ref, roots, archives, authorityIds, observedMs) {
+  const target = p.custom_target, resource = p.proof_bundle.action_envelope.native_resource;
+  const archive = target.archive ?? archives.get(ref.digest);
+  if (!archive) return fail('TARGET_ARCHIVE_MISSING');
+  const { plan, approval, revocation } = archive;
+  if (!plan?.spec || !plan.ref) return fail('INVALID_TARGET_DECLARATION');
+  if (plan.ref.engine !== 'reader.v1' || ref.engine !== plan.ref.engine) return fail('UNSUPPORTED_TARGET_ENGINE');
+  if (plan.ref.digest !== ref.digest) return fail('TARGET_DIGEST_MISMATCH');
+  try { checkedPlan(plan); } catch { return fail('INVALID_TARGET_DECLARATION'); }
+  if (archive.org_id !== p.org_id || !exactFields(approval, ['source', 'approved_by', 'approved_at', 'reason'])
+      || approval.source !== 'studio_statement' || !text(approval.approved_by) || !text(approval.reason)
+      || !instant(approval.approved_at) || Date.parse(approval.approved_at) > observedMs
+      || sha256(canonicalJson(approval)) !== target.approval_digest) return fail('INVALID_TARGET_APPROVAL');
+  if (sha256(canonicalJson(revocation)) !== target.revocation_digest || (revocation !== null
+      && (!exactFields(revocation, ['revoked_by', 'revoked_at', 'revoke_reason']) || !text(revocation.revoked_by)
+        || !text(revocation.revoke_reason) || !instant(revocation.revoked_at)
+        || revocation.revoked_at < approval.approved_at))) return fail('INVALID_TARGET_REVOCATION');
+  const pins = Array.isArray(roots?.customTargets) && roots.customTargets.filter(pin => pin?.org_id === p.org_id
+    && pin.template_id === ref.templateId && pin.version === ref.version && pin.digest === ref.digest);
+  if (pins?.length !== 1) return fail('INVALID_TARGET_PIN');
+  const key = receiptPin(roots?.owners, resource);
+  if (!key || authorityIds.includes(resource.key_id)) return fail('INVALID_READER_KEY');
+  return { plan, revocation, pins, key };
+}
+
 function verifyCustomStatement(statement, roots, archives, authorityIds) {
   const p = statement.predicate;
   const proof = p?.proof_bundle, target = p?.custom_target;
@@ -175,26 +201,9 @@ function verifyCustomStatement(statement, roots, archives, authorityIds) {
   const args = { subject, amount, currency };
   const ref = marker?.target?.ref;
   if (!ref || ref.digest !== target.digest || ref.digest !== claims.template_digest) return fail('TARGET_DIGEST_MISMATCH');
-  const archive = target.archive ?? archives.get(ref.digest);
-  if (!archive) return fail('TARGET_ARCHIVE_MISSING');
-  const { plan, approval, revocation } = archive;
-  if (!plan?.spec || !plan.ref) return fail('INVALID_TARGET_DECLARATION');
-  if (plan.ref.engine !== 'reader.v1' || ref.engine !== plan.ref.engine) return fail('UNSUPPORTED_TARGET_ENGINE');
-  if (plan.ref.digest !== ref.digest) return fail('TARGET_DIGEST_MISMATCH');
-  try { checkedPlan(plan); } catch { return fail('INVALID_TARGET_DECLARATION'); }
-  if (archive.org_id !== p.org_id || !exactFields(approval, ['source', 'approved_by', 'approved_at', 'reason'])
-      || approval.source !== 'studio_statement' || !text(approval.approved_by) || !text(approval.reason)
-      || !instant(approval.approved_at) || Date.parse(approval.approved_at) > claims.observed_ms
-      || sha256(canonicalJson(approval)) !== target.approval_digest) return fail('INVALID_TARGET_APPROVAL');
-  if (sha256(canonicalJson(revocation)) !== target.revocation_digest || (revocation !== null
-      && (!exactFields(revocation, ['revoked_by', 'revoked_at', 'revoke_reason']) || !text(revocation.revoked_by)
-        || !text(revocation.revoke_reason) || !instant(revocation.revoked_at)
-        || revocation.revoked_at < approval.approved_at))) return fail('INVALID_TARGET_REVOCATION');
-  const pins = Array.isArray(roots?.customTargets) && roots.customTargets.filter(pin => pin?.org_id === p.org_id
-    && pin.template_id === ref.templateId && pin.version === ref.version && pin.digest === ref.digest);
-  if (pins?.length !== 1) return fail('INVALID_TARGET_PIN');
-  const key = receiptPin(roots?.owners, resource);
-  if (!key || authorityIds.includes(resource.key_id)) return fail('INVALID_READER_KEY');
+  const declaration = checkCustomDeclaration(p, ref, roots, archives, authorityIds, claims.observed_ms);
+  if (declaration.code) return declaration;
+  const { plan, revocation, pins, key } = declaration;
   if (proof.schema_version !== 'osuite.proof_bundle.v1' || proof.derived_from_legacy
       || envelope.schema_version !== 'osuite.action_envelope.v1' || envelope.runtime_family !== 'sdk_tool_runtime'
       || !['running', 'failed', 'completed'].includes(original.status) || !['allow', null].includes(original.approval_decision)
@@ -583,6 +592,67 @@ function checkOwner(proof, predicate, roots, authorityIds) {
   return outcome;
 }
 
+function customRefusalIssue(p, marker, roots, archives, authorities) {
+  const { action_envelope: action, outcome } = p.proof_bundle;
+  const ref = marker.target?.ref, target = p.custom_target;
+  if (!ref || !target || ref.digest !== target.digest || !hex.test(marker.target.scope) || target.approval_redeemed_at !== null
+      || p.outcome !== 'unknown' || action.native_resource?.receipt_schema !== CUSTOM_RECEIPT_SCHEMA
+      || p.evidence_class !== 'keyed_readback') return 'INVALID_TARGET_ACTION';
+  const { code, plan } = checkCustomDeclaration(p, ref, roots, archives, authorities, Date.parse(outcome.non_execution.decided_at));
+  if (code) return code;
+  const { subject, amount, currency } = JSON.parse(action.input_summary);
+  if (action.native_resource.resource_id !== plan.spec.resourceId || !same(marker.target, customMarker(plan, marker.target.scope))
+      || toolInputDigest(plan.spec.tool, { subject, amount, currency }) !== marker.input_digest) return 'INVALID_TARGET_ACTION';
+  return null;
+}
+
+function confirmedRefusal(proof, marker, observation) {
+  const { action_envelope: action, execution, outcome, route_decision: route, policy_snapshot: policy } = proof;
+  const denial = outcome.non_execution;
+  const { source, actor_id, decided_at, previous_proof_digest: previous } = denial;
+  const reviewer = source === 'approver';
+  const status = reviewer ? 'failed' : 'blocked';
+  if (proof.proof_kind !== 'non_execution_proof' || proof.completeness_status !== 'complete'
+      || denial.decision !== 'deny' || !text(actor_id) || !text(denial.reason) || denial.action_id !== action.action_id
+      || denial.input_digest_kind !== 'tool_input' || denial.input_digest !== marker.input_digest
+      || (action.native_resource && action.native_resource.input_digest !== marker.input_digest)
+      || (action.tool_input_digest != null && action.tool_input_digest !== marker.input_digest)
+      || !instant(decided_at) || decided_at !== execution?.timestamp_end || decided_at !== outcome.timestamp_end
+      || decided_at !== observation?.timestamp_end || observation.timestamp_start > decided_at
+      || execution.status !== status || outcome.status !== status || observation.status !== status
+      || (execution.decision != null && execution.decision !== route) || outcome.resource_confirmation?.effect === 'applied'
+      || !same(observation, ownerClosureObservation(observation, route))
+      || (previous != null && (!text(previous) || !/^sha256:[0-9a-f]{64}$/.test(previous)))) return false;
+
+  const receipts = proof.approval_receipts;
+  if (!Array.isArray(receipts) || !Array.isArray(proof.approvals)) return false;
+  const approvals = [...receipts, ...proof.approvals].filter(r => ['allow', 'approve', 'approved'].includes(r.decision));
+  if (!approvals.every(r => Date.parse(r.decided_at) <= Date.parse(decided_at))) return false;
+  // A revocation or a stricter rule can still stop an approved call before release.
+  const approved = observation.approval_decision === 'allow' && Boolean(previous)
+    && receipts.some(r => r.decision === 'allow' && verifyApprovalReceipt(r, { envelope: action }).verified);
+  if (reviewer ? observation.approval_decision !== 'deny' : observation.approval_decision !== null && !approved) return false;
+
+  if (source === 'policy' || source === 'callback') {
+    const rules = (policy?.effective_rule_metadata ?? []).filter(rule => rule.outcome_action === 'block');
+    return route === 'block' && policy?.effective_decision === 'deny' && text(denial.guard_decision_id)
+      && actor_id === 'osuite_workspace_guard' && rules.some(rule => rule.rule_type === 'webhook_check') === (source === 'callback')
+      && (!rules.length || same(denial.rule_ids, rules.map(rule => rule.rule_id)));
+  }
+  // Revocation closes an existing approval request and keeps its original route.
+  if (!previous || denial.guard_decision_id != null || !['require_approval', 'require_dual_approval'].includes(route)
+      || policy?.effective_decision !== route || proof.approval_summary?.approval_state !== 'denied') return false;
+  if (source === 'revocation') return true;
+  if (!reviewer) return false;
+  const denied = receipts.filter(r => r.source === 'workspace' && r.decision === 'deny');
+  const [receipt] = denied;
+  return denied.length === 1 && receipt.actor_id === actor_id && receipt.decided_at === decided_at
+    && receipt.workflow_state === 'denied' && receipt.tool_input_digest === marker.input_digest
+    && verifyApprovalReceipt(receipt, { envelope: action }).verified
+    && (!proof.approvals.length || proof.approvals.some(vote => vote.actor_id === actor_id
+      && vote.decision === 'deny' && vote.decided_at === decided_at));
+}
+
 function checkRecord(record, proofPin, roots, authorityIds, hybrid, archives) {
   const reasons = [];
   let identity;
@@ -609,11 +679,16 @@ function checkRecord(record, proofPin, roots, authorityIds, hybrid, archives) {
   const proof = p?.proof_bundle;
   const action = proof?.action_envelope;
   const custom = statement.predicateType === CUSTOM_TARGET_PREDICATE;
+  const outcome = proof?.outcome;
+  const refusal = outcome?.non_execution && !Object.hasOwn(outcome, 'native_owner_receipt') && !Object.hasOwn(outcome, 'native_owner_closure');
   if (custom && p && opened.digest === record.payload_sha256 && statement._type === 'https://in-toto.io/Statement/v1') {
     identity = { custom, action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position };
     if (unsigned) return { ...identity, reasons, outcome: 'unknown' };
     if (p.custom_target?.archive) archives.set(p.custom_target.digest, p.custom_target.archive);
-    if (p.custom_target?.verified === false) return failRecord(p.custom_target.code || 'TARGET_ARCHIVE_MISSING');
+    // Studio marks every open custom target as missing a closure, including refusals.
+    if (p.custom_target?.verified === false && !(refusal && p.custom_target.code === 'OWNER_CLOSURE_MISSING')) {
+      return failRecord(p.custom_target.code || 'TARGET_ARCHIVE_MISSING');
+    }
   }
   let marker;
   try { marker = JSON.parse(action?.input_summary)?.osuite_native_call; } catch { return failRecord('INVALID_RECORD_BINDING'); }
@@ -625,18 +700,34 @@ function checkRecord(record, proofPin, roots, authorityIds, hybrid, archives) {
       || marker?.schema_version !== 'osuite.native_tool_call.v1'
       || ![marker.input_digest, marker.binding_digest, marker.operation_digest].every(value => typeof value === 'string' && hex.test(value))
       || !Array.isArray(statement.subject) || statement.subject.length !== 1 || statement.subject[0]?.name !== p.action_id
-      || (!custom && (proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
+      || ((!custom || refusal) && (proof.manifest?.digest !== proofDigest(proofManifestPayload(proof))
         || `sha256:${statement.subject[0]?.digest?.sha256}` !== proof.manifest.digest))) return failRecord('INVALID_RECORD_BINDING');
   const runtime = checkRuntime(record, action, marker, roots);
   const principal = checkPrincipalEvidence(action, marker, roots, runtime);
   if (runtime) reasons.push(runtime);
   if (principal && !principal.verified && principal.code !== runtime) reasons.push(principal.code);
-  const owner = custom ? checkCustom(statement, roots, archives, [...authorityIds, ...(opened.keyids || [])])
-    : checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, [...authorityIds, ...(opened.keyids || [])]);
+  const authorities = [...authorityIds, ...(opened.keyids || [])];
+  identity ??= { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position };
+  if (refusal && !reasons.length) {
+    if (!confirmedRefusal(proof, marker, p.observation)) return failRecord('INVALID_REFUSAL');
+    const { source, actor_id, decided_at } = outcome.non_execution;
+    if (!validDelegation({ ...p, input_digest: marker.input_digest, timestamp_start: p.observation.timestamp_start,
+      business_authority: action.business_authority, approval_receipts: proof.approval_receipts,
+      execution: proof.execution, outcome: 'unknown' }, roots.issuers)) return failRecord('INVALID_DELEGATION');
+    if (custom) {
+      const issue = customRefusalIssue(p, marker, roots, archives, authorities);
+      if (issue) return failRecord(issue);
+    } else if (customProof(p)) return failRecord(CUSTOM_UNSUPPORTED);
+    return { ...identity, reasons, outcome: 'refused', refusal: { source, actor_id, decided_at },
+      ...(principal?.verified ? { principal } : {}) };
+  }
+  const owner = custom ? checkCustom(statement, roots, archives, authorities)
+    : checkOwner(proof, { ...p, input_digest: marker.input_digest }, roots, authorities);
   if (!owner.verified) reasons.push(owner.code);
-  return { action_id: p.action_id, org_id: p.org_id, log_id: p.log_id, position: p.position, reasons,
+  if (owner.outcome === 'committed' && outcome.non_execution?.decision === 'deny') return failRecord('REFUSAL_OWNER_CONFLICT');
+  return { ...identity, reasons,
     evidence_class: owner.verified ? evidenceClass(action.native_resource.receipt_schema) : undefined,
-    ...(custom ? { custom: true, customTarget: owner.customTarget } : {}),
+    ...(custom ? { customTarget: owner.customTarget } : {}),
     outcome: owner.outcome ?? 'unknown', ...(principal?.verified ? { principal } : {}) };
 }
 
@@ -691,12 +782,12 @@ export function verifyNativeProofPackage({ bundles, roots, checkpoint, witnessPu
       else if (scope && position !== scope.first_position + index) issues.push('RECORD_OUT_OF_ORDER');
     }
     if (result.custom) custom.push({ verified: !issues.length });
-    const outcome = result.custom && issues.length ? 'unknown' : result.outcome;
-    outcomes[outcome]++;
+    const outcome = (result.custom || result.refusal) && issues.length ? 'unknown' : result.outcome;
+    outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
     if (result.evidence_class && !issues.length) evidenceClasses[result.evidence_class]++;
     return { index, position: position ?? null, action_id: action_id ?? null,
       ...(result.customTarget ? { customTarget: result.customTarget } : {}),
-      outcome, verified: issues.length === 0, reasons: issues,
+      outcome, ...(outcome === 'refused' ? { refusal: result.refusal } : {}), verified: issues.length === 0, reasons: issues,
       ...(result.evidence_class ? { evidence_class: result.evidence_class } : {}),
       ...(principal ? { principal } : {}) };
   });

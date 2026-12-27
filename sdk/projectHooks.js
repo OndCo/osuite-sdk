@@ -236,11 +236,161 @@ const shellQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
 
 // Codex hands the command to the login shell of the person, and fish would stop
 // at an assignment. So the command only names two files.
+// These change how Perl itself runs. The hook then does without a service.
+const PERL_SETTINGS = ['PERL5OPT', 'PERLIO', 'PERLIO_DEBUG', 'PERL_UNICODE', 'PERL_SIGNALS', 'PERL_HASH_SEED', 'PERL_HASH_SEED_DEBUG', 'PERL_PERTURB_KEYS',
+  'PERL_RAND_SEED', 'PERL_INTERNAL_RAND_SEED', 'PERL_MEM_LOG', 'PERL_DEBUG_MSTATS', 'PERL_DESTRUCT_LEVEL', 'PERL_ENCODING'].map(name => `\${${name}-}`).join('');
 const hookLauncher = node => `# Runs a hook with the Node that OSuite was installed with, or with the one in
-# PATH once an upgrade has removed that.
+# PATH once an upgrade has removed that. When the service of this computer is up,
+# osuite_send.pl hands it the event instead. Every program here has a fixed path.
 N=${shellQuote(node)}
 [ -x "$N" ] || N=node
+# Who waits for the answer. When that has ended, no approval may be used up.
+export OSUITE_AGENT_PID="$PPID"
+if [ -S "\${1%/hooks/*}/service.sock" ] && [ -x /usr/bin/perl ] && [ -z "${PERL_SETTINGS}" ] \\
+  && { true <&0 >&1; } 2>/dev/null && true 2>&2; then
+  PERL_BADLANG=0 exec /usr/bin/perl "\${0%/*}/osuite_send.pl" "$N" "$@"
+fi
 exec "$N" "$@"
+`;
+
+// Starting Node takes longer than a decision does. This starts five times as
+// fast, and hands the event to the service in sdk/runtime/hook.mjs. It is one
+// process and loads nothing: when the agent ends it, the connection closes and
+// the service stops. Whatever goes wrong, the hook runs on its own, as it does
+// without a service.
+//   to the service    length, "3 NUL script NUL seconds spent NUL place NUL NAME=value NUL ..."
+//                     length, the event
+//   from the service  - run on your own, ~ and start a new service, or + with the
+//                     answer to give if the service falls silent. Then a dot each
+//                     second, and = with the answer, or ! run on your own.
+//   an answer         exit code, length, output, length, message
+const HOOK_SENDER = `my ($node, @hook) = @ARGV;
+my ($folder, $script) = $hook[0] =~ m{^(.*)/hooks/([^/]+)$}s;
+my ($path, $input, $open, $out, $in) = ("$folder/service.sock", '', 0, '', '');
+delete $ENV{PERL_BADLANG};
+binmode $_ for *STDIN, *STDOUT, *STDERR;
+$| = 1;
+
+# The clock on the wall can jump. The service sends a dot each second, and a
+# step without one ends after a few seconds, so more than that has not gone by.
+my $dots = 0;
+sub spent { my $wall = time - $^T + 1; $wall < 1 || $wall < $dots - 3 || $wall > $dots + 9 ? $dots + 9 : $wall }
+sub stopped { print STDERR "[OSuite] The check could not start ($!). Nothing was authorized.\\n"; exit 2 }
+
+# Becomes the hook, so the agent still deals with one process. What this one has
+# read already comes from a child that only writes.
+sub alone {
+  my ($start) = @_;
+  $SIG{$_} = 'DEFAULT' for qw(PIPE ALRM);
+  $ENV{OSUITE_HOOK_SERVICE} = 0 unless $start;
+  $ENV{OSUITE_HOOK_LATE_MS} = 1000 * spent() if $open || spent() > 2;
+  if ($open) {
+    pipe(my $from, my $to) or stopped();
+    defined(my $writer = fork) or stopped();
+    if (!$writer) {
+      close $_ for $from, *STDOUT, *STDERR;
+      binmode $to;
+      print $to $input;
+      if ($open == 1) { print $to $input while sysread STDIN, $input, 65536 }
+      close $to;
+      exit;
+    }
+    close $to;
+    open STDIN, '<&', $from or stopped();
+    close $from;
+  }
+  exec { $node } $node, @hook or stopped();
+}
+
+# These act on the whole process, so a service cannot take them over.
+alone(0) if ($ENV{OSUITE_HOOK_SERVICE} // '') eq '0' or !length $script
+  or grep { /^(?:NODE_(?:OPTIONS|EXTRA|TLS|USE)|SSL_CERT|OPENSSL_|LD_)/ } keys %ENV;
+# The service has the rights of its owner. Somebody else, such as root, has others.
+alone(0) if !-o $path;
+# A container has files and a network of its own, and a sandbox has fewer rights.
+# The service answers only where it stands itself.
+my $place = (stat '/')[1];
+if ($^O eq 'linux') {
+  $place .= " $_" for map { readlink("/proc/self/ns/$_") // '' } qw(mnt net pid user);
+  if (open my $status, '<', '/proc/self/status') { while (<$status>) { $place .= " $1" if /^(?:NoNewPrivs|Seccomp):\\s*(\\d+)/ } }
+}
+my $address = $^O eq 'darwin' ? pack('CCa104', 106, 1, $path) : $^O eq 'linux' ? pack('Sa108', 1, $path) : '';
+my $server;
+alone(0) if !$address or length $path > 100 or !socket $server, 1, 1, 0;
+$SIG{PIPE} = 'IGNORE';
+$SIG{ALRM} = sub { alone(0) };
+alarm 2;
+my $failed = connect($server, $address) ? 0 : $! + 0;
+alarm 0;
+$SIG{ALRM} = 'DEFAULT';
+# No socket, or nobody behind it.
+alone($failed == 2 || $failed == ($^O eq 'darwin' ? 61 : 111)) if $failed;
+fcntl $server, 4, $^O eq 'darwin' ? 4 : 2048;
+
+# Sends $out and takes in $in until $done. Returns why it stopped before that. The
+# agent waits for 60 seconds, so a service that never comes to an end is silent too.
+sub talk {
+  my ($done, $patience) = @_;
+  until ($done->()) {
+    return 'silent' if spent() > 58;
+    # The agent has ended. Closing the connection stops the check.
+    exit 2 if $script eq 'osuite_pretool.mjs' && $ENV{OSUITE_AGENT_PID} && (getppid != $ENV{OSUITE_AGENT_PID} || ($^O eq 'darwin' && getppid == 1));
+    my ($read, $write) = ('', '');
+    vec($read, fileno $server, 1) = 1;
+    vec($read, 0, 1) = 1 if $open == 1;
+    vec($write, fileno $server, 1) = 1 if length $out;
+    my $ready = select $read, $write, undef, $patience;
+    next if $ready < 0 && $! == 4;
+    return 'silent' if $ready <= 0;
+    if (length $out && vec $write, fileno $server, 1) {
+      my $sent = syswrite $server, $out;
+      if (defined $sent) { substr($out, 0, $sent) = '' }
+      elsif ($! != 4 && $! != 11 && $! != 35) { $out = '' }
+    }
+    if ($open == 1 && vec $read, 0, 1) {
+      my $got = sysread STDIN, $input, 65536, length $input;
+      if (!$got && (defined $got || $! != 4)) { $open = 2; $out .= pack('N', length $input) . $input }
+    }
+    if (vec $read, fileno $server, 1) {
+      my $got = sysread $server, $in, 65536, length $in;
+      return 'gone' if defined $got ? !$got : $! != 4 && $! != 11 && $! != 35;
+    }
+  }
+  return '';
+}
+sub answer {
+  my ($at, @text) = (2);
+  for (1, 2) {
+    return if length $in < $at + 4;
+    my $size = unpack 'N', substr $in, $at, 4;
+    return if length $in < $at + 4 + $size;
+    push @text, substr $in, $at + 4, $size;
+    $at += 4 + $size;
+  }
+  my $code = ord substr $in, 1, 1;
+  substr($in, 0, $at) = '';
+  return [$code, @text];
+}
+sub give {
+  my ($code, $first, $second) = @{$_[0]};
+  print STDOUT $first;
+  print STDERR $second;
+  exit $code;
+}
+
+$out = join "\\0", 3, $script, spent() - 1, $place, map { "$_=$ENV{$_}" } keys %ENV;
+$out = pack('N', length $out) . $out;
+my $fallback;
+# One that says nothing hangs. The hook decides, and another service may take its place.
+alone(1) if talk(sub { $in =~ /^[-~]/ || ($in =~ /^\\+/ && ($fallback = answer())) }, 2);
+alone($in =~ /^~/) if !$fallback;
+$open = 1;
+my $answer;
+my $why = talk(sub { $dots += length $1 if $in =~ s/^(\\.+)//; $in =~ /^!/ || ($in =~ /^=/ && ($answer = answer())) }, 5);
+give($answer) if $answer;
+# What happened may be reported twice, but it must not get lost.
+give($fallback) if $why eq 'silent' && $script eq 'osuite_pretool.mjs';
+alone($why ne '');
 `;
 
 /** Locally packaged, dependency-free runtime code replaces downloaded legacy launchers. */
@@ -260,9 +410,13 @@ export function buildNodeRuntimeBootstrap(runtime, bootstrap = {}, { projectRoot
   const events = { PreToolUse: 'pretool', PostToolUse: 'posttool', SessionStart: 'session', Stop: 'stop' };
   const settings = { hooks: {} };
   const runtimeHash = crypto.createHash('sha256').update(JSON.stringify([...Object.entries(files)
-    .filter(([name]) => name.startsWith(`${directory}/runtime/`)), ...(machine?.node ? [hookLauncher('')] : [])])).digest('hex');
+    .filter(([name]) => name.startsWith(`${directory}/runtime/`)), ...(machine?.node ? [hookLauncher(''), HOOK_SENDER] : [])])).digest('hex');
   const launcher = path.join(path.resolve(projectRoot), directory, 'hooks/osuite_run.sh');
-  if (machine?.node) files[`${directory}/hooks/osuite_run.sh`] = hookLauncher(machine.node);
+  if (machine?.node) {
+    files[`${directory}/hooks/osuite_run.sh`] = hookLauncher(machine.node);
+    files[`${directory}/hooks/osuite_send.pl`] = HOOK_SENDER;
+    files[`${directory}/hooks/osuite_service.mjs`] = `import { fileURLToPath } from 'node:url';\nimport { runHookService } from '../runtime/hook.mjs';\nimport { runProjectPreTool } from '../${pretool}';\nawait runHookService({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('../', import.meta.url)), script: fileURLToPath(import.meta.url), preTool: runProjectPreTool });\n`;
+  }
   for (const [event, script] of Object.entries(events)) {
     files[`${directory}/hooks/osuite_${script}.mjs`] = `#!/usr/bin/env node\nimport { fileURLToPath } from 'node:url';\nimport { runHookCli } from '../${event === 'PreToolUse' ? pretool : 'runtime/hook.mjs'}';\nawait runHookCli({ host: ${literal(host)}, runtimeId: ${literal(runtimeId)}, installDir: fileURLToPath(new URL('..', import.meta.url)), event: ${literal(event)}${machine ? ", scope: 'user'" : ''} });\n`;
     const absolute = path.join(path.resolve(projectRoot), directory, `hooks/osuite_${script}.mjs`);

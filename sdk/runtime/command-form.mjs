@@ -1,3 +1,4 @@
+import { readPackageRoot, readPackageScripts } from './common.mjs';
 import { isObject, sha256 } from './protocol.mjs';
 
 export const MAX_SHELL_COMMAND = 64000;
@@ -61,6 +62,9 @@ export function shellJudgmentSummary(input) {
   if (typeof summary.git_push_branch === 'string' && /^\S{1,200}$/.test(summary.git_push_branch)) result.git_push_branch = summary.git_push_branch;
   if (typeof summary.git_state === 'string' && /^(?:[a-f0-9]{64}|unknown:\S{1,200})$/.test(summary.git_state)) result.git_state = summary.git_state;
   if (summary.git_push_renames === true) result.git_push_renames = true;
+  const scripts = readPackageScripts(summary.package_scripts);
+  if (scripts) result.package_scripts = scripts;
+  if (Array.isArray(scripts)) result.package_root = readPackageRoot(summary.package_root);
   const reported = summary.coding_agent_facts;
   if (isObject(reported)) {
     const facts = { schema_version: 'osuite.coding_agent_facts.v1' };

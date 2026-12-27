@@ -82,19 +82,22 @@ async function readJsonBody(response, limit2) {
     return {};
   }
 }
+var ALREADY_RECORDED = "HOOK_OPERATION_ALREADY_RECORDED";
+var BLOCKED_BY_RULE = "ACTION_BLOCKED_BY_RULE";
 function actionConflict(body) {
   if (!isObject(body) || !["EFFECT_UNRESOLVED", "ALREADY_COMMITTED"].includes(body.code) || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
   return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
 }
-async function hookFetch(url, { body, ...options }) {
+async function hookFetch(url, { body, ...options2 }) {
   if (process.env.NODE_USE_ENV_PROXY || /(^|\s)(--use-env-proxy|--import|--require|-r|--loader|--experimental-loader)\b/.test([process.env.NODE_OPTIONS, ...process.execArgv].join(" "))) {
-    return fetch(url, { body, ...options });
+    return fetch(url, { body, ...options2 });
   }
   const { Agent, request } = await (url.startsWith("https:") ? import("node:https") : import("node:http"));
-  hookFetch.agent ??= new Agent({ keepAlive: true });
-  options.headers = { ...options.headers, "user-agent": "node", "accept-encoding": "identity", ...body === void 0 ? {} : { "content-length": Buffer.byteLength(body) } };
+  const agent = (hookFetch.agents ??= {})[new URL(url).protocol] ??= new Agent({ keepAlive: true, timeout: 3e4 });
+  options2.headers = { ...options2.headers, "user-agent": "node", "accept-encoding": "identity", ...body === void 0 ? {} : { "content-length": Buffer.byteLength(body) } };
   return new Promise((resolve, reject) => {
-    request(url, { ...options, agent: hookFetch.agent }, (response) => {
+    const sent = request(url, { ...options2, agent }, (response) => {
+      hookFetch.answered = true;
       const chunks = response.on("error", () => {
       })[Symbol.asyncIterator]();
       const cancel = async () => {
@@ -105,7 +108,8 @@ async function hookFetch(url, { body, ...options }) {
         headers: { get: (name) => response.headers[name] ?? null },
         body: { cancel, getReader: () => ({ read: () => chunks.next(), cancel }) }
       });
-    }).on("error", reject).on("close", () => reject(new Error("The connection closed without a response"))).end(body);
+    }).on("error", (error) => reject(Object.assign(error, { reused: sent.reusedSocket }))).on("close", () => reject(Object.assign(new Error("The connection closed without a response"), { reused: sent.reusedSocket })));
+    sent.end(body);
   });
 }
 var signingKey;
@@ -125,7 +129,7 @@ function createApiClient(config, {
   maxResponseBytes = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? 1048576 : 262144
 } = {}) {
   return {
-    async request(method, endpoint, body, options = {}) {
+    async request(method, endpoint, body, options2 = {}) {
       const baseUrl = validatedBaseUrl(config.baseUrl, config);
       if (!baseUrl) return { ok: false, status: 0, error: "invalid_base_url" };
       if (!config.apiKey) return { ok: false, status: 0, error: "not_configured" };
@@ -149,8 +153,8 @@ function createApiClient(config, {
         try {
           const key = privateKeyFor(config.privateKeyBase64);
           if (key) {
-            if (method === "PUT" && options.mcp_destination_capability) {
-              const mcp_destination_capability = options.mcp_destination_capability;
+            if (method === "PUT" && options2.mcp_destination_capability) {
+              const mcp_destination_capability = options2.mcp_destination_capability;
               extension["x-osuite-mcp-destination-capability"] = mcp_destination_capability;
               extension["x-osuite-mcp-destination-signature"] = sign(
                 key.asymmetricKeyType === "ed25519" ? null : "sha256",
@@ -171,9 +175,9 @@ function createApiClient(config, {
         }
       }
       const controller = new AbortController();
-      const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
-      const totalMs = Math.max(1, Math.min(options.timeoutMs ?? timeoutMs, 3e4));
-      const headMs = Math.max(1, Math.min(options.headersTimeoutMs ?? totalMs, totalMs));
+      const signal = options2.signal ? AbortSignal.any([controller.signal, options2.signal]) : controller.signal;
+      const totalMs = Math.max(1, Math.min(options2.timeoutMs ?? timeoutMs, 3e4));
+      const headMs = Math.max(1, Math.min(options2.headersTimeoutMs ?? totalMs, totalMs));
       const started = performance.now();
       let timer = setTimeout(() => controller.abort(), headMs);
       let status = 0;
@@ -186,7 +190,7 @@ function createApiClient(config, {
             ...extension,
             "content-type": "application/json",
             "x-api-key": config.apiKey,
-            ...options.confirmRegistration ? { "x-osuite-hook-registration": "v1" } : {},
+            ...options2.confirmRegistration ? { "x-osuite-hook-registration": "v1" } : {},
             ...config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY ? { "x-osuite-runtime-capability": RULE_ROLLOUT_CAPABILITY } : {},
             ...config.ruleRollout?.enabled ? { "x-osuite-rule-rollout-version": String(config.ruleRollout.version) } : {}
           },
@@ -203,26 +207,30 @@ function createApiClient(config, {
           timer = setTimeout(() => controller.abort(), Math.max(1, totalMs - elapsed));
         }
         const ok = status >= 200 && status < 300;
-        if (!ok && !(status === 403 && options.readForbiddenBody === true)) {
+        if (!ok && !(status === 403 && options2.readForbiddenBody === true)) {
           const retryAfter = response.headers?.get("retry-after");
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || "") && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           const failure2 = { ok: false, status, error: "http_error", ...retryAfterSeconds !== null ? { retryAfterSeconds } : {} };
-          if (status === 409 && method === "POST" && endpoint === "/api/actions" && options.readActionConflict === true) {
+          if (status === 409 && method === "POST" && endpoint === "/api/actions" && options2.readActionConflict === true) {
             const { body: body2 } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
-            if (!signal.aborted && body2?.code === "mcp_binding_changed") return { ...failure2, body: { code: body2.code } };
+            if (!signal.aborted && ["mcp_binding_changed", ALREADY_RECORDED].includes(body2?.code)) return { ...failure2, body: { code: body2.code } };
             const conflict = actionConflict(body2);
             return conflict && !signal.aborted ? { ...failure2, body: conflict } : failure2;
+          }
+          if (status === 403 && method === "POST" && endpoint === "/api/actions" && options2.readActionConflict === true) {
+            const { body: body2 } = await readJsonBody(response, maxResponseBytes).catch(() => ({}));
+            return !signal.aborted && body2?.decision?.decision === "block" && body2.code === body2.decision.code && safeId(body2.action_id) && body2.action_id === payload.action_id ? { ...failure2, body: { code: BLOCKED_BY_RULE } } : failure2;
           }
           await response.body?.cancel();
           return failure2;
         }
-        const { body: parsed, reasonCode } = await readJsonBody(response, maxResponseBytes);
-        if (parsed === void 0) return { ok: false, status, error: "invalid_response", ...reasonCode ? { reasonCode } : {} };
+        const { body: parsed2, reasonCode } = await readJsonBody(response, maxResponseBytes);
+        if (parsed2 === void 0) return { ok: false, status, error: "invalid_response", ...reasonCode ? { reasonCode } : {} };
         if (headMs < totalMs && (controller.signal.aborted || performance.now() - started >= totalMs)) {
           return { ok: false, status, error: "timeout" };
         }
-        if (!isObject(parsed)) return { ok: false, status, error: "invalid_response" };
-        return ok ? { ok, status, body: parsed } : { ok, status, body: parsed, error: "http_error" };
+        if (!isObject(parsed2)) return { ok: false, status, error: "invalid_response" };
+        return ok ? { ok, status, body: parsed2 } : { ok, status, body: parsed2, error: "http_error" };
       } catch (error) {
         if (signal.aborted && !controller.signal.aborted) return { ok: false, status, error: "aborted" };
         return { ok: false, status, error: controller.signal.aborted ? "timeout" : status ? "invalid_response" : transientTransport(error) ? "transport_failure" : "request_failed" };
@@ -283,11 +291,11 @@ function parseMcpToml(text, check) {
     pos += value2.length;
     return value2;
   }
-  function space(lines = false) {
+  function space(lines2 = false) {
     do {
       match(/[ \t]*/y);
-      if (lines && text[pos] === "#") match(/#[^\n]*/y);
-    } while (lines && (take("\r\n") || take("\n")));
+      if (lines2 && text[pos] === "#") match(/#[^\n]*/y);
+    } while (lines2 && (take("\r\n") || take("\n")));
   }
   function string2(key = false) {
     const quote = text[pos++];
@@ -320,18 +328,18 @@ function parseMcpToml(text, check) {
     requireSyntax(false);
   }
   function keys() {
-    const path10 = [];
+    const path11 = [];
     do {
       space();
       const name = text[pos] === '"' || text[pos] === "'" ? string2(true) : match(/[\w-]+/y);
-      requireSyntax(name && path10.length < 64);
-      path10.push(name);
+      requireSyntax(name && path11.length < 64);
+      path11.push(name);
       space();
     } while (take("."));
-    return path10;
+    return path11;
   }
-  function descend(parent, path10) {
-    for (const key of path10) {
+  function descend(parent, path11) {
+    for (const key of path11) {
       let child = parent[key] ??= table();
       if (lists.has(child)) child = child.at(-1);
       requireSyntax(child && Object.getPrototypeOf(child) === null && !inline.has(child));
@@ -340,8 +348,8 @@ function parseMcpToml(text, check) {
     return parent;
   }
   function assign(parent, depth) {
-    const path10 = keys(), name = path10.pop();
-    const target = descend(parent, path10);
+    const path11 = keys(), name = path11.pop();
+    const target = descend(parent, path11);
     requireSyntax(!Object.hasOwn(target, name) && take("="));
     space();
     target[name] = value(depth);
@@ -375,9 +383,9 @@ function parseMcpToml(text, check) {
   while (pos < text.length) {
     check();
     if (take("[")) {
-      const list = take("["), path10 = keys(), name = path10.pop();
+      const list = take("["), path11 = keys(), name = path11.pop();
       requireSyntax(take(list ? "]]" : "]"));
-      const parent = descend(root, path10);
+      const parent = descend(root, path11);
       if (list) {
         if (!Object.hasOwn(parent, name)) lists.add(parent[name] = []);
         requireSyntax(lists.has(parent[name]));
@@ -523,9 +531,9 @@ function observed(def, source, host, detail) {
 }
 async function pluginServers({ host, pluginRoot, read, name }) {
   if (!pluginRoot) return {};
-  const manifest = await read(path.join(pluginRoot, "." + host + "-plugin", "plugin.json"));
+  const manifest2 = await read(path.join(pluginRoot, "." + host + "-plugin", "plugin.json"));
   const result3 = /* @__PURE__ */ Object.create(null);
-  const refs = [host === "claude" ? ".mcp.json" : "mcp.json", ...[manifest?.mcpServers ?? []].flat()];
+  const refs = [host === "claude" ? ".mcp.json" : "mcp.json", ...[manifest2?.mcpServers ?? []].flat()];
   for (const ref of refs) {
     let file = ref;
     if (typeof ref === "string") {
@@ -538,7 +546,7 @@ async function pluginServers({ host, pluginRoot, read, name }) {
     Object.assign(result3, servers);
   }
   if (host === "codex") {
-    if (manifest?.apps === "./.app.json" || manifest?.apps === ".app.json") {
+    if (manifest2?.apps === "./.app.json" || manifest2?.apps === ".app.json") {
       const apps = (await read(path.join(pluginRoot, ".app.json")))?.apps;
       if (own(apps, name) !== void 0) {
         if (Object.hasOwn(result3, name)) throw ambiguous;
@@ -547,8 +555,8 @@ async function pluginServers({ host, pluginRoot, read, name }) {
     }
     return result3;
   }
-  if (!manifest?.name) return {};
-  return Object.fromEntries(Object.entries(result3).map(([key, def]) => ["plugin:" + manifest.name + ":" + key, def]));
+  if (!manifest2?.name) return {};
+  return Object.fromEntries(Object.entries(result3).map(([key, def]) => ["plugin:" + manifest2.name + ":" + key, def]));
 }
 async function claude(ctx) {
   const { root, home, env, read, name, source, managed, check, explicit } = ctx;
@@ -677,7 +685,10 @@ async function collectMcpDestination(data, config, { env = process.env, managedD
     observed_at: (/* @__PURE__ */ new Date()).toISOString()
   };
   if (!base.server_name) return { ...base, ...ambiguous };
-  const failure2 = { ...base, evidence_state: "unreadable" };
+  const unread2 = () => {
+    config.service?.unread();
+    return { ...base, evidence_state: "unreadable" };
+  };
   const check = () => requireConfig(performance.now() < deadline);
   async function collect() {
     const home = env.HOME || homedir(), cwd = path.resolve(data.cwd || process.cwd());
@@ -699,26 +710,27 @@ async function collectMcpDestination(data, config, { env = process.env, managedD
     };
     const match = report?.built_in ? missing : await (host === "claude" ? claude(ctx) : codex(ctx));
     check();
-    const evidence = match.evidence_state ? match : observed(match.def, match.source, host, env.OSUITE_MCP_DESTINATION_DETAIL === "host");
+    const evidence2 = match.evidence_state ? match : observed(match.def, match.source, host, env.OSUITE_MCP_DESTINATION_DETAIL === "host");
     check();
-    return { ...base, ...evidence };
+    return { ...base, ...evidence2 };
   }
   let timer;
   try {
     return await Promise.race([collect(), new Promise((resolve) => {
-      timer = setTimeout(() => resolve(failure2), Math.max(0, deadline - performance.now()));
+      timer = setTimeout(() => resolve(unread2()), Math.max(0, deadline - performance.now()));
     })]);
   } catch (error) {
-    return error === ambiguous ? { ...base, ...ambiguous } : failure2;
+    return error === ambiguous ? { ...base, ...ambiguous } : unread2();
   } finally {
     clearTimeout(timer);
   }
 }
 
 // sdk/runtime/hook.mjs
-import { homedir as homedir3 } from "node:os";
-import path9 from "node:path";
-import { writeSync } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import path10 from "node:path";
+import { spawn, spawnSync as spawnSync3 } from "node:child_process";
+import { existsSync, lstatSync as lstatSync2, mkdirSync, opendirSync, readFileSync as readFileSync2, readdirSync, readlinkSync, renameSync, rmdirSync, statSync as statSync3, unlinkSync, writeSync } from "node:fs";
 import { randomBytes, randomUUID as randomUUID4 } from "node:crypto";
 
 // sdk/runtime/state.mjs
@@ -1142,7 +1154,8 @@ function loadRuntimeConfig({ installDir, env = process.env, host = "claude", run
     runtimePermissionMode: get("RUNTIME_PERMISSION_MODE"),
     stateDir: get("STATE_DIR") || void 0,
     captureToolInput: get("CAPTURE_TOOL_INPUT", "summary"),
-    allowInsecureHttp: get("ALLOW_INSECURE_HTTP") === "1"
+    allowInsecureHttp: get("ALLOW_INSECURE_HTTP") === "1",
+    hookService: get("HOOK_SERVICE") !== "0"
   };
 }
 
@@ -1152,9 +1165,9 @@ var POSTURE_SCHEMA = "osuite.runtime_posture.v1";
 var MAX_FRESHNESS_MS = 3e5;
 var MODE_STRENGTH = { observe: 0, enforce: 1, strict: 2 };
 var OBSERVE_WARNING = "Observe only: actions are not blocked and approvals are not enforced.";
-function effectiveMode(local, remote) {
-  const localWins = !remote || MODE_STRENGTH[local] > MODE_STRENGTH[remote];
-  const mode = localWins ? local : remote;
+function effectiveMode(local2, remote) {
+  const localWins = !remote || MODE_STRENGTH[local2] > MODE_STRENGTH[remote];
+  const mode = localWins ? local2 : remote;
   return {
     mode,
     mode_source: localWins ? "local" : "remote",
@@ -1191,15 +1204,15 @@ function localPosture(config) {
     approval_timeout_seconds: config.approvalTimeoutSeconds || 600
   };
 }
-function offlinePosture(local, cached) {
-  if (!cached) return local;
+function offlinePosture(local2, cached) {
+  if (!cached) return local2;
   return {
     ...cached,
-    mode: MODE_STRENGTH[local.mode] > MODE_STRENGTH[cached.mode] ? local.mode : cached.mode,
-    on_guard_unavailable: local.on_guard_unavailable === "block" || cached.on_guard_unavailable === "block" ? "block" : "allow",
-    require_signature: local.require_signature || cached.require_signature,
-    require_assumption_capture: local.require_assumption_capture || cached.require_assumption_capture,
-    approval_timeout_seconds: Math.min(local.approval_timeout_seconds, cached.approval_timeout_seconds)
+    mode: MODE_STRENGTH[local2.mode] > MODE_STRENGTH[cached.mode] ? local2.mode : cached.mode,
+    on_guard_unavailable: local2.on_guard_unavailable === "block" || cached.on_guard_unavailable === "block" ? "block" : "allow",
+    require_signature: local2.require_signature || cached.require_signature,
+    require_assumption_capture: local2.require_assumption_capture || cached.require_assumption_capture,
+    approval_timeout_seconds: Math.min(local2.approval_timeout_seconds, cached.approval_timeout_seconds)
   };
 }
 function validDocument(value, config, now, allowExpired = false) {
@@ -1320,10 +1333,10 @@ function savePosture(config, store, document, { id, generation }, now) {
     return previous && (Date.parse(previous.issued_at) > Date.parse(document.issued_at) || !preservesRolloutFloor(previous, document)) ? value : signedCache(document, config, generation, false, id);
   }), config, now);
 }
-function keptPosture(config, { store, now = Date.now() }, local) {
+function keptPosture(config, { store, now = Date.now() }, local2) {
   const rejectionFence = captureRejectionFence(config, store);
   const document = readEntry(store, config, now)?.document;
-  if (!rejectionFence.valid || rejectionFence.rejected || document?.hook_start !== HOOK_START_CAPABILITY || document.rule_rollout?.enabled || effectiveMode(local, document.posture.mode).mode === "observe") return null;
+  if (!rejectionFence.valid || rejectionFence.rejected || document?.hook_start !== HOOK_START_CAPABILITY || document.rule_rollout?.enabled || effectiveMode(local2, document.posture.mode).mode === "observe") return null;
   return {
     available: true,
     blocked: false,
@@ -1346,11 +1359,11 @@ function keptPosture(config, { store, now = Date.now() }, local) {
     }
   };
 }
-async function resolveRemotePosture(config, dependencies) {
-  const local = config.mode === config.defaultMode ? null : config.mode;
-  const result3 = dependencies.kept && keptPosture(config, dependencies, local) || await readRemotePosture(config, dependencies, local);
+async function resolveRemotePosture(config, dependencies2) {
+  const local2 = config.mode === config.defaultMode ? null : config.mode;
+  const result3 = dependencies2.kept && keptPosture(config, dependencies2, local2) || await readRemotePosture(config, dependencies2, local2);
   const remote = result3.remote_mode ?? (result3.source === "remote" ? result3.posture.mode : null);
-  const selected = remote ? effectiveMode(local, remote) : effectiveMode(result3.posture.mode, null);
+  const selected = remote ? effectiveMode(local2, remote) : effectiveMode(result3.posture.mode, null);
   const posture = { ...result3.posture, mode: selected.mode };
   if (remote && selected.mode_source === "local") {
     if (config.guardFailureMode === "block") posture.on_guard_unavailable = "block";
@@ -1362,12 +1375,12 @@ async function resolveRemotePosture(config, dependencies) {
     ...result3,
     posture,
     mode_source: selected.mode_source,
-    local_mode: local,
+    local_mode: local2,
     remote_mode: remote,
     ...selected.warning ? { warning: selected.warning } : {}
   };
 }
-async function readRemotePosture(config, { api, store, now = Date.now() }, local) {
+async function readRemotePosture(config, { api, store, now = Date.now() }, local2) {
   const capable = config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY;
   const startedFence = readFence(store, config);
   if (!startedFence.valid) return { available: false, blocked: true, source: "unavailable", posture: localPosture(config), revision: null };
@@ -1406,7 +1419,7 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   }
   const query = new URLSearchParams({ agent_id: config.agentId });
   if (config.provider) query.set("provider", config.provider);
-  if (local) query.set("local_mode", local);
+  if (local2) query.set("local_mode", local2);
   const response = await api.request("GET", `/api/runtimes/${encodeURIComponent(config.runtimeId)}/posture?${query}`, void 0, { timeoutMs: 2e3 });
   const validResponse = response.ok && response.status === 200 && validDocument(response.body, config, now) && (!capable || matchesAcknowledgement(response.body, acknowledged));
   const rejected = !validResponse && !isTransientFailure(response);
@@ -1480,29 +1493,373 @@ async function readRemotePosture(config, { api, store, now = Date.now() }, local
   };
 }
 
-// sdk/runtime/context.mjs
-import path8 from "node:path";
+// sdk/runtime/package-scripts.mjs
+import { closeSync as closeSync2, constants as constants3, fstatSync as fstatSync2, openSync as openSync2, readSync, realpathSync as realpathSync2, statSync as statSync2 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import path7 from "node:path";
 
-// sdk/runtime/command-form.mjs
-var MAX_SHELL_COMMAND = 64e3;
-function splitsPair(text, at) {
-  return /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at]);
+// sdk/runtime/common.mjs
+var MEASURES = [
+  { split: (text) => text.split(""), join: (units) => units.join("") },
+  { split: (text) => Array.from(text), join: (units) => units.join("") },
+  {
+    split: (text) => Array.from(new TextEncoder().encode(text), (byte) => String.fromCharCode(byte)),
+    join: (units) => new TextDecoder().decode(Uint8Array.from(units, (unit) => unit.charCodeAt(0)))
+  }
+];
+function codeFields(text, { split, join }, last) {
+  const found = {}, units = split(text);
+  for (let at = 0; at < units.length; ) {
+    const [, id, size] = /^(\d\d)(\d\d)$/.exec(units.slice(at, at + 4).join("")) || [];
+    const value = units.slice(at + 4, at + 4 + Number(size));
+    if (!id || value.length !== Number(size) || Object.hasOwn(found, id)) return null;
+    found[id] = join(value);
+    at += 4 + value.length;
+    if (id === last) return { found, text: join(units.slice(0, at)) };
+  }
+  return last ? null : { found };
 }
-function shellGoal(tool2, command) {
-  const prefix = tool2 + ": ";
-  if (prefix.length + command.length <= 2e3) return { declared_goal: prefix + command };
-  const head = splitsPair(command, 1200) ? 1199 : 1200;
-  const tail = command.length - (splitsPair(command, command.length - 500) ? 499 : 500);
-  const digest = sha256(command);
-  return {
-    declared_goal: prefix + command.slice(0, head) + " \u2026 [" + (tail - head) + " characters omitted; sha256 " + digest + "] \u2026 " + command.slice(tail),
-    command_form: { kind: "shell_long_v1", command_length: command.length, command_sha256: digest }
+function checksum(text) {
+  let sum = 65535;
+  for (const byte of new TextEncoder().encode(text)) {
+    sum ^= byte << 8;
+    for (let bit = 0; bit < 8; bit++) sum = (sum & 32768 ? sum << 1 ^ 4129 : sum << 1) & 65535;
+  }
+  return sum.toString(16).toUpperCase().padStart(4, "0");
+}
+var CODE_START = "000201";
+var UNREAD_CODE = "00020163040000";
+var LOOKS_LIKE_CODE = /^000201(?:0102\d\d)?(?:(?:2[6-9]|[34]\d|5[01])\d\d00\d\d[a-z]|(?:0[2-9]|1\d|2[0-5])\d\d[^]{0,600}5802[a-z]{2}59)|^000201(?:\d{4}[^]*)?6304\s*[0-9a-f]{4}\s*$/i;
+var ENDS_LIKE_CODE = /5802[a-z]{2}59\d\d[^|]{1,99}?60\d\d/i;
+var GAP = String.raw`[^\p{L}\p{N}]{0,40}`;
+var MAY_HOLD_CODE = new RegExp([...CODE_START].join(GAP) + "|5802[a-z]{2}59", "iu");
+var MOST_CODES = 50;
+var MOST_STARTS = 2e3;
+function readCode(text) {
+  for (const measure of /[^\0-\x7f]/.test(text) ? MEASURES : MEASURES.slice(0, 1)) {
+    const read = codeFields(text, measure, "63");
+    if (!read || !/^[0-9a-f]{4}$/i.test(read.found[63]) || checksum(read.text.slice(0, -4)) !== read.found[63].toUpperCase()) continue;
+    return { text: read.text, fields: read.found, inside: (value) => codeFields(value || "", measure)?.found };
+  }
+  return null;
+}
+var SENT_CODES = /* @__PURE__ */ Symbol("sent payment codes");
+function* textsIn(value, sent) {
+  const left = [[value, ""]];
+  while (left.length) {
+    const [part, place] = left.pop();
+    if (typeof part === "string") yield [part, place];
+    else if (part && typeof part === "object") {
+      if (part[SENT_CODES]) sent.push(...part[SENT_CODES]);
+      const parts = Object.values(part), list = Array.isArray(part);
+      for (let at = parts.length - 1; at >= 0; at--) left.push([parts[at], list ? `${place}${at}/` : place]);
+    }
+  }
+}
+function findPaymentCodes(value) {
+  const codes = /* @__PURE__ */ new Map();
+  const sent = [];
+  let unread2 = false, starts = 0;
+  const scan2 = (text, place, last) => {
+    let rest = "", from = 0;
+    const here = /* @__PURE__ */ new Set();
+    for (let at = text.indexOf(CODE_START); at >= 0; at = text.indexOf(CODE_START, at)) {
+      if (++starts > MOST_STARTS || codes.size > MOST_CODES) {
+        unread2 = true;
+        break;
+      }
+      const part = text.slice(at, at + 1024), read = readCode(part);
+      if (read) {
+        const code = codes.get(read.text) || { ...read, again: false, seen: [] }, alone = text.trim().length === read.text.length;
+        code.again ||= here.has(read.text) || code.seen.some((other) => alone && other.alone || !(other.place.startsWith(place) || place.startsWith(other.place)));
+        if (!code.again) code.seen.push({ place, alone });
+        here.add(read.text);
+        codes.set(read.text, code);
+        rest += `${text.slice(from, at)}|`;
+        at = from = at + read.text.length;
+        continue;
+      }
+      if (last && LOOKS_LIKE_CODE.test(part)) unread2 = true;
+      at += CODE_START.length;
+    }
+    return rest + text.slice(from);
   };
+  for (const [text, place] of value && typeof value === "object" ? textsIn(value, sent) : []) {
+    if (!MAY_HOLD_CODE.test(text)) continue;
+    const rest = scan2(scan2(scan2(text, place).replace(/\\\r?\n|['"\\]+/g, ""), place).replace(/[\s\p{C}]+/gu, ""), place, true);
+    if (ENDS_LIKE_CODE.test(rest)) unread2 = true;
+  }
+  const known = /* @__PURE__ */ new Set();
+  for (const text of sent) {
+    const read = typeof text === "string" && text !== UNREAD_CODE && text.length <= 1024 ? readCode(text) : null;
+    if (!read) {
+      unread2 = true;
+      continue;
+    }
+    const code = codes.get(read.text) || { ...read, again: false };
+    code.again ||= known.has(read.text);
+    known.add(read.text);
+    codes.set(read.text, code);
+  }
+  return { codes: [...codes.values()], unread: unread2 };
+}
+function readPackageScripts(value) {
+  if (value === void 0 || value === "unknown") return value;
+  if (!Array.isArray(value) || !value.length || value.length > 8) return "unknown";
+  let left = 1500;
+  const scripts = [];
+  for (const item of value) {
+    const { name, text, sha256: sha2562, cut, more, secret } = item ?? {};
+    if (typeof name !== "string" || !name || name.length > 300 || typeof sha2562 !== "string" || !/^[a-f0-9]{64}$/.test(sha2562) || secret !== void 0 && (typeof secret !== "boolean" || !cut || text !== void 0) || more !== void 0 && typeof more !== "boolean" || cut !== void 0 && typeof cut !== "boolean" || text !== void 0 && (typeof text !== "string" || text.length > Math.min(left, 600))) return "unknown";
+    if (scripts.some((script) => script.name === name)) return "unknown";
+    left -= text?.length ?? 0;
+    scripts.push({ name, ...text !== void 0 && { text }, sha256: sha2562, ...cut && { cut }, ...secret && { secret }, ...more && { more } });
+  }
+  return scripts;
+}
+function packageScriptIdentity(value) {
+  const scripts = readPackageScripts(value);
+  return Array.isArray(scripts) ? scripts.map(({ name, sha256: sha2562, more }) => ({ name, sha256: sha2562, ...more && { more } })) : scripts;
+}
+var SECURITY_PATTERNS = [
+  { name: "api_key_generic", pattern: /(?:api[_-]?key|apikey)\s*[:=]\s*['"]?([A-Za-z0-9_\-]{16,})['"]?/gi, category: "api_key", severity: "critical" },
+  { name: "aws_access_key", pattern: /AKIA[0-9A-Z]{16}/g, category: "cloud_credential", severity: "critical" },
+  { name: "aws_secret_key", pattern: /(?:aws)?[_-]?secret[_-]?(?:access)?[_-]?key\s*[:=]\s*['"]?([A-Za-z0-9/+=]{40})['"]?/gi, category: "cloud_credential", severity: "critical" },
+  { name: "osuite_key", pattern: /nd_im_[A-Za-z0-9_-]{20,}/g, category: "api_key", severity: "critical" },
+  { name: "github_token", pattern: /(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{36,})/g, category: "token", severity: "critical" },
+  { name: "gitlab_token", pattern: /glpat-[A-Za-z0-9_-]{20,}/g, category: "token", severity: "critical" },
+  { name: "npm_token", pattern: /\bnpm_[A-Za-z0-9]{36}\b/g, category: "token", severity: "critical" },
+  { name: "google_key", pattern: /AIza[A-Za-z0-9_-]{35}/g, category: "api_key", severity: "critical" },
+  { name: "openai_key", pattern: /(?<![A-Za-z0-9])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})/g, category: "api_key", severity: "critical" },
+  { name: "anthropic_key", pattern: /sk-ant-[A-Za-z0-9_\-]{20,}/g, category: "api_key", severity: "critical" },
+  { name: "stripe_key", pattern: /(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{24,}/g, category: "api_key", severity: "critical" },
+  { name: "slack_token", pattern: /xox[bpsar]-[A-Za-z0-9\-]{10,}/g, category: "token", severity: "critical" },
+  { name: "jwt_token", pattern: /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, category: "token", severity: "high" },
+  { name: "private_key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g, category: "private_key", severity: "critical" },
+  { name: "password_field", pattern: /(?:password|passwd|pwd)\s*[:=]\s*['"]([^'"]{6,})['"]?/gi, category: "password", severity: "high" },
+  { name: "bearer_token", pattern: /Bearer\s+[A-Za-z0-9_\-\.]{20,}/g, category: "token", severity: "high" },
+  { name: "database_url", pattern: /(?:postgres|mysql|mongodb|redis):\/\/[^\s'"]{10,}/gi, category: "connection_string", severity: "critical" }
+];
+
+// sdk/runtime/git.mjs
+import { spawnSync as spawnSync2 } from "node:child_process";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import path5 from "node:path";
+var evidence = { unread() {
+} };
+var absent = (error) => ["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code) || evidence.unread();
+var holdsGit = (folder) => {
+  try {
+    return Boolean(statSync(path5.join(folder, ".git")));
+  } catch (error) {
+    absent(error);
+    return false;
+  }
+};
+function collectGitPublication(command, cwd = process.cwd(), env = process.env) {
+  const match = /^git push ([A-Za-z0-9][A-Za-z0-9_-]*) ([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(command);
+  if (!match || match[0] !== command || ["GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some((key) => env[key])) return null;
+  const [, remote, branch] = match;
+  const deadline = performance.now() + 1500;
+  function git(args, optional = false) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error("Git evidence deadline");
+    const result3 = spawnSync2("git", args, { cwd, env, encoding: "utf8", timeout: Math.min(500, remaining), maxBuffer: 65536, windowsHide: true });
+    if (result3.error) throw new Error("Git evidence unavailable");
+    if (optional && result3.status === 1) return "";
+    if (result3.status !== 0) throw new Error("Git evidence unavailable");
+    return result3.stdout.trim();
+  }
+  try {
+    for (const [key, allowed] of [
+      [`remote.${remote}.mirror`, ["", "false"]],
+      ["push.followTags", ["", "false"]],
+      ["push.recurseSubmodules", ["", "no"]],
+      [`remote.${remote}.receivepack`, [""]],
+      ["push.pushOption", [""]]
+    ]) {
+      if (!allowed.includes(git(["config", "--get-all", key], true))) return null;
+    }
+    const urls = git(["remote", "get-url", "--push", "--all", remote]).split(/\r?\n/);
+    if (urls.length !== 1) return null;
+    const repository = /^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0]);
+    if (!repository) return null;
+    const commit = git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
+    return {
+      schema_version: "osuite.git_publication.v1",
+      repository: `github.com/${repository[1]}`,
+      remote,
+      branch,
+      working_directory: realpathSync(cwd),
+      push_url: urls[0],
+      source_commit: commit,
+      command
+    };
+  } catch {
+    evidence.unread();
+    return null;
+  }
+}
+var LEAVES_FOLDER = /(?:^|[\s;&|({'"`])(?:cd|chdir|pushd)(?:[\s<>&]|$)|\sgit\s+-C\b|^git\s+-C\b|--git-dir|--work-tree|(?:^|[\s;&|({'"`])(?:env|sudo)(?=\s)[^;|&\n]*?\s(?:-\w*[CD]|--chdir)|-execdir\b|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CONFIG\w*)=/;
+function currentProject(folder, opened = null) {
+  const root = projectRoot(folder, opened)?.root;
+  return root ? { id: sha256(root).slice(0, 16), name: path5.basename(root).slice(0, 80) || root } : null;
+}
+var sameProject = (one, other) => one !== null && other !== null && projectRoot(one)?.root === projectRoot(other)?.root;
+function projectFolder(folder, opened = null) {
+  const found = projectRoot(folder, opened);
+  if (!found) return null;
+  const { root, start, real } = found, up = path5.relative(root, start).split(path5.sep).filter(Boolean).length;
+  const written = path5.resolve(folder, ...Array(up).fill(".."));
+  return real(written) === root ? written : root;
+}
+function projectRoot(folder, opened = null) {
+  if (typeof folder !== "string" || !path5.isAbsolute(folder)) return null;
+  const real = (value) => {
+    try {
+      return realpathSync(value);
+    } catch (error) {
+      absent(error);
+      const above = path5.dirname(value);
+      return above === value ? value : path5.join(real(above), path5.basename(value));
+    }
+  };
+  const start = real(folder), session = typeof opened === "string" && path5.isAbsolute(opened) ? real(opened) : null;
+  let root = session && !path5.relative(session, start).startsWith("..") ? session : start;
+  for (let at = start; ; at = path5.dirname(at)) {
+    if (holdsGit(at)) {
+      root = at;
+      break;
+    }
+    if (at === path5.dirname(at)) break;
+  }
+  return { root, start, real };
+}
+var QUOTED = /'[^']*'|"(?:\\[^]|[^"\\$`]|\$(?![({\\]))*"/y;
+var TAKES_MESSAGE = /^\s*(?:git\s+(?:commit|merge|tag|stash|notes)|(?:gh|glab|hub)\s+(?:pr|mr|issue|release))\s(?:[^]*\s)?(?:-[aqsSv]*m|--(?:message|title|body|notes))[ \t=]*$/;
+function quotedDocument(text, at) {
+  const [opening, , word] = /^"\$\(cat <<[ \t]*(['"])(\w+)\1\n/.exec(text.slice(at, at + 200)) || [];
+  if (!opening) return null;
+  const from = at + opening.length, end = text.indexOf(`
+${word}
+`, from - 1) + 1;
+  const bracket = end && text.slice(from, end).indexOf(")");
+  if (!end || bracket >= 0 && /["$`]/.test(text.slice(from + bracket, end))) return null;
+  const close = /\s*\)"/y;
+  close.lastIndex = end + word.length + 1;
+  return close.test(text) ? text.slice(at, close.lastIndex) : null;
+}
+function withoutMessages(text) {
+  let said = "", steps = "", step = 0;
+  for (let at = 0; at < text.length; ) {
+    const char = text[at], next = text[at + 1];
+    if (char === "\\") {
+      said += next === "\n" ? " " : text.slice(at, at + 2);
+      steps += next === "\n" ? "" : /\w/.test(next) ? next : "_";
+      at += 2;
+    } else if (char === "'" || char === '"') {
+      QUOTED.lastIndex = at;
+      const quoted = text[at - 1] !== "$" && (QUOTED.exec(text)?.[0] ?? quotedDocument(text, at));
+      if (!quoted) return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
+      said += TAKES_MESSAGE.test(said.slice(step)) ? "_" : quoted;
+      steps += /^.[\w./~@:=+-]*.$/.test(quoted) ? quoted.slice(1, -1) : "_";
+      at += quoted.length;
+    } else if (char === "#" && /^$|[\s;&|()]$/.test(said) || char === "<" && next === "<" || char === "`") {
+      return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
+    } else {
+      said += char;
+      steps += char;
+      at += 1;
+      if (/[\n;&|(){}]/.test(char)) step = said.length;
+    }
+  }
+  return { said, steps };
+}
+var FOLDER = String.raw`('[^']*'|"[^"$\`\\]*"|[^\s'"$\`\\*?[\]{};|&<>()]+)`;
+var ENTERS = new RegExp(String.raw`^\s*cd\s+${FOLDER}\s*&&`);
+var NAMES = new RegExp(String.raw`^\s*git\s+-C\s+${FOLDER}\s`);
+function workingFolder(command, cwd) {
+  const entered = ENTERS.exec(command), found = entered || NAMES.exec(command);
+  const { said, steps } = withoutMessages(found ? command.slice(found[0].length) : command);
+  if ([said, said.replace(/\$?['"]|\\/g, ""), steps].some((words2) => LEAVES_FOLDER.test(words2)) || found && !entered && /\b(?:git|gh|glab|hub)\b/.test(said)) return null;
+  if (!found) return cwd;
+  const folder = found[1].replace(/^~(?=\/|$)/, homedir2).replace(/^(['"])(.*)\1$/s, "$2");
+  if (/^[-~]/.test(folder) || process.env.CDPATH && !/^\.{0,2}\//.test(folder)) return null;
+  const real = (place) => {
+    try {
+      return realpathSync(place);
+    } catch (error) {
+      absent(error);
+      return null;
+    }
+  };
+  const here = real(cwd), target = path5.resolve(cwd, folder), there = real(target);
+  if (!there || !path5.isAbsolute(folder) && (!here || there !== real(path5.resolve(here, folder)))) return null;
+  return entered && /(?<![&<>|])&(?!&)/.test(steps) && (!here || projectRoot(here).root !== projectRoot(there).root) ? null : target;
+}
+function readRepository(cwd) {
+  const until = performance.now() + 1e3;
+  const git = (...args) => {
+    const { error, status, stdout, stderr } = spawnSync2("git", args, {
+      cwd,
+      env: { ...process.env, LC_ALL: "C" },
+      encoding: "utf8",
+      timeout: Math.max(1, Math.floor(until - performance.now())),
+      maxBuffer: 16777216,
+      windowsHide: true
+    });
+    return { text: !error && (status === 0 || status === 1) ? stdout.trim() : void 0, outside: status === 128 && /not a git repository/i.test(stderr) };
+  };
+  const head = git("symbolic-ref", "-q", "HEAD");
+  if (head.text === void 0) return head.outside ? null : void 0;
+  const refs = git("show-ref", "--head", "--heads", "--tags").text, settings = git("config", "--get-regexp", "^(remote|branch|push|url)[.]").text;
+  return refs === void 0 || settings === void 0 ? void 0 : { head: head.text, refs, settings };
+}
+var setting = (settings, name) => settings.split("\n").findLast((line) => line.startsWith(`${name} `))?.slice(name.length + 1);
+var TO_UPSTREAM = ["upstream", "tracking"];
+function pushedBranch({ head, settings }) {
+  const branch = /^refs\/heads\/(\S{1,200})$/.exec(head)?.[1];
+  const how = setting(settings, "push.default");
+  if (!branch || how === "matching" || /^remote\..+\.(?:push |mirror(?! false$))/m.test(settings)) return void 0;
+  return TO_UPSTREAM.includes(how) ? setting(settings, `branch.${branch}.merge`)?.replace(/^refs\/heads\//, "") ?? branch : branch;
+}
+function renamesBranches({ settings }) {
+  return /^remote\..+\.push /m.test(settings) || TO_UPSTREAM.includes(setting(settings, "push.default")) && Array.from(settings.matchAll(/^branch\.(.+)\.merge (?:refs\/heads\/)?(.+)$/gm)).some(([, branch, updated]) => branch !== updated);
+}
+var USES_REPOSITORY = /\bgit\b[^\n;|&]*\s(?:push|merge|rebase|reset|revert|cherry-pick|clean|update-ref|branch\s+-\S*(?:[dDmMfcC]\b|delete|move|force|copy))|\b(?:gh|glab|hub)\s/;
+function repositoryEvidence(command, cwd = process.cwd(), callId = randomUUID3(), named = cwd) {
+  if (!USES_REPOSITORY.test(command)) return {};
+  const folder = workingFolder(command, cwd), known = folder !== null && (named === cwd || sameProject(folder, workingFolder(command, named)));
+  const state = known ? readRepository(folder) : void 0;
+  if (state === null) {
+    for (let at = folder; ; at = path5.dirname(at)) {
+      if (holdsGit(at)) evidence.unread();
+      if (at === path5.dirname(at)) return {};
+    }
+  }
+  if (!state && known) evidence.unread();
+  const pushes = state && /\bgit\b[^\n;|&]*\spush\b/.test(command), branch = pushes && pushedBranch(state);
+  return { ...branch ? { git_push_branch: branch } : {}, ...pushes && renamesBranches(state) ? { git_push_renames: true } : {}, git_state: state ? sha256(canonicalJson(state)) : `unknown:${callId}` };
+}
+function validateGitPublication(context, payload) {
+  try {
+    const expected = JSON.parse(context.input_summary || "{}").git_publication;
+    if (!expected) return true;
+    const current = collectGitPublication(expected.command, expected.working_directory);
+    const returned = payload?.action || payload;
+    const actual = JSON.parse(returned?.input_summary || "{}").git_publication;
+    return canonicalJson(expected) === canonicalJson(current) && canonicalJson(expected) === canonicalJson(actual);
+  } catch {
+    return false;
+  }
 }
 
 // sdk/runtime/shell.mjs
-import path5 from "node:path";
-var basename = (token) => path5.basename(String(token || "")).toLowerCase();
+import path6 from "node:path";
+var basename = (token) => path6.basename(String(token || "")).toLowerCase();
 var set = (text) => new Set(text.split(" "));
 var shells = set("sh bash zsh dash");
 var gitValueFlags = set("-C -c --git-dir --work-tree --namespace --exec-path --config-env");
@@ -1616,6 +1973,219 @@ function unwrapShellArgv(tokens) {
     }
   }
   return argv;
+}
+var PACKAGE_VALUES = set("-C --dir --cwd --prefix -w --workspace --filter -F --registry --tag --access --otp --userconfig --cache --loglevel --config --manifest-path --package -p --project --directory");
+var YARN_BUILTINS = set("add config create dlx exec help init install link list pack publish remove upgrade version why info");
+var PNPM_CHANGES = set("update up upgrade dedupe prune rebuild rb link ln install-test it add remove rm uninstall un");
+var PNPM_BUILTINS = /* @__PURE__ */ new Set([...PNPM_CHANGES, ...set("config create dlx exec help init install i list pack publish version store why info deploy")]);
+var BUN_BUILTINS = set("build test install i add remove rm update link unlink x exec create init publish pm upgrade outdated patch why audit info");
+var NPM_SWITCHES = new Set(`
+  --all -a --allow-same-version --audit --bin-links --browser --bypass-2fa --color --commit-hooks
+  --dangerously-allow-all-scripts --description --dev --diff-ignore-all-space --diff-name-only
+  --diff-no-prefix --diff-text --dry-run --engine-strict --expect-results --force -f --foreground-scripts
+  --format-package-lock --fund --git-tag-version --global -g --global-style --if-present --ignore-scripts
+  --include-staged --include-workspace-root --include-attestations --init-private --install-links --json
+  --legacy-bundling --legacy-peer-deps --link --long -l --offline --omit-lockfile-registry-resolved --optional
+  --package-lock --package-lock-only --parseable -p --allow-scripts-pending --allow-scripts-pin
+  --prefer-dedupe --prefer-offline --prefer-online --production --progress --provenance --read-only
+  --rebuild-bundle --save -S --save-bundle -B --save-dev -D --save-exact -E --save-optional -O --save-peer
+  --save-prod -P --packages-all --shrinkwrap --sign-git-commit --sign-git-tag --strict-peer-deps
+  --strict-allow-scripts --strict-ssl --timing --unicode --update-notifier --usage -? -H -h --version -v
+  --versions --workspaces --workspaces-update --yes -y`.trim().split(/\s+/));
+var NPM_VALUES = new Set(`
+  --_auth --access --allow-directory --allow-file --allow-git --allow-remote --allow-scripts --also
+  --audit-level --auth-type --before --ca --cache --cache-max --cache-min --cafile --call -c --cert --cidr
+  --cpu --depth --diff --diff-dst-prefix --diff-src-prefix --diff-unified --editor --expect-result-count
+  --expires --fetch-retries --fetch-retry-factor --fetch-retry-maxtimeout --fetch-retry-mintimeout
+  --fetch-timeout --git --globalconfig --heading --https-proxy --include --init-author-email
+  --init-author-name --init-author-url --init-license --init-module --init-type --init-version
+  --init.author.email --init.author.name --init.author.url --init.license --init.module --init.version
+  --install-strategy --key --libc --local-address --location -L --lockfile-version --loglevel --logs-dir
+  --logs-max --name --maxsockets --message -m --min-release-age --min-release-age-exclude --node-gyp
+  --node-options --noproxy --omit --only --orgs --os --otp --package --pack-destination --packages --prefix -C
+  --preid --provenance-file --proxy --registry --replace-registry-host --save-prefix --sbom-format --sbom-type
+  --scope --scopes --packages-and-scopes-permission --orgs-permission --password --token-description
+  --script-shell --searchexclude --searchlimit --searchopts --searchstaleness --shell --tag
+  --tag-version-prefix --umask --user-agent --userconfig --viewer --which --workspace -w`.trim().split(/\s+/));
+var PACKAGE_VERBS = set("run run-script test t start stop restart");
+var NPM_COMMANDS = set("access adduser approve-scripts audit bugs cache ci completion config dedupe deny-scripts deprecate diff dist-tag docs doctor edit exec explain explore find-dupes fund get help help-search init install install-ci-test install-scripts install-test link ll login logout ls org outdated owner pack ping pkg prefix profile prune publish query rebuild repo restart root run sbom search set shrinkwrap stage star stars start stop team test token trust undeprecate uninstall unpublish unstar update version view whoami");
+var NPM_ALIASES = set("author home issues info show find unlink remove rm r un rb list ln create u up c s se ddp v why la innit hlep dist-tags upgrade udpate ogr add-user");
+var npmVerb = /* @__PURE__ */ new Map();
+for (const group of [
+  "update u up upgrade udpate",
+  "uninstall remove rm r un unlink",
+  "dedupe ddp",
+  "link ln",
+  "rebuild rb",
+  "run run-script rum urn",
+  "test t tst",
+  "version verison",
+  "exec x",
+  "install add i in ins inst insta instal isnt isnta isntal isntall",
+  "ci clean-install install-clean isntall-clean ic",
+  "install-test it",
+  "install-ci-test cit clean-install-test sit"
+]) {
+  const names = group.split(" ");
+  for (const name of names) npmVerb.set(name, names[0]);
+}
+var hooks = (name) => ["pre" + name, name, "post" + name];
+var install = hooks("install");
+var prepare = hooks("prepare");
+var pack = ["prepack", "prepare", "postpack"];
+var publish = ["prepublishOnly", ...pack, "publish", "postpublish"];
+var npmInstall = [...install, "prepublish", ...prepare];
+function lifecycle(manager, verb, arg) {
+  if (verb === "install" || verb === "i" && manager === "bun") {
+    if (manager === "pnpm") return ["pnpm:devPreinstall", ...install, ...prepare];
+    if (manager === "bun") return [...install, ...prepare];
+    return [...install, "prepublish", "prepare"];
+  }
+  if (verb === "pack") return manager === "yarn" ? ["prepack", "postpack"] : pack;
+  if (verb === "publish" && manager === "bun") return arg ? null : publish;
+  if (verb === "publish") return manager === "pnpm" ? ["prepublishOnly", "prepublish", ...pack, "publish", "postpublish"] : ["prepublish", ...publish];
+  if (verb === "version" && (arg || manager === "yarn")) return hooks("version");
+  return null;
+}
+var RUNNERS = set("run-s run-p npm-run-all npm-run-all2 concurrently cross-env start-server-and-test server-test start-test");
+var EXTRA_SWITCHES = set("--silent -s --verbose -d -dd -ddd --help --prod --no-install --no --quiet -q");
+var OTHER_SWITCHES = set("--bun --frozen-lockfile --immutable --prefer-frozen-lockfile --ignore-workspace-root-check --no-lockfile --non-interactive --pure-lockfile --flat --ignore-engines --ignore-platform --offline --fix-lockfile --lockfile-only --no-frozen-lockfile --shell-mode");
+var SENSITIVE = ["--prefix", "--workspace", "--workspaces", "--include-workspace-root", "--ignore-scripts", "--script-shell", "--call", "--global"];
+var dependencies = hooks("dependencies");
+var reifies = set("install ci update uninstall dedupe prune");
+var local = (arg) => /^(?:\.{1,2}(?:\/|$)|\/|file:)|\/$|\$/.test(arg);
+function npmLifecycle(verb, args, global, dry) {
+  const [arg, sub] = args;
+  const stage = verb === "stage" && arg === "publish";
+  const test = verb === "install-test" || verb === "install-ci-test";
+  if (test) verb = verb === "install-test" ? "install" : "ci";
+  if (stage) verb = "publish";
+  if (verb === "explore" && sub) return { opaque: true };
+  if (verb === "version" && arg) return { events: hooks("version") };
+  if (!reifies.has(verb) && !["audit", "link", "rebuild", "pack", "publish"].includes(verb)) return null;
+  const folders = (stage ? args.slice(1) : args).filter(local);
+  const deps = !dry && (reifies.has(verb) || verb === "audit" && arg === "fix") ? dependencies : [];
+  if (verb === "pack" || verb === "publish") {
+    const events = verb === "pack" ? pack : publish;
+    if (folders.length || stage) return { events, uncertain: true, folders, explicitTarget: folders.length > 0 };
+    return arg ? null : { events };
+  }
+  if (verb === "install" && global && arg && !folders.length && !test) return null;
+  if (verb === "link" || verb === "rebuild" || verb === "install" && (folders.length || global) || verb === "ci" && arg) {
+    return { events: [...dependencies, ...npmInstall, ...test ? hooks("test") : []], uncertain: true, folders };
+  }
+  if (global) return null;
+  if (verb === "install" || verb === "ci") {
+    return { ancestors: true, events: [...deps, ...arg ? [] : npmInstall, ...test ? hooks("test") : []] };
+  }
+  return deps.length ? { ancestors: true, events: deps } : null;
+}
+function packageScriptCall(manager, args, start = 0, xargs = false) {
+  const npm = manager === "npm", npx = manager === "npx", cli = npm || npx;
+  const pnpm = manager === "pnpm", yarn = manager === "yarn";
+  const builtins = pnpm ? PNPM_BUILTINS : yarn ? YARN_BUILTINS : cli ? NPM_COMMANDS : BUN_BUILTINS;
+  const operands = [];
+  let dir, verb, command, positional = false, ignore = false, global = false, prod = false, dry = false;
+  let launcher = npx || manager === "pnpx" || manager === "bunx", unfamiliar = false;
+  for (let i = start; i < args.length; i++) {
+    const word = args[i];
+    if (!positional && word === "--") {
+      positional = true;
+      continue;
+    }
+    if (positional || !word.startsWith("-")) {
+      if (launcher) {
+        if (unfamiliar || command || /\s/.test(word)) return { opaque: true };
+        return { next: i, dir: cli ? void 0 : dir };
+      }
+      if (verb) {
+        operands.push(word);
+        if (!cli && (verb === "run" || verb === "run-script")) {
+          if (unfamiliar) return "unknown";
+          positional = true;
+        }
+        continue;
+      }
+      verb = npm ? npmVerb.get(word) || word : pnpm && word === "tst" ? "test" : word;
+      launcher = verb === "exec" && manager !== "bun" || verb === "dlx" && !npm || manager === "bun" && verb === "x";
+      if (!npm && RUNNERS.has(word.split("@", 1)[0])) return unfamiliar ? { opaque: true } : { next: i, dir };
+      if (!cli && !launcher && !builtins.has(verb) && !["run", "run-script", "npm", "pkg"].includes(verb)) {
+        if (unfamiliar) return "unknown";
+        positional = true;
+      }
+      continue;
+    }
+    const eq = word.indexOf("=");
+    const flag = eq < 0 ? word : word.slice(0, eq);
+    const short = npm && !flag.startsWith("--");
+    if (short && !/^-[afglpSBDEOP?Hhvyndqs]+$/.test(flag)) return "unknown";
+    if (npm && (flag === "--dir" || flag === "--cwd")) return "unknown";
+    if (pnpm && flag === "--workspace-root" || /^-[wrF]/.test(flag) || ["--workspace", "--workspaces", "--ws", "--include-workspace-root", "--iwr", "--filter", "--recursive"].includes(flag)) return "unknown";
+    const directory = ["--prefix", "--dir", "--cwd"].includes(flag) || flag.startsWith("-C");
+    if (directory && (verb === "run" || verb === "run-script") && (pnpm || yarn)) return "unknown";
+    const takes = directory || (cli ? NPM_VALUES.has(flag) || npx && flag === "-p" : PACKAGE_VALUES.has(flag) || flag === "--reporter");
+    const positive = flag.startsWith("--no-") ? "--" + flag.slice(5) : flag;
+    const toggle = short || NPM_SWITCHES.has(positive) || EXTRA_SWITCHES.has(flag) || !cli && OTHER_SWITCHES.has(flag);
+    if (cli && takes && eq < 0 && args[i + 1]?.startsWith("-")) return "unknown";
+    if (npm && toggle && eq >= 0 && !["true", "false"].includes(word.slice(eq + 1))) return "unknown";
+    if (!takes && !toggle) {
+      if (cli && flag.startsWith("--") && SENSITIVE.some((key) => key.startsWith(positive))) return "unknown";
+      unfamiliar = true;
+      const next = args[i + 1];
+      if (!launcher && eq < 0 && flag.startsWith("--") && next && !next.startsWith("-") && !PACKAGE_VERBS.has(next) && !builtins.has(next)) return "unknown";
+      continue;
+    }
+    const value = eq >= 0 ? word.slice(eq + 1) : flag.startsWith("-C") && flag.length > 2 ? flag.slice(2) : takes || cli && ["true", "false"].includes(args[i + 1]) ? args[++i] : "true";
+    if (directory) {
+      if (dir !== void 0 || !value || /[$`*?[\]{}]|^~/.test(value)) return "unknown";
+      dir = value;
+    }
+    if (flag === "--ignore-scripts") ignore = value !== "false";
+    if (flag === "--no-ignore-scripts") ignore = false;
+    if (["--global", "-g"].includes(flag) || short && flag.includes("g")) global = value !== "false";
+    if (["--location", "-L"].includes(flag)) global = value === "global";
+    if (flag === "--prod" || flag === "--production") prod = value !== "false";
+    if (flag === "--dry-run") dry = value !== "false";
+    if (cli && (flag === "-c" || flag === "--call")) command = value;
+  }
+  if (xargs && (!verb || launcher || ["run", "run-script"].includes(verb) && !operands.length)) return "unknown";
+  if (launcher) return command ? unfamiliar ? "unknown" : { command } : null;
+  if (!verb && (manager === "yarn" || manager === "pnpm")) verb = "install";
+  if (!verb) return null;
+  if (verb === "workspace" || verb === "workspaces" || /[$`]/.test(verb)) return "unknown";
+  const [script] = operands;
+  if (verb === "pkg" && ["set", "delete"].includes(script) || ["set-script", "unset-script"].includes(verb)) return { changed: true };
+  if (npm && !NPM_COMMANDS.has(verb) && !NPM_ALIASES.has(verb)) return "unknown";
+  if (pnpm && (verb.startsWith("/") || ["recursive", "multi", "m"].includes(verb) || ["run", "run-script"].includes(verb) && script?.startsWith("/"))) return "unknown";
+  if (yarn && verb === "npm" && script === "publish") return ignore ? null : { events: ["prepublish", "prepack", "postpack"], dir };
+  if (manager === "bun" && verb === "pm" && ["pack", "version"].includes(script)) verb = script;
+  if (npm) {
+    const call = npmLifecycle(verb, operands, global, dry);
+    if (call) return ignore && call.events ? null : { ...call, dir };
+  } else {
+    const changes = pnpm && PNPM_CHANGES.has(verb);
+    const installing = changes || verb === "install" || pnpm && verb === "i" || yarn && verb === "upgrade";
+    const events = lifecycle(manager, installing ? "install" : verb, script);
+    if (verb === "version" && ["bun", "pnpm"].includes(manager) && dry) return null;
+    if (events) {
+      if (global || ignore) return null;
+      if (["it", "install-test"].includes(verb)) events.push(...hooks("test"));
+      const adding = verb === "add" && script && !operands.some(local);
+      return {
+        events,
+        dir,
+        ancestors: installing && (pnpm || yarn),
+        uncertain: verb === "upgrade" || pnpm && installing && (prod || !adding && (changes || !!script))
+      };
+    }
+  }
+  if (!npm && builtins.has(verb)) return null;
+  let name;
+  if (verb === "run" || verb === "run-script") name = script;
+  else if (manager !== "bun" && PACKAGE_VERBS.has(verb)) name = verb === "t" ? "test" : verb;
+  else if (!npm) name = verb;
+  const forwarded = verb === "run" || verb === "run-script" ? operands.slice(1) : operands;
+  return name ? { name, dir, only: ignore, defaults: npm, forwarded } : null;
 }
 function result(type, risk, reversible, canonical) {
   return {
@@ -1743,14 +2313,14 @@ function classifyArgv(tokens, cwd, depth) {
   return incomplete(argv, cwd, ["unsupported_executable"]);
 }
 function classifyShell(command, cwd = "", depth = 0) {
-  const parsed = parseShell(command);
-  const results = parsed.segments.map((argv) => classifyArgv(argv, cwd, depth));
-  if (parsed.errors.length || !results.length) {
+  const parsed2 = parseShell(command);
+  const results = parsed2.segments.map((argv) => classifyArgv(argv, cwd, depth));
+  if (parsed2.errors.length || !results.length) {
     const word = command.trimStart().split(/\s/, 1)[0];
     results.push(incomplete(
       [basename(word).slice(0, 200)],
       cwd,
-      parsed.errors.length ? parsed.errors : ["empty_command"],
+      parsed2.errors.length ? parsed2.errors : ["empty_command"],
       [command]
     ));
   }
@@ -1769,210 +2339,797 @@ function classifyShell(command, cwd = "", depth = 0) {
   };
 }
 
-// sdk/runtime/git.mjs
-import { spawnSync as spawnSync2 } from "node:child_process";
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import path6 from "node:path";
-function collectGitPublication(command, cwd = process.cwd(), env = process.env) {
-  const match = /^git push ([A-Za-z0-9][A-Za-z0-9_-]*) ([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(command);
-  if (!match || match[0] !== command || ["GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"].some((key) => env[key])) return null;
-  const [, remote, branch] = match;
-  const deadline = performance.now() + 1500;
-  function git(args, optional = false) {
-    const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) throw new Error("Git evidence deadline");
-    const result3 = spawnSync2("git", args, { cwd, env, encoding: "utf8", timeout: Math.min(500, remaining), maxBuffer: 65536, windowsHide: true });
-    if (result3.error) throw new Error("Git evidence unavailable");
-    if (optional && result3.status === 1) return "";
-    if (result3.status !== 0) throw new Error("Git evidence unavailable");
-    return result3.stdout.trim();
-  }
-  try {
-    for (const [key, allowed] of [
-      [`remote.${remote}.mirror`, ["", "false"]],
-      ["push.followTags", ["", "false"]],
-      ["push.recurseSubmodules", ["", "no"]],
-      [`remote.${remote}.receivepack`, [""]],
-      ["push.pushOption", [""]]
-    ]) {
-      if (!allowed.includes(git(["config", "--get-all", key], true))) return null;
+// sdk/runtime/package-scripts.mjs
+var MAX_BYTES = 1024 * 1024;
+var MAX_FOLDERS = 64;
+var MAX_SCRIPTS = 200;
+var READ_ONLY = constants3.O_RDONLY | constants3.O_NONBLOCK | constants3.O_NOFOLLOW;
+var SHOWN = 8;
+var PREVIEW = 2048;
+var words = (text) => new Set(text.split(" "));
+var KEYWORDS = words("if then else elif do while until !");
+var SHELLS = words("sh bash zsh dash ksh ash");
+var MANAGERS = words("npm pnpm yarn bun npx bunx pnpx");
+var SERVERS = words("start-server-and-test server-test start-test");
+var CASE_INSENSITIVE = process.platform === "darwin" || process.platform === "win32";
+var HINT = new RegExp(/\b(?:npm|pnpm|yarn(?:pkg)?|bun|npx|bunx|pnpx|corepack|cross-env|npm-run-all2?|run-[sp]|concurrently|start-server-and-test|server-test|start-test)\b|--run\b/.source, CASE_INSENSITIVE ? "i" : "");
+var DATA = words("echo printf : test [ [[ git gh glab curl jq wc diff cmp stat file cksum shasum sha256sum md5sum grep rg sed awk cat head tail ls which type pgrep pkill kill ps");
+var EVALUATORS = words("osascript expect at batch");
+var CONFIG = /^(?:npm|pnpm|yarn|bun)_config_\w+(?:=|$)/i;
+var CHANGES = words("clone checkout switch pull merge rebase reset restore stash cherry-pick revert am apply bisect");
+var options = (flags = "", values = "") => [words(flags), words(values)];
+var WRAPPERS = {
+  time: options("-p -l -h -lp -pl -a --append -v --verbose", "-o --output -f --format"),
+  env: options("-i --ignore-environment -0 --null -v", "-u --unset -C --chdir"),
+  nice: options("", "-n --adjustment"),
+  timeout: options("--preserve-status --foreground -v --verbose", "-k --kill-after -s --signal"),
+  sudo: options("-E -H -n -S -k -b -i -s --preserve-env", "-u --user -g --group -h --host -p --prompt -C -T -D --chdir -R --chroot -r -t"),
+  xargs: options("-0 -r -t -p -x --null --no-run-if-empty", "-a -d -E -I -J --replace -L -n -P -s -S -R --arg-file --delimiter --max-lines --max-args --max-procs --max-chars"),
+  exec: options("-c -l", "-a"),
+  command: options("-p"),
+  builtin: options(),
+  nohup: options(),
+  corepack: options(),
+  "cross-env": options()
+};
+function uncertain() {
+  throw new Error("Unresolved package script");
+}
+function unread(error) {
+  if (!["ENOENT", "ENOTDIR", "ELOOP"].includes(error.code)) evidence.unread();
+}
+function executable(word) {
+  let name = path7.basename(word);
+  const at = name.indexOf("@");
+  if (at > 0) name = name.slice(0, at);
+  if (CASE_INSENSITIVE) name = name.toLowerCase();
+  return name === "yarnpkg" ? "yarn" : name;
+}
+function program(argv, cwd, state, i = 0) {
+  let indirect = false, xargs = false, replace;
+  while (i < argv.length) {
+    const word = argv[i++];
+    if (KEYWORDS.has(word)) continue;
+    if (/^[A-Za-z_]\w*=/.test(word)) {
+      if (CONFIG.test(word)) state.config = true;
+      if (word.startsWith("HOME=")) state.homeChanged = true;
+      if (word.startsWith("CDPATH=")) state.cdpath = true;
+      continue;
     }
-    const urls = git(["remote", "get-url", "--push", "--all", remote]).split(/\r?\n/);
-    if (urls.length !== 1) return null;
-    const repository = /^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0]);
-    if (!repository) return null;
-    const commit = git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
-    return {
-      schema_version: "osuite.git_publication.v1",
-      repository: `github.com/${repository[1]}`,
-      remote,
-      branch,
-      working_directory: realpathSync(cwd),
-      push_url: urls[0],
-      source_commit: commit,
-      command
-    };
-  } catch {
-    return null;
-  }
-}
-var LEAVES_FOLDER = /(?:^|[\s;&|({'"`])(?:cd|chdir|pushd)(?:[\s<>&]|$)|\sgit\s+-C\b|^git\s+-C\b|--git-dir|--work-tree|(?:^|[\s;&|({'"`])(?:env|sudo)(?=\s)[^;|&\n]*?\s(?:-\w*[CD]|--chdir)|-execdir\b|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CONFIG\w*)=/;
-function currentProject(folder, opened = null) {
-  const root = projectRoot(folder, opened)?.root;
-  return root ? { id: sha256(root).slice(0, 16), name: path6.basename(root).slice(0, 80) || root } : null;
-}
-var sameProject = (one, other) => one !== null && other !== null && projectRoot(one)?.root === projectRoot(other)?.root;
-function projectFolder(folder, opened = null) {
-  const found = projectRoot(folder, opened);
-  if (!found) return null;
-  const { root, start, real } = found, up = path6.relative(root, start).split(path6.sep).filter(Boolean).length;
-  const written = path6.resolve(folder, ...Array(up).fill(".."));
-  return real(written) === root ? written : root;
-}
-function projectRoot(folder, opened = null) {
-  if (typeof folder !== "string" || !path6.isAbsolute(folder)) return null;
-  const real = (value) => {
-    try {
-      return realpathSync(value);
-    } catch {
-      const above = path6.dirname(value);
-      return above === value ? value : path6.join(real(above), path6.basename(value));
+    if (word.includes("$")) return { name: word, i, cwd };
+    const name = executable(word);
+    if (MANAGERS.has(name)) {
+      const call = packageScriptCall(name, argv, i, xargs);
+      if (call?.next !== void 0) {
+        if (call.dir) cwd = state.cd(cwd, call.dir);
+        i = call.next;
+        indirect = true;
+        continue;
+      }
+      return { name, i, cwd, call, xargs };
     }
-  };
-  const start = real(folder), session = typeof opened === "string" && path6.isAbsolute(opened) ? real(opened) : null;
-  let root = session && !path6.relative(session, start).startsWith("..") ? session : start;
-  for (let at = start; ; at = path6.dirname(at)) {
-    if (existsSync(path6.join(at, ".git"))) {
-      root = at;
-      break;
+    if (!Object.hasOwn(WRAPPERS, name)) return { name, i, cwd, indirect, xargs };
+    if (name !== "builtin" && name !== "time") indirect = true;
+    if (name === "xargs") {
+      xargs = true;
+      replace = void 0;
     }
-    if (at === path6.dirname(at)) break;
+    const [flags, values] = WRAPPERS[name];
+    while (argv[i]?.startsWith("-")) {
+      const option = argv[i++];
+      if (option === "--") break;
+      if (name === "command" && (option === "-v" || option === "-V")) return {};
+      const eq = option.indexOf("=");
+      const flag = eq >= 0 ? option.slice(0, eq) : option.length > 2 && values.has(option.slice(0, 2)) ? option.slice(0, 2) : option;
+      if (flags.has(flag)) continue;
+      if (!values.has(flag)) {
+        if (argv.slice(i - 1).some((arg) => HINT.test(arg))) uncertain();
+        return {};
+      }
+      const value = eq >= 0 ? option.slice(eq + 1) : option.slice(flag.length) || (flag === "--replace" ? "{}" : argv[i++]);
+      if (name === "xargs" && ["-I", "-J", "--replace"].includes(flag)) replace = value;
+      if (flag === "--chdir" || name === "env" && flag === "-C" || name === "sudo" && flag === "-D") cwd = state.cd(cwd, value);
+    }
+    if (name === "xargs" && replace) {
+      if ((state.budget -= argv.length - i) < 0) uncertain();
+      const rest = argv.slice(i);
+      if (rest.some((arg) => HINT.test(arg)) && (rest.some((arg) => arg.includes(replace)) || replace === "{}" && rest.slice(1).some((arg) => arg.includes(rest[0])))) uncertain();
+    }
+    if (name === "timeout") i++;
   }
-  return { root, start, real };
+  return {};
 }
-var QUOTED = /'[^']*'|"(?:\\[^]|[^"\\$`]|\$(?![({\\]))*"/y;
-var TAKES_MESSAGE = /^\s*(?:git\s+(?:commit|merge|tag|stash|notes)|(?:gh|glab|hub)\s+(?:pr|mr|issue|release))\s(?:[^]*\s)?(?:-[aqsSv]*m|--(?:message|title|body|notes))[ \t=]*$/;
-function quotedDocument(text, at) {
-  const [opening, , word] = /^"\$\(cat <<[ \t]*(['"])(\w+)\1\n/.exec(text.slice(at, at + 200)) || [];
-  if (!opening) return null;
-  const from = at + opening.length, end = text.indexOf(`
-${word}
-`, from - 1) + 1;
-  const bracket = end && text.slice(from, end).indexOf(")");
-  if (!end || bracket >= 0 && /["$`]/.test(text.slice(from + bracket, end))) return null;
-  const close = /\s*\)"/y;
-  close.lastIndex = end + word.length + 1;
-  return close.test(text) ? text.slice(at, close.lastIndex) : null;
+function manifestGlob(arg) {
+  const pattern = path7.basename(arg);
+  if (!/[*?{[]/.test(pattern)) return false;
+  if (path7.matchesGlob) return path7.matchesGlob("package.json", pattern);
+  return "package.json".endsWith(pattern.split(/[*?}\]]/).at(-1));
 }
-function withoutMessages(text) {
-  let said = "", steps = "", step = 0;
-  for (let at = 0; at < text.length; ) {
-    const char = text[at], next = text[at + 1];
-    if (char === "\\") {
-      said += next === "\n" ? " " : text.slice(at, at + 2);
-      steps += next === "\n" ? "" : /\w/.test(next) ? next : "_";
-      at += 2;
-    } else if (char === "'" || char === '"') {
-      QUOTED.lastIndex = at;
-      const quoted = text[at - 1] !== "$" && (QUOTED.exec(text)?.[0] ?? quotedDocument(text, at));
-      if (!quoted) return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
-      said += TAKES_MESSAGE.test(said.slice(step)) ? "_" : quoted;
-      steps += /^.[\w./~@:=+-]*.$/.test(quoted) ? quoted.slice(1, -1) : "_";
-      at += quoted.length;
-    } else if (char === "#" && /^$|[\s;&|()]$/.test(said) || char === "<" && next === "<" || char === "`") {
-      return { said: text, steps: text.replace(/\$?['"]|\\/g, "") };
+function targetsPackage(cwd, dir) {
+  if (!cwd || !dir || /[$*?[]/.test(dir)) return true;
+  const relative = path7.relative(path7.resolve(cwd, dir), cwd);
+  return !path7.isAbsolute(relative) && relative.split(path7.sep)[0] !== "..";
+}
+function changesManifest(name, args, cwd) {
+  if (["cp", "mv", "rsync", "install", "ln"].includes(name)) {
+    const files = [];
+    let dir;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (name !== "rsync" && (arg === "-t" || arg === "--target-directory")) dir = args[++i];
+      else if (name !== "rsync" && /^(?:-t.|--target-directory=)/.test(arg)) dir = arg.replace(/^(?:-t|--target-directory=)/, "");
+      else if (!arg.startsWith("-")) files.push(arg);
+    }
+    const dest = dir ?? files.pop();
+    if (!dest || path7.basename(dest) === "package.json") return true;
+    if (name === "mv" && files.some((file) => path7.basename(file) === "package.json" || manifestGlob(file))) return true;
+    return targetsPackage(cwd, dest) && files.some((file) => /[*?{[]|\/$|\/\.$/.test(file) || path7.basename(file) === "package.json" && file !== "package.json" && file !== "./package.json");
+  }
+  if (name === "tar" || name === "unzip") {
+    const tar = name === "tar";
+    let extract = !tar, dir = ".";
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === (tar ? "-C" : "-d") || tar && arg === "--directory") dir = args[++i];
+      else if (tar ? /^(-C.|--directory=)/.test(arg) : /^-d./.test(arg)) dir = arg.replace(/^(?:-C|-d|--directory=)/, "");
+      else if (!tar && /^-[a-zA-Z]*[ltpZ]/.test(arg)) return false;
+      else if (tar && (["--extract", "--get"].includes(arg) || /^-[a-zA-Z]*x/.test(arg) || !i && /^[a-zA-Z]*x/.test(arg))) extract = true;
+    }
+    return extract && targetsPackage(cwd, dir);
+  }
+  if (name === "patch") return true;
+  if (name === "git" || name === "gh" || name === "glab") {
+    let i = 0;
+    while (args[i]?.startsWith("-")) i += ["-C", "-c", "--git-dir", "--work-tree", "-R", "--repo"].includes(args[i]) ? 2 : 1;
+    const verb = args[i], sub = args[i + 1];
+    if (name !== "git") return verb === "co" || ["pr", "mr"].includes(verb) && sub === "checkout" || verb === "repo" && sub === "clone" || args.some((arg) => arg.includes("package.json"));
+    return CHANGES.has(verb) || verb === "worktree" && sub === "add" || verb === "submodule" && args.includes("update") || ["mv", "rm"].includes(verb) && args.some((arg) => arg.includes("package.json"));
+  }
+  if (["sed", "perl", "ruby"].includes(name) && args.some((arg) => /^-[a-zA-Z]*i|^--in-place/.test(arg))) {
+    return args.some((arg) => arg.includes("package.json") || manifestGlob(arg));
+  }
+  return (!DATA.has(name) || name === "curl") && args.some((arg) => arg.includes("package.json"));
+}
+function runsText(name, args, fed) {
+  if (EVALUATORS.has(name) && fed) return true;
+  const hands = name === "git" ? args.some((arg, i) => arg === "foreach" || arg === "-x" || arg.startsWith("--exec") || /^alias\.[^=]+=!/.test(arg) || arg === "run" && args[i - 1] === "bisect") : name === "awk" ? args.some((arg) => /\bsystem\s*\(|\|\s*"/.test(arg)) : EVALUATORS.has(name);
+  return hands && args.some((arg) => HINT.test(arg));
+}
+function ansiEscape(text, i) {
+  const code = text[i];
+  const simple = { a: "\x07", b: "\b", e: "\x1B", E: "\x1B", f: "\f", n: "\n", r: "\r", t: "	", v: "\v" };
+  if (code === "c") return [String.fromCharCode(text.charCodeAt(i + 1) & 31), i + 2];
+  const digits = /^(?:x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8}|[0-7]{1,3})/.exec(text.slice(i, i + 9))?.[0];
+  if (digits) {
+    const number = /^\d/.test(code) ? parseInt(digits, 8) % 256 : parseInt(digits.slice(1), 16);
+    if (!number) uncertain();
+    return [String.fromCodePoint(number), i + digits.length];
+  }
+  return [simple[code] ?? (`\\'"?`.includes(code) ? code : "\\" + code), i + 1];
+}
+function inspect(argv, proc, state, depth, fed = false) {
+  const { name, i, cwd, call, xargs } = proc;
+  if (!name) return;
+  const nested = (command) => scan(command, cwd, state, depth + 1);
+  if (call?.command) return nested(call.command);
+  if (call?.changed) {
+    state.changed = true;
+    return;
+  }
+  if (call?.opaque) {
+    if (argv.slice(i).some((arg) => HINT.test(arg))) uncertain();
+    return;
+  }
+  if (MANAGERS.has(name)) {
+    if (call) state.visit(call, cwd, false, name);
+    if (state.manifest && argv.slice(i).some((arg) => arg.includes("package.json"))) state.changed = true;
+    return;
+  }
+  if (name.includes("$") || name === "trap" || fed && [".", "source"].includes(name)) {
+    if (state.hint || name.includes("$") && ["run", "test", "start"].includes(argv[i])) uncertain();
+    return;
+  }
+  if (SHELLS.has(name)) {
+    for (let j = i; argv[j] && /^[-+]/.test(argv[j]); j++) {
+      if (argv[j] === "--") break;
+      const option = argv[j];
+      if (option.startsWith("--")) {
+        if (["--rcfile", "--init-file"].includes(option)) j++;
+        continue;
+      }
+      if (name !== "zsh" || !/o./.test(option)) j += option.match(name === "zsh" ? /o/g : /o/gi)?.length || 0;
+      if (option.includes("c")) {
+        if (xargs && state.hint) uncertain();
+        if (argv[j + 1]) nested(argv[j + 1]);
+        return;
+      }
+      if (option.includes("s")) fed = true;
+    }
+    if (fed && state.hint) uncertain();
+    return;
+  }
+  if (SERVERS.has(name)) {
+    if (argv.length - i < 3 || (argv.length - i) % 2 === 0) uncertain();
+    for (let j = i; j < argv.length; j += 2) {
+      const task = argv[j];
+      if (!task || task.startsWith("-") || j + 1 < argv.length && !/^(?:https?:\/\/\S+|\d+)$/.test(argv[j + 1])) uncertain();
+      if (/\s/.test(task)) nested(task);
+      else state.visit({ name: task }, cwd);
+    }
+    return;
+  }
+  if (RUNNERS.has(name)) {
+    if (xargs) uncertain();
+    for (let j = i; j < argv.length; j++) {
+      const arg = argv[j];
+      if (arg.startsWith("-")) continue;
+      if (name !== "concurrently") {
+        const task = arg.split(/\s/, 1)[0];
+        if (/[!@+()|]/.test(task)) uncertain();
+        state.visit({ name: task }, cwd);
+      } else {
+        const script = /^(?:npm|pnpm|yarn|bun|node):(\S+)/.exec(arg)?.[1];
+        if (script) state.visit({ name: script }, cwd);
+        else nested(arg);
+      }
+    }
+    return;
+  }
+  const args = argv.slice(i);
+  if (state.hint && runsText(name, args, fed)) uncertain();
+  if (name === "set" && args.some((arg, i2) => /^-[a-zA-Z]*P/.test(arg) || arg === "-o" && args[i2 + 1] === "physical")) state.config = true;
+  if (name === "export" || ["declare", "typeset"].includes(name) && args.some((arg) => /^-[a-zA-Z]*x/.test(arg))) {
+    if (args.some((arg) => CONFIG.test(arg))) state.config = true;
+    if (args.some((arg) => arg.startsWith("HOME="))) state.homeChanged = true;
+    if (args.some((arg) => /^CDPATH(?:=|$)/.test(arg))) state.cdpath = true;
+  }
+  if (changesManifest(name, args, cwd)) state.changed = true;
+  if (DATA.has(name) || /^python[\d.]*$/.test(name) && args.includes("-c")) return;
+  if (name === "node") {
+    const run = args.findIndex((arg) => /^--run(?:=|$)/.test(arg));
+    for (let j = 0; j < args.length && args[j] !== "--"; j++) {
+      const arg = args[j];
+      if (arg === "--run" || arg.startsWith("--run=")) {
+        const script = arg === "--run" ? args[++j] : arg.slice(6);
+        const split = args.indexOf("--", j + 1);
+        return state.visit({ name: script, only: true, forwarded: split < 0 ? [] : args.slice(split + 1) }, cwd);
+      }
+      if (["-e", "--eval", "-p", "--print"].includes(arg)) return;
+      if (!arg.startsWith("-")) break;
+      if (["-r", "--require", "--import", "--env-file", "--env-file-if-exists", "--loader", "--experimental-loader"].includes(arg)) j++;
+      else if (j < run && !["--no-warnings", "--enable-source-maps", "--trace-warnings"].includes(arg)) uncertain();
+    }
+  }
+  if (state.probe) return;
+  for (let j = i; j < argv.length; j++) {
+    const arg = argv[j];
+    if (depth === 0 && j >= state.literal && /\s|[;&|]/.test(arg)) continue;
+    if (!HINT.test(arg) && arg !== "node") continue;
+    const probe = { ...state, probe: true, visit: (call2, base) => state.visit(call2, base, true) };
+    if (/\s/.test(arg)) {
+      const candidates = [];
+      probe.visit = (call2, base) => candidates.push([call2, base]);
+      try {
+        scan(arg, cwd, probe, depth + 1);
+      } catch (error) {
+        if (error instanceof SyntaxError) continue;
+        throw error;
+      }
+      for (const [call2, base] of candidates) state.visit(call2, base, true);
     } else {
-      said += char;
-      steps += char;
-      at += 1;
-      if (/[\n;&|(){}]/.test(char)) step = said.length;
+      if ((state.budget -= argv.length - j) < 0) uncertain();
+      inspect(argv, program(argv, cwd, probe, j), probe, depth);
     }
   }
-  return { said, steps };
 }
-var FOLDER = String.raw`('[^']*'|"[^"$\`\\]*"|[^\s'"$\`\\*?[\]{};|&<>()]+)`;
-var ENTERS = new RegExp(String.raw`^\s*cd\s+${FOLDER}\s*&&`);
-var NAMES = new RegExp(String.raw`^\s*git\s+-C\s+${FOLDER}\s`);
-function workingFolder(command, cwd) {
-  const entered = ENTERS.exec(command), found = entered || NAMES.exec(command);
-  const { said, steps } = withoutMessages(found ? command.slice(found[0].length) : command);
-  if ([said, said.replace(/\$?['"]|\\/g, ""), steps].some((words) => LEAVES_FOLDER.test(words)) || found && !entered && /\b(?:git|gh|glab|hub)\b/.test(said)) return null;
-  if (!found) return cwd;
-  const folder = found[1].replace(/^~(?=\/|$)/, homedir2).replace(/^(['"])(.*)\1$/s, "$2");
-  if (/^[-~]/.test(folder) || process.env.CDPATH && !/^\.{0,2}\//.test(folder)) return null;
-  const real = (place) => {
-    try {
-      return realpathSync(place);
-    } catch {
-      return null;
+function backticks(text, i, cwd, state, depth) {
+  let body = "";
+  while (i < text.length) {
+    const c = text[i++];
+    if (c === "`") {
+      if (body) scan(body, cwd, state, depth + 1);
+      return i;
     }
-  };
-  const here = real(cwd), target = path6.resolve(cwd, folder), there = real(target);
-  if (!there || !path6.isAbsolute(folder) && (!here || there !== real(path6.resolve(here, folder)))) return null;
-  return entered && /(?<![&<>|])&(?!&)/.test(steps) && (!here || projectRoot(here).root !== projectRoot(there).root) ? null : target;
+    if (c === "\\" && "$`\\".includes(text[i])) body += text[i++];
+    else body += c;
+  }
+  uncertain();
 }
-function readRepository(cwd) {
-  const until = performance.now() + 1e3;
-  const git = (...args) => {
-    const { error, status, stdout, stderr } = spawnSync2("git", args, {
-      cwd,
-      env: { ...process.env, LC_ALL: "C" },
-      encoding: "utf8",
-      timeout: Math.max(1, Math.floor(until - performance.now())),
-      maxBuffer: 16777216,
-      windowsHide: true
+function documentBody(text, start, doc) {
+  for (let line = start; line < text.length; ) {
+    let end = text.indexOf("\n", line);
+    if (end < 0) end = text.length;
+    let at = line;
+    if (doc.tabs) while (text[at] === "	") at++;
+    if (end - at === doc.word.length && text.startsWith(doc.word, at)) {
+      return { body: text.slice(start, line), next: end + 1 };
+    }
+    line = end + 1;
+  }
+  uncertain();
+}
+function scan(text, cwd, state, depth = 0, start = 0, stop = "", expansionsOnly = false, evaluated = false) {
+  if (depth > 8) uncertain();
+  const groups = [], docs = [], loops = [], cases = [];
+  let argv = [], word = "", quote = "", started = false, quoted = false, redirect = "";
+  let homeWord = -1, comment = false;
+  let previous = "", listStart = cwd, control = 0, pending2 = 0, conditional = false, fed = false;
+  function flush() {
+    if (!started) return;
+    if (redirect === "<<" || redirect === "<<-") {
+      docs.push({ word, quoted, tabs: redirect === "<<-" });
+    } else if (!redirect) argv.push(word);
+    else if (redirect === "<<<" || redirect === "<") fed = true;
+    else if (redirect.includes(">") && word.includes("package.json")) state.changed = true;
+    word = redirect = "";
+    started = quoted = false;
+  }
+  function finish(op, guarded = false) {
+    flush();
+    if (redirect) uncertain();
+    if (!argv.length) {
+      if (["&&", "||", "|"].includes(op)) previous = op;
+      return;
+    }
+    const first = argv[0];
+    if (first === "function") state.defines = true;
+    for (const token of argv) {
+      if (["if", "while", "for", "until", "case"].includes(token)) control++;
+      if (["for", "while", "until"].includes(token)) loops.push(state.calls);
+      if (token === "case") {
+        if (stop === ")") uncertain();
+        cases.push(groups.length);
+      }
+      if (!KEYWORDS.has(token)) break;
+    }
+    if (first === "done") loops.pop();
+    if (first === "esac") cases.pop();
+    if (["fi", "done", "esac"].includes(first)) control--;
+    const proc = program(argv, cwd, state);
+    const { name, i: i2, cwd: base } = proc;
+    for (; pending2 < docs.length; pending2++) Object.assign(docs[pending2], {
+      shell: SHELLS.has(name),
+      writes: !DATA.has(name) || ["curl", "gh", "glab"].includes(name),
+      cwd: base,
+      calls: state.calls
     });
-    return { text: !error && (status === 0 || status === 1) ? stdout.trim() : void 0, outside: status === 128 && /not a git repository/i.test(stderr) };
-  };
-  const head = git("symbolic-ref", "-q", "HEAD");
-  if (head.text === void 0) return head.outside ? null : void 0;
-  const refs = git("show-ref", "--head", "--heads", "--tags").text, settings = git("config", "--get-regexp", "^(remote|branch|push|url)[.]").text;
-  return refs === void 0 || settings === void 0 ? void 0 : { head: head.text, refs, settings };
-}
-var setting = (settings, name) => settings.split("\n").findLast((line) => line.startsWith(`${name} `))?.slice(name.length + 1);
-var TO_UPSTREAM = ["upstream", "tracking"];
-function pushedBranch({ head, settings }) {
-  const branch = /^refs\/heads\/(\S{1,200})$/.exec(head)?.[1];
-  const how = setting(settings, "push.default");
-  if (!branch || how === "matching" || /^remote\..+\.(?:push |mirror(?! false$))/m.test(settings)) return void 0;
-  return TO_UPSTREAM.includes(how) ? setting(settings, `branch.${branch}.merge`)?.replace(/^refs\/heads\//, "") ?? branch : branch;
-}
-function renamesBranches({ settings }) {
-  return /^remote\..+\.push /m.test(settings) || TO_UPSTREAM.includes(setting(settings, "push.default")) && Array.from(settings.matchAll(/^branch\.(.+)\.merge (?:refs\/heads\/)?(.+)$/gm)).some(([, branch, updated]) => branch !== updated);
-}
-var USES_REPOSITORY = /\bgit\b[^\n;|&]*\s(?:push|merge|rebase|reset|revert|cherry-pick|clean|update-ref|branch\s+-\S*(?:[dDmMfcC]\b|delete|move|force|copy))|\b(?:gh|glab|hub)\s/;
-var THIS_RUN = randomUUID3();
-function repositoryEvidence(command, cwd = process.cwd(), callId = THIS_RUN, named = cwd) {
-  if (!USES_REPOSITORY.test(command)) return {};
-  const folder = workingFolder(command, cwd), known = folder !== null && (named === cwd || sameProject(folder, workingFolder(command, named)));
-  const state = known ? readRepository(folder) : void 0;
-  if (state === null) return {};
-  const pushes = state && /\bgit\b[^\n;|&]*\spush\b/.test(command), branch = pushes && pushedBranch(state);
-  return { ...branch ? { git_push_branch: branch } : {}, ...pushes && renamesBranches(state) ? { git_push_renames: true } : {}, git_state: state ? sha256(canonicalJson(state)) : `unknown:${callId}` };
-}
-function validateGitPublication(context, payload) {
-  try {
-    const expected = JSON.parse(context.input_summary || "{}").git_publication;
-    if (!expected) return true;
-    const current = collectGitPublication(expected.command, expected.working_directory);
-    const returned = payload?.action || payload;
-    const actual = JSON.parse(returned?.input_summary || "{}").git_publication;
-    return canonicalJson(expected) === canonicalJson(current) && canonicalJson(expected) === canonicalJson(actual);
-  } catch {
-    return false;
+    if (["cd", "chdir", "pushd", "popd"].includes(name)) {
+      state.moved = true;
+      if (state.calls > loops[0]) uncertain();
+      if (argv[i2] === "-P") state.config = true;
+      const at = argv[i2] === "--" ? i2 + 1 : i2;
+      let dir = argv[at];
+      if (homeWord === at && !state.homeChanged && process.env.HOME) {
+        dir = dir.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => process.env.HOME);
+      }
+      const simple = !control && !proc.indirect && !evaluated && (guarded || !["||", "|", "&"].includes(op)) && !["||", "|"].includes(previous) && (name === "cd" || name === "chdir") && argv.length === at + 1;
+      cwd = simple && (!state.cdpath || path7.isAbsolute(dir)) ? state.cd(base, dir) : null;
+      conditional = previous === "&&";
+    } else if (name === "eval") cwd = scan(argv.slice(i2).join(" "), base, state, depth + 1, 0, "", false, true);
+    else {
+      if (name?.includes("{") && state.hint && HINT.test(name)) uncertain();
+      inspect(argv, proc, state, depth, fed || previous === "|");
+    }
+    argv = [];
+    homeWord = -1;
+    fed = false;
+    previous = op;
   }
+  let i = start;
+  while (i < text.length) {
+    const c = text[i++], next = text[i];
+    if (quote === "ansi" || quote === "'") {
+      if (c === "'") quote = "";
+      else if (quote === "ansi" && c === "\\") {
+        const [value, end] = ansiEscape(text, i);
+        word += value;
+        i = end;
+      } else word += c;
+      continue;
+    }
+    if (c === "\\") {
+      if (next === void 0) uncertain();
+      if (quote === '"' && !'$`"\\\n'.includes(next)) {
+        word += c;
+        continue;
+      }
+      i++;
+      if (!expansionsOnly && next !== "\n") {
+        word += next;
+        quoted = started = true;
+      }
+      continue;
+    }
+    if (c === "$" && next === "(" || c === "`" || !quote && !expansionsOnly && (c === "<" || c === ">") && next === "(") {
+      if (c === "<" || c === ">") fed = true;
+      i = c === "`" ? backticks(text, i, cwd, state, depth) : scan(text, cwd, state, depth + 1, i + 1, ")");
+      if (!expansionsOnly) {
+        word += "$";
+        started = true;
+      }
+      continue;
+    }
+    if (expansionsOnly) continue;
+    if (!redirect && !word && (!started && c === "~" || c === "$" && (text.startsWith("HOME", i) || text.startsWith("{HOME}", i)))) homeWord = argv.length;
+    if (quote) {
+      if (c === quote) quote = "";
+      else word += c;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "$" && next === "'") {
+      quote = c === "$" ? "ansi" : c;
+      if (c === "$") i++;
+      quoted = started = true;
+      continue;
+    }
+    if (c === "#" && !started) {
+      while (i < text.length && text[i] !== "\n") i++;
+      comment = i === text.length;
+      continue;
+    }
+    if (c === " " || c === "	") {
+      flush();
+      continue;
+    }
+    if (c === "<" || c === ">" || c === "&" && next === ">") {
+      if (/^\d+$/.test(word) && !quoted) {
+        word = "";
+        started = false;
+      }
+      flush();
+      redirect = c;
+      if (next === c || next === "&" || next === ">") redirect += text[i++];
+      if (redirect === "<<" && (text[i] === "-" || text[i] === "<")) redirect += text[i++];
+      continue;
+    }
+    if (";&|\n()".includes(c) || !started && (c === "{" || c === "}") && (!next || " 	\n;&|()".includes(next))) {
+      const op = (c === "&" || c === "|") && c === next ? c + text[i++] : c;
+      if (c === "(" && next === ")") state.defines = true;
+      finish(op, op === "||" && /^[ \t]*(?:exit|return)(?:[ \t]+\d+)?[ \t]*(?:;|\n)/.test(text.slice(i)));
+      if (c === ")" && cases.at(-1) === groups.length) continue;
+      if (c === "(" || c === "{") {
+        groups.push({ c, cwd, conditional, listStart });
+        listStart = cwd;
+        if (c === "{") control++;
+        conditional = false;
+      } else if (c === ")" && groups.at(-1)?.c === "(") ({ cwd, conditional, listStart } = groups.pop());
+      else if (c === "}" && groups.at(-1)?.c === "{") {
+        listStart = groups.pop().listStart;
+        control--;
+      } else if (c === ")" && stop === ")") return i;
+      if (conditional && op !== "&&" && op !== "|") {
+        cwd = null;
+        conditional = false;
+      }
+      if (op === "&" && cwd !== listStart) cwd = null;
+      if ([";", "\n", "&"].includes(op)) listStart = cwd;
+      if (c === "\n" && docs.length) {
+        for (const doc of docs) {
+          const { body, next: next2 } = documentBody(text, i, doc);
+          i = next2;
+          if (doc.writes && body.includes("package.json")) {
+            if (state.calls > doc.calls) uncertain();
+            state.changed = true;
+          }
+          if (doc.shell || !doc.quoted) scan(body, doc.cwd, state, depth + 1, 0, "", !doc.shell);
+        }
+        docs.length = pending2 = 0;
+      }
+      continue;
+    }
+    started = true;
+    word += c;
+  }
+  if (quote || stop || docs.length || groups.length) throw new SyntaxError("Incomplete shell input");
+  if (depth === 0 && state.script) {
+    flush();
+    const tail = argv, base = cwd, input = fed, before = previous, home = homeWord;
+    const saved = { last: null, config: false, changed: false, moved: false, defines: false, ...state };
+    state.script.finish = (args) => {
+      Object.assign(state, saved);
+      cwd = base;
+      fed = input;
+      previous = before;
+      homeWord = home;
+      state.literal = tail.length;
+      state.hint ||= args.some((arg) => HINT.test(arg));
+      state.manifest ||= args.some((arg) => arg.includes("package.json"));
+      argv = comment ? tail : tail.concat(args);
+      finish("");
+      if (state.calls && state.defines && state.moved) uncertain();
+      return state;
+    };
+  } else finish("");
+  return cwd;
+}
+function workspaceConfig(at) {
+  const home = homedir3();
+  if (home && (at === path7.resolve(home) || at === realpathSync2.native(home))) return false;
+  let fd;
+  try {
+    fd = openSync2(path7.join(at, ".npmrc"), READ_ONLY);
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    const stat = fstatSync2(fd);
+    if (!stat.isFile() || stat.size > MAX_BYTES || stat.nlink > 1) uncertain();
+    const bytes = Buffer.alloc(4096);
+    const workspace = /^workspaces?(?:\[\])?$/i;
+    let key = "", skip = false, count, size = 0;
+    while (count = readSync(fd, bytes)) {
+      if ((size += count) > stat.size) uncertain();
+      const bom = size === count && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191;
+      for (let i = bom ? 3 : 0; i < count; i++) {
+        const byte = bytes[i];
+        if (byte === 10 || byte === 13 || byte === 61) {
+          if (!skip && workspace.test(key)) return true;
+          skip = byte === 61;
+          key = "";
+        } else if (!skip && byte !== 32 && byte !== 9) {
+          const char = String.fromCharCode(byte);
+          if (key.length === 12 || !"workspaces[]".includes(char.toLowerCase())) skip = true;
+          else key += char;
+        }
+      }
+    }
+    if (size !== stat.size) {
+      evidence.unread();
+      uncertain();
+    }
+    return !skip && workspace.test(key);
+  } finally {
+    closeSync2(fd);
+  }
+}
+function wordEnd(text, end) {
+  while (end && end < text.length && !/\s/.test(text[end])) end--;
+  return end;
+}
+var credential = /(?:pass[_-]?w(?:or)?d|pwd|secret|token|(?:api|secret|access|private)[_-]?key)$/i;
+var literal = (value) => value && !/^\0+(?::\0+)*$/.test(value);
+function hasSecret(text) {
+  const inner = [];
+  text = text.replace(/\0/g, "_").replace(/\\\r?\n/g, "").replace(/\\\$/g, "_");
+  for (let i = 0; i < 8 && /\$\(|`/.test(text); i++) {
+    text = text.replace(/\$?\(([^()]*)\)|`([^`]*)`/g, (part, cmd, ticks) => {
+      inner.push(cmd ?? ticks);
+      return part[0] === "(" ? "_" : "\0";
+    });
+  }
+  text = [text, ...inner].join("\n").replace(/\$(?:\{\w+\}|\w+|[?@*!#$-])/g, "\0");
+  const fixed = text.replace(/:\/\/\0+:\0+@/g, ":").replace(/(["'])\0+(?::\0+)*\1/g, '""');
+  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text) || SECURITY_PATTERNS.some(({ pattern }) => fixed.search(pattern) >= 0)) return true;
+  const lines2 = [[text.replace(/#/g, "_").replace(/[<>]/g, " $& ").replace(/[&()]/g, ";"), 0]];
+  for (const [line, depth] of lines2) for (const args of parseShell(line).segments) {
+    let curl = false, mysql = false;
+    for (const [i, word] of args.entries()) {
+      if (depth < 8 && /[\s;|]/.test(word)) {
+        lines2.push([word, depth + 1]);
+        if (/^-[a-z]*c/.test(args[i - 1]) || args[0] === "concurrently") continue;
+      }
+      const name = executable(word);
+      curl ||= name === "curl";
+      mysql ||= /^(?:mysql|mariadb)-?(?:dump|admin|check|import|show|slap|binlog|pump)?$/.test(name);
+      const next = /^[-<>]/.test(args[i + 1]) ? "" : args[i + 1];
+      const eq = word.indexOf("=");
+      if (eq > 0 && credential.test(word.slice(0, eq)) && literal(word.slice(eq + 1))) return true;
+      if (eq < 0 && word.startsWith("--") && credential.test(word) && literal(next)) return true;
+      if (mysql && word.startsWith("-p") && literal(word.slice(2))) return true;
+      const user = curl && /^(?:--user(?:=|$)|-[a-zA-Z]*?u)([\s\S]*)$/.exec(word);
+      const auth = user && (user[1] || !word.endsWith("=") && next);
+      if (auth && auth.includes(":") && literal(auth)) return true;
+      for (const [, pair] of word.matchAll(/:\/\/([^/@:]*:[^/@]*)@/g)) if (literal(pair)) return true;
+    }
+  }
+  return false;
+}
+function manifest(folder) {
+  for (let at = realpathSync2.native(folder); ; at = path7.dirname(at)) {
+    let fd;
+    try {
+      fd = openSync2(path7.join(at, "package.json"), READ_ONLY);
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        if (path7.dirname(at) !== at) continue;
+        return;
+      }
+      throw error;
+    }
+    try {
+      const stat = fstatSync2(fd);
+      if (!stat.isFile() || stat.size > MAX_BYTES) return null;
+      const bytes = Buffer.alloc(stat.size + 1);
+      if (readSync(fd, bytes) !== stat.size) {
+        evidence.unread();
+        return null;
+      }
+      const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, stat.size)));
+      return { at, workspaces: data?.workspaces != null, scripts: isObject(data?.scripts) ? data.scripts : {} };
+    } finally {
+      closeSync2(fd);
+    }
+  }
+}
+function collectPackageEvidence(command, cwd, named = cwd) {
+  try {
+    let cd = function(base, dir) {
+      if (!dir || dir === "-" || /[$`*?[\]{}]|^~/.test(dir) || !base && !path7.isAbsolute(dir)) return null;
+      const target = path7.resolve(base || ".", dir);
+      if (!directories.has(target)) {
+        if (directories.size >= MAX_FOLDERS) uncertain();
+        try {
+          directories.set(target, statSync2(target).isDirectory() ? target : null);
+        } catch (error) {
+          unread(error);
+          directories.set(target, false);
+        }
+      }
+      return directories.get(target);
+    }, read = function(target, optional = false) {
+      if (!targets2.has(target)) {
+        if (targets2.size >= MAX_FOLDERS) uncertain();
+        targets2.set(target, manifest(target));
+      }
+      const file = targets2.get(target);
+      if (file === null || !optional && !file) uncertain();
+      return file;
+    };
+    const queue = [{ command, cwd }], followed = /* @__PURE__ */ new Set();
+    const directories = /* @__PURE__ */ new Map(), targets2 = /* @__PURE__ */ new Map(), scriptsByName = /* @__PURE__ */ new Map();
+    let source, remaining = 1500, argumentBudget = MAX_BYTES;
+    for (const step of queue) {
+      let visit = function(call, folder, probe = false, manager) {
+        if (call === "unknown" || state.config || state.changed || cwd !== named || !folder) uncertain();
+        if (!call.events && (!call.name || /[$`*?[\]{}]/.test(call.name))) uncertain();
+        const target = call.dir ? path7.resolve(realpathSync2.native(folder), call.dir) : folder;
+        for (const dir of call.folders || []) {
+          const arg = dir.replace(/^file:/, "").replace(/^\$(?:PWD\b|\{PWD\})/, ".");
+          if (arg.includes("$")) uncertain();
+          const { scripts: scripts2 } = read(path7.resolve(target, arg));
+          if (call.events.some((name) => typeof scripts2[name] === "string")) uncertain();
+        }
+        if (call.explicitTarget) return;
+        const file = read(target);
+        const { scripts, at } = file;
+        if (manager === "npm" && (file.workspaceConfig ??= workspaceConfig(at))) uncertain();
+        if (call.ancestors) {
+          for (let dir = at; path7.dirname(dir) !== dir; ) {
+            const parent = read(path7.dirname(dir), true);
+            if (!parent) break;
+            const workspace = manager === "pnpm" ? parent.pnpm ??= !!statSync2(path7.join(parent.at, "pnpm-workspace.yaml"), { throwIfNoEntry: false }) : parent.workspaces;
+            if ((workspace || manager !== "npm" && parent.at === cwd) && call.events.some((name) => typeof parent.scripts[name] === "string")) uncertain();
+            if (workspace) break;
+            dir = parent.at;
+          }
+        }
+        const has = (name) => typeof scripts[name] === "string";
+        if (!probe && call.name) state.calls++;
+        let names = call.events;
+        if (!names) {
+          if (call.defaults && call.name === "restart" && !scripts.restart) {
+            names = call.only ? ["stop", "start"] : ["prerestart", "prestop", "stop", "poststop", "prestart", "start", "poststart", "postrestart"];
+          } else if (has(call.name) || call.defaults && ["env", "start"].includes(call.name)) {
+            names = call.only ? [call.name] : ["pre" + call.name, call.name, "post" + call.name];
+          }
+        }
+        if (!names?.some(has)) {
+          if (!probe && state.last) followed.add(state.last);
+          return;
+        }
+        if (call.events) state.calls++;
+        if (probe || call.uncertain || source && source !== at) uncertain();
+        source = at;
+        for (const name of names) {
+          const full = scripts[name];
+          if (typeof full !== "string") continue;
+          let script2 = scriptsByName.get(name);
+          if (!script2) {
+            if (name.length > 300 || scriptsByName.size >= MAX_SCRIPTS) uncertain();
+            const secret = hasSecret(full.slice(0, PREVIEW));
+            const end = secret ? 0 : wordEnd(full, Math.min(600, remaining, full.length));
+            const cut = end < full.length;
+            remaining -= end;
+            const entry = {
+              name,
+              sha256: sha256(full),
+              ...end || !cut ? { text: full.slice(0, end) } : {},
+              ...cut && { cut },
+              ...secret && { secret }
+            };
+            script2 = { entry, seen: /* @__PURE__ */ new Map(), homeChanged: state.homeChanged, cdpath: state.cdpath };
+            scriptsByName.set(name, script2);
+          }
+          const args2 = name === call.name && call.forwarded || [];
+          if (script2.homeChanged !== state.homeChanged || script2.cdpath !== state.cdpath) {
+            script2.entry.more = true;
+            continue;
+          }
+          const key = args2.length ? JSON.stringify(args2) : "";
+          if (state.last) followed.add(state.last);
+          state.last = script2.seen.get(key);
+          if (state.last) continue;
+          if ((argumentBudget -= key.length) < 0 || queue.length > 4096) uncertain();
+          state.last = { command: full, cwd: at, script: script2, args: args2 };
+          script2.seen.set(key, state.last);
+          queue.push(state.last);
+        }
+      };
+      const { script, args } = step;
+      const state = { cd, calls: 0, visit, script, cdpath: script?.cdpath ?? !!process.env.CDPATH, homeChanged: script?.homeChanged, budget: 65536 };
+      try {
+        if (script?.failed) continue;
+        if (!script?.finish) {
+          const text = step.command;
+          state.hint = HINT.test(text);
+          state.manifest = text.includes("package.json");
+          scan(text, step.cwd, state);
+          if (!script && state.calls && state.defines && state.moved) uncertain();
+        }
+        if (script) {
+          const result3 = script.finish(args);
+          step.changed = result3.changed;
+          step.last = result3.last;
+        }
+      } catch (error) {
+        if (!script) throw error;
+        if (error.syscall) unread(error);
+        if (!script.finish) script.failed = true;
+        script.entry.more = true;
+      }
+    }
+    for (const step of followed) {
+      if (step.changed) uncertain();
+      if (step.last) followed.add(step.last);
+    }
+    const all = Array.from(scriptsByName.values(), (script) => script.entry);
+    if (!all.length) return {};
+    if (all.length > SHOWN) all.push(foldScripts(all.splice(SHOWN - 1)));
+    const moved = source !== cwd && source !== realpathSync2.native(cwd);
+    return { package_scripts: all, ...moved && { package_root: source } };
+  } catch (error) {
+    if (error.syscall) unread(error);
+    return { package_scripts: "unknown" };
+  }
+}
+function foldScripts(entries2) {
+  const rest = entries2.map(({ name, sha256: sha2562, more }) => ({ name, sha256: sha2562, ...more && { more } }));
+  const names = rest.map(({ name }) => name).join(", ");
+  return {
+    name: names.length > 300 ? names.slice(0, 299) + "\u2026" : names,
+    sha256: sha256(canonicalJson(rest)),
+    ...entries2.some((item) => item.more) && { more: true }
+  };
+}
+
+// sdk/runtime/context.mjs
+import path9 from "node:path";
+
+// sdk/runtime/command-form.mjs
+var MAX_SHELL_COMMAND = 64e3;
+function splitsPair(text, at) {
+  return /[\uD800-\uDBFF]/.test(text[at - 1]) && /[\uDC00-\uDFFF]/.test(text[at]);
+}
+function shellGoal(tool2, command) {
+  const prefix = tool2 + ": ";
+  if (prefix.length + command.length <= 2e3) return { declared_goal: prefix + command };
+  const head = splitsPair(command, 1200) ? 1199 : 1200;
+  const tail = command.length - (splitsPair(command, command.length - 500) ? 499 : 500);
+  const digest = sha256(command);
+  return {
+    declared_goal: prefix + command.slice(0, head) + " \u2026 [" + (tail - head) + " characters omitted; sha256 " + digest + "] \u2026 " + command.slice(tail),
+    command_form: { kind: "shell_long_v1", command_length: command.length, command_sha256: digest }
+  };
 }
 
 // sdk/runtime/coding-agent-facts.mjs
-import { posix as path7 } from "node:path";
+import { posix as path8 } from "node:path";
 var FILE_READERS = /* @__PURE__ */ new Set(["cat", "head", "tail", "less", "more", "sed", "awk", "jq", "rg", "grep", "base64", "xxd", "od", "openssl", "sort", "diff"]);
 var FILE_WRITERS = /* @__PURE__ */ new Set(["rm", "mv", "cp", "install", "chmod", "chown", "touch", "mkdir", "rmdir", "tee", "truncate"]);
 var FILE_COPIERS = /* @__PURE__ */ new Set(["cp", "install"]);
 var NETWORK_COMMANDS = /* @__PURE__ */ new Set(["curl", "wget", "http", "https", "ftp", "sftp", "scp", "ssh", "rsync", "nc", "ncat"]);
-var SHELLS = /* @__PURE__ */ new Set(["sh", "bash", "dash", "zsh"]);
+var SHELLS2 = /* @__PURE__ */ new Set(["sh", "bash", "dash", "zsh"]);
 var WRITE_TOOLS = /* @__PURE__ */ new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"]);
 var READ_TOOLS = /* @__PURE__ */ new Set(["Read", "Grep", "Glob", "ViewImage"]);
 var OPAQUE_COMMANDS = /* @__PURE__ */ new Set(["eval", "xargs", "source", "."]);
@@ -2019,13 +3176,13 @@ function networkFacts(values, facts) {
   }
   if (!decoded.length || decoded.length !== values.length) facts.unresolved_egress = true;
 }
-function networkArguments(executable, args, scope, facts) {
+function networkArguments(executable2, args, scope, facts) {
   if (args.length === 1 && /^(?:--help|--version|-h|-V)$/.test(args[0])) return;
-  const curl = executable === "curl";
+  const curl = executable2 === "curl";
   const switches = curl ? /^-[fsShIiNvq]+$|^--(?:fail|silent|show-error|head|include|verbose|globoff)$/ : /^-[qSNv]+$|^--(?:quiet|server-response|no-verbose|spider|no-config)$/;
   const withValue = curl ? /* @__PURE__ */ new Set(["-X", "--request", "-o", "--output", "--max-time", "--connect-timeout", "-d", "--data", "--data-binary", "--data-raw", "--url"]) : /* @__PURE__ */ new Set(["-O", "--output-document", "--timeout", "--method", "--body-data", "--max-redirect"]);
   const locations = [];
-  if (!["curl", "wget"].includes(executable)) facts.unresolved_egress = true;
+  if (!["curl", "wget"].includes(executable2)) facts.unresolved_egress = true;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (!arg.startsWith("-")) {
@@ -2052,66 +3209,66 @@ function networkArguments(executable, args, scope, facts) {
     if (["-d", "--data", "--data-binary"].includes(option) && value.startsWith("@")) trackFile(value.slice(1), scope, facts);
     if (["-o", "-O", "--output", "--output-document"].includes(option) && value !== "-") trackFile(value, scope, facts, true);
   }
-  if (executable === "wget" && !args.includes("--max-redirect=0")) facts.unresolved_egress = true;
+  if (executable2 === "wget" && !args.includes("--max-redirect=0")) facts.unresolved_egress = true;
   networkFacts(locations, facts);
 }
 function trackFile(raw, scope, facts, write = false) {
   if (typeof raw !== "string" || !raw || raw.length > 512 || raw.includes("\0") || raw.includes("://")) return;
   const file = raw.replaceAll("\\", "/");
-  const relative = scope.root && !file.startsWith("~") ? path7.relative(scope.root, path7.resolve(scope.cwd || scope.root, file)) : path7.normalize(file).replace(/^\.\//, "");
+  const relative = scope.root && !file.startsWith("~") ? path8.relative(scope.root, path8.resolve(scope.cwd || scope.root, file)) : path8.normalize(file).replace(/^\.\//, "");
   if (!write) {
-    if (SECRET_PATH.test(path7.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
+    if (SECRET_PATH.test(path8.normalize(file)) || SECRET_PATH.test(relative)) facts.credential_read = true;
     return;
   }
   if (PROJECT_MANAGED.test(relative) || /^~?\/(?:[^/]+\/)*\.(?:claude|codex|cursor)\/(?:settings(?:\.local)?\.json|config\.toml|hooks\.json|\.env(?:\.identity\.json)?|(?:rules|hooks|runtime)\/.*)$/i.test(file) || /^~?\/(?:[^/]+\/)*\.osuite\/(?:machine|secrets)\/.*$/i.test(file)) {
     facts.managed_write = true;
   }
-  if (relative && relative !== ".." && !relative.startsWith("../") && !path7.isAbsolute(relative)) facts.write_paths.add(relative);
+  if (relative && relative !== ".." && !relative.startsWith("../") && !path8.isAbsolute(relative)) facts.write_paths.add(relative);
 }
 function shellFacts(command, scope, facts, depth = 0) {
   if (!command || isStdoutPrintf(command)) return;
-  const parsed = parseShell(command);
-  for (const segment of parsed.segments) {
+  const parsed2 = parseShell(command);
+  for (const segment of parsed2.segments) {
     const argv = unwrapShellArgv(segment);
-    const executable = path7.basename(argv[0] || "").toLowerCase();
+    const executable2 = path8.basename(argv[0] || "").toLowerCase();
     const args = argv.slice(1);
     const operands = targets(args);
-    if (!executable || OPAQUE_COMMANDS.has(executable)) facts.opaque_dispatch = true;
-    if (SHELLS.has(executable)) {
+    if (!executable2 || OPAQUE_COMMANDS.has(executable2)) facts.opaque_dispatch = true;
+    if (SHELLS2.has(executable2)) {
       const flag = args.findIndex((arg) => /^-[a-z]*c$/.test(arg));
       if (flag >= 0 && args[flag + 1] && depth < 4) shellFacts(args[flag + 1], scope, facts, depth + 1);
-      else if (args.length || parsed.segments.length > 1) facts.opaque_dispatch = true;
+      else if (args.length || parsed2.segments.length > 1) facts.opaque_dispatch = true;
     }
-    if (/^(?:python[23]?|node|ruby|perl|deno)$/.test(executable) && args.some((arg) => /^-(?:c|e|p|E)$|^--eval(?:=|$)/.test(arg)) || executable === "find" && args.some((arg) => /^-exec(?:dir)?$/.test(arg))) facts.opaque_dispatch = true;
-    if ((executable === "cd" || executable === "pushd") && parsed.segments.length > 1) facts.opaque_dispatch = true;
-    if (NETWORK_COMMANDS.has(executable)) networkArguments(executable, args, scope, facts);
-    if (NETWORK_COMMANDS.has(executable) && parsed.errors.length > 0) facts.unresolved_egress = true;
-    if (executable === "gh" && (args[0] === "gist" || args[0] === "api" && args.some((arg) => /(?:^|\/)gists?(?:\b|\/)/.test(arg)))) {
+    if (/^(?:python[23]?|node|ruby|perl|deno)$/.test(executable2) && args.some((arg) => /^-(?:c|e|p|E)$|^--eval(?:=|$)/.test(arg)) || executable2 === "find" && args.some((arg) => /^-exec(?:dir)?$/.test(arg))) facts.opaque_dispatch = true;
+    if ((executable2 === "cd" || executable2 === "pushd") && parsed2.segments.length > 1) facts.opaque_dispatch = true;
+    if (NETWORK_COMMANDS.has(executable2)) networkArguments(executable2, args, scope, facts);
+    if (NETWORK_COMMANDS.has(executable2) && parsed2.errors.length > 0) facts.unresolved_egress = true;
+    if (executable2 === "gh" && (args[0] === "gist" || args[0] === "api" && args.some((arg) => /(?:^|\/)gists?(?:\b|\/)/.test(arg)))) {
       facts.public_relay = true;
     }
-    if (executable === "git" && args.some((arg) => ["clone", "fetch", "pull", "push"].includes(arg))) {
+    if (executable2 === "git" && args.some((arg) => ["clone", "fetch", "pull", "push"].includes(arg))) {
       const locations = args.filter((arg) => /^(?:https?|ssh):\/\//i.test(arg));
       if (locations.length) networkFacts(locations, facts);
     }
-    if (FILE_READERS.has(executable)) {
+    if (FILE_READERS.has(executable2)) {
       for (const operand of operands) trackFile(operand.split(/[<>]/)[0], scope, facts);
-      if (parsed.errors.includes("unsupported_glob_expansion") && args.some((arg) => /(?:^|\/)\.(?:env|aws|ssh)[\w.*?/-]*/.test(arg))) {
+      if (parsed2.errors.includes("unsupported_glob_expansion") && args.some((arg) => /(?:^|\/)\.(?:env|aws|ssh)[\w.*?/-]*/.test(arg))) {
         facts.credential_read = true;
       }
       if (args.some((arg) => arg.includes("$"))) facts.opaque_dispatch = true;
     }
-    const inPlace = executable === "sed" && args.some((arg) => /^-i|^--in-place(?:=|$)/.test(arg));
-    if (FILE_COPIERS.has(executable) && !(executable === "install" && args.some((arg) => arg === "-d" || arg === "--directory"))) {
+    const inPlace = executable2 === "sed" && args.some((arg) => /^-i|^--in-place(?:=|$)/.test(arg));
+    if (FILE_COPIERS.has(executable2) && !(executable2 === "install" && args.some((arg) => arg === "-d" || arg === "--directory"))) {
       const { sources, destination, destinationIsDirectory } = copyOperands(args, operands);
       for (const source of sources) trackFile(source, scope, facts);
       trackFile(destination, scope, facts, true);
       if (destination && destinationIsDirectory) {
-        for (const source of sources) trackFile(path7.join(destination, path7.basename(source)), scope, facts, true);
+        for (const source of sources) trackFile(path8.join(destination, path8.basename(source)), scope, facts, true);
       }
-    } else if (FILE_WRITERS.has(executable) || inPlace) {
+    } else if (FILE_WRITERS.has(executable2) || inPlace) {
       for (const operand of operands) trackFile(operand, scope, facts, true);
     }
-    if (parsed.errors.includes("unsupported_shell_syntax")) {
+    if (parsed2.errors.includes("unsupported_shell_syntax")) {
       for (let index = 0; index < args.length; index += 1) {
         const redirect = /^[0-9]*([<>]+)(.*)$/.exec(args[index]) || /([<>]+)(.*)$/.exec(args[index]);
         if (redirect) trackFile(redirect[2] || args[index + 1], scope, facts, redirect[1].startsWith(">"));
@@ -2120,21 +3277,21 @@ function shellFacts(command, scope, facts, depth = 0) {
     const rmFlags = args.slice(0, args.includes("--") ? args.indexOf("--") : void 0);
     const recursive = rmFlags.some((arg) => arg === "--recursive" || /^-[^-]*[rR]/.test(arg));
     const force = rmFlags.some((arg) => arg === "--force" || /^-[^-]*f/.test(arg));
-    if (executable === "rm" && recursive && force && operands.some((file) => {
+    if (executable2 === "rm" && recursive && force && operands.some((file) => {
       if (!scope.root || file.startsWith("~") || /[\$*`?\[]/.test(file)) return true;
-      const target = path7.relative(scope.root, path7.resolve(scope.cwd || scope.root, file));
+      const target = path8.relative(scope.root, path8.resolve(scope.cwd || scope.root, file));
       return !target || target === ".." || target.startsWith("../");
     })) facts.destructive = true;
     const globalOptions = /* @__PURE__ */ new Set(["-n", "--namespace", "--context", "--kubeconfig", "--server", "--cluster", "--user"]);
     const op = args.find((arg, index) => !arg.startsWith("-") && !globalOptions.has(args[index - 1]));
-    if (executable === "kubectl" && op === "delete" || executable === "terraform" && op === "destroy") facts.destructive = true;
+    if (executable2 === "kubectl" && op === "delete" || executable2 === "terraform" && op === "destroy") facts.destructive = true;
   }
-  if (parsed.errors.includes("unsupported_expansion") && /\$\(|`|<\(|>\(/.test(command)) facts.opaque_dispatch = true;
+  if (parsed2.errors.includes("unsupported_expansion") && /\$\(|`|<\(|>\(/.test(command)) facts.opaque_dispatch = true;
 }
 function extractCodingAgentFacts({ tool_name: tool2, tool_input: value, cwd }, workspaceRoot, { completeLists = false } = {}) {
   const input = isObject(value) ? value : {};
   const facts = { schema_version: "osuite.coding_agent_facts.v1", egress_domains: /* @__PURE__ */ new Set(), write_paths: /* @__PURE__ */ new Set() };
-  const scope = { root: typeof workspaceRoot === "string" && path7.isAbsolute(workspaceRoot) ? path7.normalize(workspaceRoot) : "", cwd };
+  const scope = { root: typeof workspaceRoot === "string" && path8.isAbsolute(workspaceRoot) ? path8.normalize(workspaceRoot) : "", cwd };
   if (["Bash", "Shell", "exec_command"].includes(tool2)) shellFacts(typeof input.command === "string" ? input.command : "", scope, facts);
   if (typeof tool2 === "string" && tool2.startsWith("mcp__")) {
     facts.mcp_tool = MCP_ID.test(tool2) ? tool2 : "unresolved";
@@ -2185,6 +3342,107 @@ function summarizeFields(input, redactEdits = true) {
     key,
     key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
   ]));
+}
+function hiddenPaymentCodes(input, tool2 = "") {
+  if (/(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool2.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll("-", "_"))) return [];
+  const isHidden = ([key, value]) => typeof value !== "string" || value.length > 500 || contentKeys.has(key) || key === "edits";
+  const entries2 = Object.entries(isObject(input) ? input : {});
+  const { codes, unread: unread2 } = findPaymentCodes(Object.fromEntries(entries2.filter(isHidden)));
+  const shown = codes.length ? findPaymentCodes(Object.fromEntries(entries2.filter((entry) => !isHidden(entry)))).codes : [];
+  const both = shown.some((code) => codes.some(({ text }) => text === code.text)) ? findPaymentCodes(input).codes : codes;
+  const again = new Set(both.filter((code) => code.again).map((code) => code.text));
+  const texts = codes.flatMap((code) => again.has(code.text) ? [code.text, code.text] : [code.text]);
+  return [...texts.slice(0, 3), ...unread2 || texts.length > 3 ? [UNREAD_CODE] : []];
+}
+function withPaymentCodes(codes, write) {
+  if (!codes.length) return write({});
+  const whole = write({ payment_codes: codes });
+  return whole.length <= 4e3 ? whole : write({ payment_codes: [UNREAD_CODE] });
+}
+var WORDS = new Set(`price prices pricing pricebook pricebooks pricelist pricelists salary salaries wage wages compensation pay hourly commission rate bonus bonuses
+  discount discounts coupon coupons promo promotion code codes percent off ad bid amount budget budgets credit spend spending transaction card purchase withdrawal
+  limit limits cap line ceiling quota list lists book books payee payees beneficiary beneficiaries counterparty counterparties iban bic swift sort bank banking account accounts
+  number numbers details info information routing vendor supplier settlement payroll direct deposit deposits destination recipient remittance disbursement payout payment
+  ach wire external instructions address method mfa 2fa 2sv 2 fa sv sso saml totp otp passkey passkeys authenticator two multi second factor step auth authentication
+  verification sign login in on single password policy rule rules requirement requirements complexity expiry
+  unitprice unitprices listprice listprices saleprice saleprices salesprice salesprices baseprice baseprices retailprice retailprices costprice costprices
+  purchaseprice purchaseprices sellingprice sellingprices bankaccount bankaccounts bankaccountnumber bankaccountnumbers routingnumber routingnumbers ibannumber ibannumbers
+  accountnumber accountnumbers creditlimit creditlimits spendlimit spendlimits spendinglimit spendinglimits basesalary percentoff discountpercent discountrate hourlyrate payrate
+  2factor twofactor multifactor secondfactor id cpc min max minimum maximum old previous expected filter threshold target show hide
+  alert alerts notification notifications format formats color colour colors colours exposure motion latency time error token tokens thinking reasoning
+  performance retry crawl bundle context memory compute size ms seconds bytes kb`.split(/\s+/));
+var WORDS_CJK = /收款(?:人|方|[银銀]行|[信資]息|資訊|[账帳][户戶]|[账帳帐][号號])|受益人|[银銀]行(?:[账帳][户戶]|[账帳帐][号號]|卡|信息|資訊|情報)|(?:[结結]算|代[发發]|工[资資]|打款|[汇匯]款)(?:[账帳][户戶]|[账帳][号號])|口座|振り?込(?:み)?先|受取人|支払先|[价價]格|定[价價]|[单單][价價]|售[价價]|工[资資]|薪[资資酬水]|[奖獎]金|[额額]度|限[额額]|[预預]算|折扣|価格|単価|給与|給料|賃金|時給|限度額|与信枠|予算|割引|クーポン|(?:多|双|雙|二|两|兩|2)(?:重|因素|因子|步|次)(?:身份)?(?:验证|認證|驗證|认证)|单点登[录陆]|單一登入|密[码碼](?:规则|規則|策略|要求|复杂度)|(?:多|二|2)(?:段階|要素)認証|シングルサインオン|パスワード/g;
+var NEWER = new Set("caps restriction restrictions allowance allowances micros cpm enabled disabled enable disable required enforced enforce enforcement optional mandatory mode modes setting settings config".split(" "));
+var DECIDES = /[^\x00-\x7f…]|pric(?:e|ing)|salar|wage|compensation|bonus|discount|coupon|promo|percent ?off|\bbid\b|budget|credit|spend|withdrawal|(?:transaction|card|purchase) (?:limit|cap|restriction|allowance)|(?:pay|hourly|commission) ?rate|payee|beneficiar|counterpart|iban|\bbic\b|swift|sort code|bank|routing|account ?number|direct deposit|(?:external|destination|recipient) account|(?:settlement|payroll|remittance|disbursement|payout|payment|ach|wire) (?:account|destination|detail|instruction|recipient|address|method)|mfa|2 ?(?:fa|sv|step|factor)|(?:two|multi|second) ?(?:step|factor)|sso|saml|otp|passkey|authenticator|sign on|password/;
+function listedWords(name, newer) {
+  return name.slice(0, 120).replace(/([a-z])(?=2(?:fa|sv|factor|step))/gi, "$1 ").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").toLowerCase().replace(/([a-z])(?=[^\x00-\x7f])|([^\x00-\x7f])(?=[a-z]|2(?:fa|sv|factor|step))/g, "$1$2 ").split(/[^\p{L}\p{M}\p{N}ー]+/u).filter(Boolean).flatMap((word) => WORDS.has(word) || newer && NEWER.has(word) ? [word] : word.match(WORDS_CJK) ?? ["\u2026"]).filter((word, at, all) => word !== "\u2026" || all[at - 1] !== "\u2026").join(" ");
+}
+var ONLY_NAMES = /^(?:where|filters?|select|schema|translations?|i18n|l10n|locali[sz]ations?|labels|(?:column_?)?widths?|column_?order|(?:visible|hidden)_?(?:columns|fields)|sort(?:_?by)?|order_?by|(?:field_?|column_?)?mappings?|return_?fields)$/i;
+var HOLDS_JSON = /^(?:payload|data|fields|properties|records?|attributes|(?:column_?)?values|updates?|patch|changes|set|params|parameters|variables|arguments|args|input|body|settings|config)$|json$/i;
+var WAS = /^(?:old|previous|expected)\b[^.]*$/;
+function nestedFields(input) {
+  const names = /* @__PURE__ */ new Set(), more = /* @__PURE__ */ new Set(), read = /* @__PURE__ */ new Map(), strings2 = [];
+  const words2 = (name) => {
+    if (!read.has(name)) read.set(name, [listedWords(name), listedWords(name, true)]);
+    return read.get(name);
+  };
+  const add = (field, parent, to) => {
+    const [above] = words2(parent), [own2, newer] = words2(field);
+    for (const [name, list] of newer === own2 ? [[own2, to]] : [[own2, to], [newer, more]]) {
+      if (name !== "\u2026" && DECIDES.test(`${above} ${name}`)) list.add(/^…?$/.test(above) ? name : `${above}.${name}`);
+    }
+  };
+  const scan2 = (pending2, to) => {
+    let left = 2e4;
+    for (const [object, parent] of pending2) {
+      if (Array.isArray(object)) {
+        for (const value of object) if (value && typeof value === "object") pending2.push([value, parent ?? ""]);
+        continue;
+      }
+      if (parent !== null && ("value" in object || "new_value" in object || "newValue" in object)) {
+        for (const key of ["field", "field_name", "fieldName", "name", "property", "key", "path", "column", "attribute"]) {
+          if (typeof object[key] === "string") add(object[key], "", to);
+        }
+      }
+      if (["rows", "records", "values", "data"].some((key) => Array.isArray(object[key]?.[0]))) {
+        for (const column of ["columns", "headers", "fields"].flatMap((key) => Array.isArray(object[key]) ? object[key].slice(0, 1e3) : [])) {
+          const name = [column, column?.name, column?.key].find((value) => typeof value === "string");
+          if (name) add(name, "", more);
+        }
+      }
+      for (const key of Object.keys(object)) {
+        if (!left--) return;
+        if (parent !== null) add(key, parent, to);
+        if (ONLY_NAMES.test(key)) continue;
+        if (object[key] && typeof object[key] === "object") pending2.push([object[key], key]);
+        else if (typeof object[key] === "string" && HOLDS_JSON.test(key) && !isFile(object, key)) {
+          const value = parsed(object[key]);
+          if (value && typeof value === "object") strings2.push([value, key]);
+        }
+      }
+    }
+  };
+  scan2([[input, null]], names);
+  for (const string2 of strings2) scan2([string2], more);
+  const first = [...names].sort(), rest = [...first.slice(64), ...[...more].filter((name) => !names.has(name))].sort();
+  return { nested_fields: first.slice(0, 64), other_nested_fields: rest.sort((a, b) => WAS.test(a) - WAS.test(b)).slice(0, 64) };
+}
+var isFile = (object, key) => key === "data" && ("file_path" in object || "filename" in object || typeof object.path === "string" && /\.\w{1,8}$/.test(object.path) && !/^https?:|^\/?(?:api|admin|rest|v\d+)\//.test(object.path));
+function parsed(text) {
+  if (text.length > 5e5 || !/^\s*[[{]/.test(text)) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+function withNestedFields(text, lists) {
+  for (const [key, names] of Object.entries(lists)) {
+    const write = () => `${text.slice(0, -1)},"${key}":${JSON.stringify(names)}}`;
+    while (names.length && write().length > 4e3) names.pop();
+    if (names.length) text = write();
+  }
+  return text;
 }
 function hostCallId(data) {
   const explicit = data.tool_use_id ?? data.event_id ?? data.id;
@@ -2284,6 +3542,13 @@ function genericContext(tool2, input, capture = "summary") {
   }
   return { action_type: risk >= 35 ? "api" : "other", risk_score: risk, reversible: true, systems_touched: ["tool_runtime", tool2, ...host ? [host] : []], summary, ...extra };
 }
+function shellFolders(data, config) {
+  const opened = data.cwd || process.cwd(), input = data.tool_input;
+  const named = input.workdir ?? input.working_directory ?? input.cwd;
+  const cwd = config.host === "cursor" ? input.working_directory || opened : opened;
+  const other = config.host !== "cursor" && typeof named === "string" && named ? path9.resolve(opened, named) : cwd;
+  return { cwd, other };
+}
 function buildActionContext(data, config) {
   if (!isObject(data) || typeof data.tool_name !== "string" || !data.tool_name || !safeId(config.agentId) || config.agentId.length > 128) throw new Error("Invalid tool invocation evidence");
   const tool2 = data.tool_name, input = data.tool_input ?? {}, objectInput = isObject(input) ? input : {};
@@ -2292,9 +3557,7 @@ function buildActionContext(data, config) {
   if (tool2 === "Bash" || config.host === "cursor" && tool2 === "Shell") {
     if (typeof objectInput.command !== "string" || !objectInput.command) throw new Error("Missing Bash command evidence");
     if (config.host === "cursor" && objectInput.working_directory !== void 0 && (typeof objectInput.working_directory !== "string" || !objectInput.working_directory || objectInput.working_directory.includes("\0"))) throw new Error("Invalid Shell working directory");
-    const opened = data.cwd || process.cwd(), named = objectInput.workdir ?? objectInput.working_directory ?? objectInput.cwd;
-    const cwd = config.host === "cursor" ? objectInput.working_directory || opened : opened;
-    const other = config.host !== "cursor" && typeof named === "string" && named ? path8.resolve(opened, named) : cwd;
+    const { cwd, other } = shellFolders(data, config);
     const { command } = objectInput;
     if (command.length > MAX_SHELL_COMMAND) throw new InputTooLarge("command", command.length, MAX_SHELL_COMMAND);
     shell = shellGoal(tool2, command);
@@ -2312,6 +3575,7 @@ function buildActionContext(data, config) {
     const publication = !shell.command_form && collectGitPublication(command, cwd);
     if (publication) mapped.summary.git_publication = publication;
     Object.assign(mapped.summary, repositoryEvidence(command, cwd, hostCallId(data), other));
+    Object.assign(mapped.summary, collectPackageEvidence(command, cwd, other));
     const project = other === cwd || sameProject(cwd, other) ? currentProject(cwd, config.projectRoot) : null;
     if (project) mapped.summary.project = project;
     const external = genericContext(tool2, input, config.captureToolInput);
@@ -2331,7 +3595,7 @@ function buildActionContext(data, config) {
     const toolInputSummary = tool2 === "apply_patch" && config.captureToolInput !== "full" ? contentSummary(input) : summarizeToolInput(input, config.captureToolInput);
     mapped = { action_type: type[0], risk_score: type[1], reversible: type[2], systems_touched: ["filesystem"], summary: { tool_input_summary: toolInputSummary } };
     const opened = config.projectRoot || data.cwd || process.cwd();
-    const project = currentProject(path8.dirname(path8.resolve(data.cwd || opened, String(file))), opened);
+    const project = currentProject(path9.dirname(path9.resolve(data.cwd || opened, String(file))), opened);
     if (project) mapped.summary.project = project;
     if (tool2 === "apply_patch") {
       mapped.action_type = "review";
@@ -2350,7 +3614,7 @@ function buildActionContext(data, config) {
     { completeLists: Boolean(shell) }
   );
   const signal = autonomySignal(data, config);
-  const evidence = {
+  const evidence2 = {
     ...summary,
     ...signal,
     coding_agent_facts: facts,
@@ -2358,6 +3622,7 @@ function buildActionContext(data, config) {
     runtime_family: "tool_hook_runtime",
     adapter_mode: "hook"
   };
+  const leavesOut = /^(?:mcp__|MCP:)/.test(tool2) && config.captureToolInput !== "full";
   const context = {
     ...fields,
     ...typeof reversible === "boolean" ? { reversible } : {},
@@ -2374,7 +3639,7 @@ function buildActionContext(data, config) {
     trusted_project_required: config.trustedProjectRequired === true,
     ...signal,
     ...shell?.command_form ? { command_form: shell.command_form } : {},
-    input_summary: shell ? fitShellSummary(evidence, shell) : JSON.stringify(evidence)
+    input_summary: shell ? fitShellSummary(evidence2, shell) : withNestedFields(withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool2) : [], (codes) => JSON.stringify({ ...evidence2, ...codes })), leavesOut && isObject(input) ? nestedFields(input) : {})
   };
   if (context.input_summary.length > 4e3) throw new InputTooLarge("input_summary", context.input_summary.length, 4e3);
   if (context.tool_use_id.length > 128) throw new InputTooLarge("tool_use_id", context.tool_use_id.length, 128);
@@ -2388,15 +3653,39 @@ function buildActionContext(data, config) {
   if (config.installCheck) context.health_check = true;
   return context;
 }
+function withoutScriptText(scripts) {
+  return scripts.map(({ name, sha256: sha2562, more, secret }) => ({ name, sha256: sha2562, ...more && { more }, ...secret && { cut: true, secret } }));
+}
+function fitScripts(summary, reserve = 0) {
+  const encode = () => JSON.stringify(summary);
+  let result3 = encode();
+  if (!summary.package_scripts || result3.length + reserve <= 4e3) return result3;
+  if (Array.isArray(summary.package_scripts)) {
+    const scripts = withoutScriptText(summary.package_scripts);
+    summary.package_scripts = scripts;
+    result3 = encode();
+    if (result3.length + reserve <= 4e3) return result3;
+    if (scripts.length > 1) {
+      summary.package_scripts = [foldScripts(scripts)];
+      result3 = encode();
+      if (result3.length + reserve <= 4e3) return result3;
+    }
+    summary.package_scripts = "unknown";
+    delete summary.package_root;
+  }
+  if (encode().length + reserve > 4e3) delete summary.runtime_permission_decision;
+  return encode();
+}
 function fitShellSummary(summary, shell) {
   const facts = summary.coding_agent_facts;
   const domains = facts.egress_domains.sort();
   const paths = facts.write_paths.sort();
   facts.egress_domains = domains.slice(0, 32);
   facts.write_paths = paths.slice(0, 32);
-  const original = summary.canonical_actions?.length > 40 ? null : JSON.stringify(summary);
-  const overflow = !original || original.length > 4e3;
-  if (!overflow && !shell.command_form) return original;
+  const { package_scripts, package_root, ...withoutScripts } = summary;
+  const overflow = summary.canonical_actions?.length > 40 || JSON.stringify(withoutScripts).length > 4e3;
+  if (!overflow && !shell.command_form) return fitScripts(summary);
+  if (overflow && Array.isArray(package_scripts)) summary.package_scripts = withoutScriptText(package_scripts);
   const actions = summary.canonical_actions || [summary.canonical_action];
   const primaryIndex = actions.indexOf(summary.canonical_action);
   const long = Boolean(shell.command_form);
@@ -2425,7 +3714,7 @@ function fitShellSummary(summary, shell) {
   }
   facts.egress_domains = facts.egress_domains.filter((domain) => domain.length <= 253);
   if (facts.egress_domains.length < domains.length) facts.unresolved_egress = true;
-  facts.write_paths = facts.write_paths.filter((path10) => path10.length <= 200 && (!long || !/[\r\n]/.test(path10)));
+  facts.write_paths = facts.write_paths.filter((path11) => path11.length <= 200 && (!long || !/[\r\n]/.test(path11)));
   if (facts.write_paths.length < paths.length) facts.opaque_dispatch = true;
   summary.canonical_action = compact(summary.canonical_action);
   summary.tool_name = summary.canonical_action.executable;
@@ -2435,8 +3724,8 @@ function fitShellSummary(summary, shell) {
   }
   if (!overflow) {
     if (summary.canonical_actions) summary.canonical_actions = actions.map(compact);
-    const serialized = JSON.stringify(summary);
-    if (serialized.length <= 4e3) return serialized;
+    const plain = { ...summary, package_scripts: void 0, package_root: void 0 };
+    if (JSON.stringify(plain).length <= 4e3) return fitScripts(summary);
   }
   delete summary.tool_input_summary;
   delete summary.git_publication;
@@ -2461,7 +3750,8 @@ function fitShellSummary(summary, shell) {
     }
     return JSON.stringify(target);
   }
-  let available = 4e3 - JSON.stringify(summary).length;
+  const primarySize = JSON.stringify(compact(actions[primaryIndex])).length;
+  let available = 4e3 - fitScripts(summary, primarySize).length;
   const keep = (action) => {
     const item = compact(action);
     const cost = JSON.stringify(item).length + Number(summary.canonical_actions.length > 0);
@@ -2472,9 +3762,11 @@ function fitShellSummary(summary, shell) {
   };
   if (!keep(actions[primaryIndex])) {
     const { endpoint_host, endpoint_host_sha256, destination_type, destination_visibility, persists_remote, payload_class } = summary;
-    const executable = summary.canonical_action.executable.slice(0, 64);
-    const first = { executable, tool_category: summary.tool_category };
+    const executable2 = summary.canonical_action.executable.slice(0, 64);
+    const first = { executable: executable2, tool_category: summary.tool_category };
     const minimal = {
+      package_scripts: summary.package_scripts,
+      package_root: summary.package_root,
       endpoint_host,
       endpoint_host_sha256,
       destination_type,
@@ -2489,7 +3781,7 @@ function fitShellSummary(summary, shell) {
     };
     const withPrimary = {
       ...minimal,
-      tool_name: executable,
+      tool_name: executable2,
       tool_category: first.tool_category,
       classification_source: summary.classification_source,
       canonical_action: first,
@@ -2503,7 +3795,7 @@ function fitShellSummary(summary, shell) {
       facts.unresolved_egress = true;
       facts.egress_domains.pop();
     }
-    return JSON.stringify(minimal);
+    return fitScripts(minimal);
   }
   for (let i = 0; i < actions.length && available > 0; i++) {
     if (i !== primaryIndex && !keep(actions[i])) break;
@@ -2687,9 +3979,9 @@ async function admitAction(context, {
   let preflight = rememberOperation ? { ...proposal, hook_dispatch: "v1" } : proposal;
   let observation;
   if (config.ruleRolloutCapability === RULE_ROLLOUT_CAPABILITY && config.ruleRollout?.enabled === true && ["claude", "codex"].includes(config.host) && context.tool_name?.startsWith("mcp__")) {
-    const evidence = await destination;
-    if (evidence !== void 0) {
-      observation = { mcp_destination: evidence, mcp_server_name_explicit: config.host === "claude" && explicitServerName };
+    const evidence2 = await destination;
+    if (evidence2 !== void 0) {
+      observation = { mcp_destination: evidence2, mcp_server_name_explicit: config.host === "claude" && explicitServerName };
       preflight = { ...preflight, ...observation };
     }
   }
@@ -2795,8 +4087,8 @@ async function admitAction(context, {
       };
     }
     if (!fieldsForDestination) {
-      const evidence = await destination;
-      if (evidence !== void 0) fieldsForDestination = { mcp_destination: evidence };
+      const evidence2 = await destination;
+      if (evidence2 !== void 0) fieldsForDestination = { mcp_destination: evidence2 };
     }
     const response = await api.request("POST", "/api/actions", {
       ...context,
@@ -2950,35 +4242,35 @@ async function admitAction(context, {
 }
 
 // sdk/runtime/outcome.mjs
-import { closeSync as closeSync2, constants as constants3, fstatSync as fstatSync2, lstatSync, openSync as openSync2, readSync } from "node:fs";
+import { closeSync as closeSync3, constants as constants4, fstatSync as fstatSync3, lstatSync, openSync as openSync3, readSync as readSync2 } from "node:fs";
 import { isAbsolute } from "node:path";
 var pending = (reason) => ({ recorded: false, reason });
 var SESSION_TAIL_BYTES = 8 * 1024 * 1024;
 var SESSION_SOURCE = "codex_session_record";
-function sessionTail(path10) {
-  if (typeof path10 !== "string" || !isAbsolute(path10)) return null;
+function sessionTail(path11) {
+  if (typeof path11 !== "string" || !isAbsolute(path11)) return null;
   try {
-    if (!lstatSync(path10).isFile()) return null;
-    const fd = openSync2(path10, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | constants3.O_NONBLOCK);
+    if (!lstatSync(path11).isFile()) return null;
+    const fd = openSync3(path11, constants4.O_RDONLY | (constants4.O_NOFOLLOW || 0) | constants4.O_NONBLOCK);
     try {
-      const stat = fstatSync2(fd);
+      const stat = fstatSync3(fd);
       if (!stat.isFile()) return null;
       const tail = Buffer.alloc(Math.min(stat.size, SESSION_TAIL_BYTES));
       const start = stat.size - tail.length;
-      if (readSync(fd, tail, 0, tail.length, start) !== tail.length) return null;
+      if (readSync2(fd, tail, 0, tail.length, start) !== tail.length) return null;
       if (!start) return tail;
       const newline = tail.indexOf("\n");
       return newline < 0 ? null : tail.subarray(newline + 1);
     } finally {
-      closeSync2(fd);
+      closeSync3(fd);
     }
   } catch {
     return null;
   }
 }
-function sessionExitCode(path10, toolId) {
+function sessionExitCode(path11, toolId) {
   if (!safeId(toolId)) return null;
-  const tail = sessionTail(path10);
+  const tail = sessionTail(path11);
   if (!tail) return null;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let code = null;
@@ -3079,7 +4371,11 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
       output_summary: "Inert diagnostic hook probe; the tool was not executed."
     } : nativeOutcome ? { status: nativeOutcome.status, output_summary: nativeOutcome.summary, timestamp_end: new Date(endedAt).toISOString() } : terminalOutcome(config, data, endedAt);
     if (!outcome2 && codexShell && data.hook_event_name === "PostToolUse" && data.tool_name === "Bash") {
-      const code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      let code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      for (let tries = 0; code === null && config.service && tries < 5; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        code = sessionExitCode(data.transcript_path, data.tool_use_id);
+      }
       if (code !== null) {
         provenance.source = SESSION_SOURCE;
         outcome2 = {
@@ -3176,8 +4472,8 @@ var LISTS = ["commands", "paths", "files"];
 function listed(key, value) {
   const names = key === "commands" ? ["command", "cmd"] : ["path", "file_path", "filePath", "filename", "relative_path", "target_file", "name"];
   const word = (item) => typeof item === "string" ? item : isObject(item) ? names.map((name) => item[name]).find((one) => typeof one === "string") ?? "" : "";
-  const words = (Array.isArray(value) ? value : key === "commands" ? [""] : Object.keys(value)).slice(0, 501).map(word);
-  return words.length > 500 ? [...words.slice(0, 500), ""] : words.map((one) => key !== "commands" && one.length > 1e3 ? "" : one);
+  const words2 = (Array.isArray(value) ? value : key === "commands" ? [""] : Object.keys(value)).slice(0, 501).map(word);
+  return words2.length > 500 ? [...words2.slice(0, 500), ""] : words2.map((one) => key !== "commands" && one.length > 1e3 ? "" : one);
 }
 function adapterMetadata(config) {
   return { runtime_adapter_id: config.runtimeId, adapter_version: ADAPTER_VERSION, guard_failure_mode: config.guardFailureMode };
@@ -3188,8 +4484,8 @@ function guardToolInput({ tool_name, tool_input: input = {} }) {
     return { patch: patch.split(/\r?\n/).filter((line) => /^\*\*\* (Add File|Update File|Delete File|Move to): /.test(line)).join("\n") };
   }
   if (!isObject(input)) return {};
-  const words = Array.isArray(input.command) && input.command.every((word) => typeof word === "string") ? input.command : null;
-  const sent = words ? { ...input, command: words.map((word) => /^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`).join(" ") } : input;
+  const words2 = Array.isArray(input.command) && input.command.every((word) => typeof word === "string") ? input.command : null;
+  const sent = words2 ? { ...input, command: words2.map((word) => /^[\w@%+=:,./~-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`).join(" ") } : input;
   return { ...Object.fromEntries(TOOL_INPUT_FIELDS.filter((key) => Object.hasOwn(sent, key) && (["string", "boolean"].includes(typeof sent[key]) || LISTS.includes(key) && sent[key] && typeof sent[key] === "object")).map((key) => [key, typeof sent[key] === "object" ? listed(key, sent[key]) : sent[key]])), ...pageAddress(input.url) };
 }
 var KEY_LIKE = /[\w+=]{65,}|(?:^|[^a-z\d])(?:(?:sk|pk|rk)[-_](?=[\w-]*\d)[\w-]{10,}|(?:npm|hf|gh[pousr])_[a-z\d]{16,}|(?:github_pat|nd_im)_\w{8,}|(?:glpat|xox[a-z])-[\w-]{10,})|\b(?:AKIA|ASIA)[A-Z\d]{12,}|\b(?:AIza|eyJ)[\w-]{20,}|=[^&#]{40,}/i;
@@ -3216,17 +4512,17 @@ function reviewEnded(review) {
   return `A reviewer denied this action, so it did not run.${said ? ` The reviewer wrote: "${said}"` : ""} Do not send it again unchanged.`;
 }
 var unconfirmed = (code) => deny(`${code}: Admission unconfirmed. The tool was not executed. Reconcile in Studio before retrying.`);
-async function sizeResult(error, config, dependencies = {}, data) {
+async function sizeResult(error, config, dependencies2 = {}, data) {
   const refused = deny(`${error.message} The tool was not executed.`);
   if (config.mode !== "observe") return refused;
   try {
-    const store = dependencies.store || createStateStore(config, { wait: true });
+    const store = dependencies2.store || createStateStore(config, { wait: true });
     if (config.baseUrl && config.apiKey || config.ruleRolloutCapability) {
-      const api = dependencies.api || (dependencies.apiFactory || createApiClient)(config);
-      const remote = await resolveRemotePosture(config, { store, api, now: dependencies.now?.() });
+      const api = dependencies2.api || (dependencies2.apiFactory || createApiClient)(config);
+      const remote = await resolveRemotePosture(config, { store, api, now: dependencies2.now?.() });
       if (remote.blocked || remote.posture.mode !== "observe" || remote.ruleRollout?.enabled || !rejectionFenceUnchanged(config, store, remote.rejectionFence)) return refused;
     }
-    rememberSizeGap(store, error, data, dependencies.now?.() ?? Date.now());
+    if (!config.service?.handedBack) rememberSizeGap(store, error, data, dependencies2.now?.() ?? Date.now());
     return note(`${error.message} Observe only. No decision was made and no authorization is claimed.`);
   } catch {
     return refused;
@@ -3261,7 +4557,7 @@ function applyPosture(config, posture, resolution = {}) {
 function trackPostureRejections(api, config, store, now = Date.now, expected = () => false) {
   return { request: async (...args) => {
     const response = await api.request(...args);
-    if (response.status === 409 && expected(...args)) return response;
+    if (response.status === 409 && (expected(...args) || response.body?.code === ALREADY_RECORDED || actionConflict(response.body)) || response.status === 403 && response.body?.code === BLOCKED_BY_RULE) return response;
     if ([401, 403, 409].includes(response.status)) invalidatePostureCache(config, store, now());
     return response;
   } };
@@ -3288,8 +4584,8 @@ function prepareSession(config, data, store, now) {
   const marker = `session:${sessionId}`;
   const cached = store.read(marker);
   const metadata2 = { ...config.modeEvidence, implementation: "node", ...adapterMetadata(config) };
-  const evidence = JSON.stringify(metadata2);
-  if (cached?.evidence === evidence && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && Number.isSafeInteger(cached.at) && now - cached.at >= 0 && now - cached.at < 18e5) return { sessionId };
+  const evidence2 = JSON.stringify(metadata2);
+  if (cached?.evidence === evidence2 && cached?.mode === config.mode && cached?.signature_mode === config.signatureMode && Number.isSafeInteger(cached.at) && now - cached.at >= 0 && now - cached.at < 18e5) return { sessionId };
   const body = {
     runtime_session_id: sessionId,
     agent_id: config.agentId,
@@ -3306,7 +4602,7 @@ function prepareSession(config, data, store, now) {
     metadata: metadata2
   };
   return { sessionId, body, confirm(id) {
-    if (id === sessionId) store.write(marker, { at: now, evidence, mode: config.mode, signature_mode: config.signatureMode });
+    if (id === sessionId) store.write(marker, { at: now, evidence: evidence2, mode: config.mode, signature_mode: config.signatureMode });
   } };
 }
 async function openSession(api, config, data, store, now = Date.now()) {
@@ -3319,11 +4615,11 @@ async function openSession(api, config, data, store, now = Date.now()) {
 }
 function withPreflightRecords(api, session, event) {
   let sent = false;
-  return { async request(method, path10, body, options) {
-    if (sent || path10 !== "/api/guard" || method !== "POST") return api.request(method, path10, body, options);
+  return { async request(method, path11, body, options2) {
+    if (sent || path11 !== "/api/guard" || method !== "POST") return api.request(method, path11, body, options2);
     sent = true;
     const records = session?.body ? { session: session.body, event } : { event };
-    const response = await api.request(method, path10, { ...body, hook_records: records }, options);
+    const response = await api.request(method, path11, { ...body, hook_records: records }, options2);
     const receipt = response.body?.hook_records;
     if (response.ok && receipt?.session === "stored") session?.confirm?.(receipt.runtime_session_id);
     return response;
@@ -3397,8 +4693,23 @@ function updatePending(store, context, actionId, entry = null) {
 function placeOf(data, context) {
   const file = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit)$/.test(data.tool_name) && (data.tool_input?.file_path ?? data.tool_input?.notebook_path);
   const summary = JSON.parse(context.input_summary);
-  const folder = /^mcp(?:__|:)/i.test(data.tool_name) || typeof file === "string" && path9.isAbsolute(file) ? null : data.cwd || process.cwd();
-  return sha256(canonicalJson([folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null]));
+  const folder = /^mcp(?:__|:)/i.test(data.tool_name) || typeof file === "string" && path10.isAbsolute(file) ? null : data.cwd || process.cwd();
+  const place = [folder, summary.git_push_branch ?? null, summary.git_state ?? null, summary.git_publication ?? null];
+  if (summary.package_scripts !== void 0) place.push(packageScriptIdentity(summary.package_scripts));
+  if (summary.package_root) place.push(summary.package_root);
+  return sha256(canonicalJson(place));
+}
+function validateRelease(context, response, data, config) {
+  if (!validateGitPublication(context, response)) return false;
+  if (data.tool_name !== "Bash" && !(config.host === "cursor" && data.tool_name === "Shell")) return true;
+  const { package_scripts: expected, package_root } = JSON.parse(context.input_summary);
+  if (expected === "unknown") return true;
+  const { cwd, other } = shellFolders(data, config);
+  const current = collectPackageEvidence(data.tool_input.command, cwd, other);
+  if (current.package_root !== package_root) return false;
+  let scripts = current.package_scripts;
+  if (expected?.length === 1 && Array.isArray(scripts) && scripts.length > 1) scripts = [foldScripts(scripts)];
+  return canonicalJson(packageScriptIdentity(expected)) === canonicalJson(packageScriptIdentity(scripts));
 }
 var TAKEN_MS = 2e4;
 function takeHeld(store, context, place, now) {
@@ -3480,7 +4791,7 @@ function conflictingDigest(body, expected) {
   }
   return digests.some((value) => value != null && value !== expected);
 }
-async function runHook(data, localConfig, dependencies = {}) {
+async function runHook(data, localConfig, dependencies2 = {}) {
   const event = data?.hook_event_name || "PreToolUse";
   const pre = event === "PreToolUse";
   const taken = /* @__PURE__ */ new Map();
@@ -3490,10 +4801,14 @@ async function runHook(data, localConfig, dependencies = {}) {
     if (!isObject(data)) return deny("Invalid hook input. No execution was authorized.");
     const initialContext = pre ? buildActionContext(data, localConfig) : null;
     const destination = pre && ["claude", "codex"].includes(localConfig.host) ? collectMcpDestination(data, localConfig) : void 0;
-    const store = dependencies.store || createStateStore(localConfig, { wait: true });
-    const now = dependencies.now || Date.now;
-    const apiFactory = dependencies.apiFactory || createApiClient;
-    let api = dependencies.api || apiFactory(localConfig);
+    if (localConfig.service) {
+      await destination;
+      if (localConfig.service.handedBack) return note("");
+    }
+    const store = dependencies2.store || createStateStore(localConfig, { wait: true });
+    const now = dependencies2.now || Date.now;
+    const apiFactory = dependencies2.apiFactory || createApiClient;
+    let api = dependencies2.api || apiFactory(localConfig);
     if (event === "PostToolUse" || event === "PostToolUseFailure") {
       const fence2 = captureRejectionFence(localConfig, store);
       const result4 = await recordOutcome(localConfig, data, { api: trackPostureRejections(api, localConfig, store, now), store, now });
@@ -3515,7 +4830,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       return response;
     } };
     const signs = pre && ["claude", "codex"].includes(localConfig.host) && localConfig.privateKeyBase64 && !localConfig.installCheck;
-    const kept = signs && dependencies.start !== false && !dependencies.api && !data.tool_name.startsWith("mcp__") && !JSON.parse(initialContext.input_summary).git_publication && !store.read(`operation:${initialContext.runtime_session_id}:${initialContext.tool_use_id}`) && !store.read(`action:${initialContext.tool_use_id}`);
+    const kept = signs && dependencies2.start !== false && !dependencies2.api && !data.tool_name.startsWith("mcp__") && !JSON.parse(initialContext.input_summary).git_publication && !store.read(`operation:${initialContext.runtime_session_id}:${initialContext.tool_use_id}`) && !store.read(`action:${initialContext.tool_use_id}`);
     const place = signs ? placeOf(data, initialContext) : null;
     const takeNext = () => {
       const next = takeHeld(store, initialContext, place, now());
@@ -3525,7 +4840,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     putBack = () => {
       for (const [id, entry] of taken) updatePending(store, initialContext, id, entry);
     };
-    let held = signs && dependencies.resume !== false ? takeNext() : null;
+    let held = signs && dependencies2.resume !== false ? takeNext() : null;
     const remote = await resolveRemotePosture(localConfig, { api: decisionApi, store, now: now(), kept: kept && !held });
     const fence = remote.rejectionFence;
     const fenceUnchanged = () => rejectionFenceUnchanged(localConfig, store, fence) === true;
@@ -3544,7 +4859,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     };
     let resumed = false;
     api = trackPostureRejections(
-      dependencies.api || apiFactory(config),
+      dependencies2.api || apiFactory(config),
       localConfig,
       store,
       now,
@@ -3575,7 +4890,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       tool_name: data.tool_name,
       tool_input: guardToolInput(data),
       cwd: data.cwd || process.cwd(),
-      home_dir: homedir3()
+      home_dir: homedir4()
     };
     const projectDir = projectFolder(context.cwd, config.projectRoot);
     if (projectDir) context.project_dir = projectDir;
@@ -3592,7 +4907,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     if (resumed) context.tool_use_id = held.tool_use_id;
     const call = { ...context, tool_use_id: initialContext.tool_use_id };
     if (!remote.available) {
-      rememberGap(store, "posture_unavailable", now());
+      if (!config.service?.handedBack) rememberGap(store, "posture_unavailable", now());
       return checkedNote("Not governed: remote posture is unavailable; explicit observe mode does not enforce OSuite policy.");
     }
     await flushSizeGaps(api, config, context, store, bundle ? pendingGaps : store.read(SIZE_GAPS));
@@ -3602,10 +4917,10 @@ async function runHook(data, localConfig, dependencies = {}) {
       install_check: config.installCheck === true,
       runtime_posture: postureEvidence
     });
-    if (dependencies.eventId) preflight.event_id = dependencies.eventId;
+    if (dependencies2.eventId) preflight.event_id = dependencies2.eventId;
     if (bundle) api = withPreflightRecords(api, prepared, preflight);
     else await postEvent(api, preflight);
-    if (dependencies.prepareAdmissionApi) api = dependencies.prepareAdmissionApi(api, config);
+    if (dependencies2.prepareAdmissionApi) api = dependencies2.prepareAdmissionApi(api, config);
     if (!fenceUnchanged()) return deny(accessChanged);
     const operationKey = `operation:${session}:${context.tool_use_id}`;
     const rememberOperation = signs ? (actionId) => {
@@ -3663,17 +4978,19 @@ async function runHook(data, localConfig, dependencies = {}) {
       start,
       recollectDestination: () => collectMcpDestination(data, localConfig),
       explicitServerName: config.host === "claude" && data.mcp_server?.name !== void 0,
-      ...dependencies.admission,
+      ...dependencies2.admission,
       rememberOperation,
-      beforeRelease: (response) => validateGitPublication(context, response)
+      beforeRelease: (response) => {
+        return validateRelease(context, response, data, config);
+      }
     });
     if (start && !result3.authorized) store.remove(receiptKey);
     if (resumed && result3.reason === "admission_unconfirmed" && result3.rejectedStatus === 409) {
       updatePending(store, context, held.action_id);
       taken.delete(held.action_id);
-      return runHook(data, localConfig, { ...dependencies, resume: false });
+      return runHook(data, localConfig, { ...dependencies2, resume: false });
     }
-    if (result3.restart) return runHook(data, localConfig, { ...dependencies, start: false, eventId: preflight.event_id });
+    if (result3.restart) return runHook(data, localConfig, { ...dependencies2, start: false, eventId: preflight.event_id });
     const dispatchBody = result3.hookOperationId ? { hook_action_id: result3.hookOperationId, tool_input_digest: context.tool_input_digest } : null;
     const cancelUnreleased = async () => {
       if (!dispatchBody || !fenceUnchanged()) return;
@@ -3686,7 +5003,7 @@ async function runHook(data, localConfig, dependencies = {}) {
       }, { timeoutMs: 1500 });
     };
     if (result3.degraded) {
-      rememberGap(store, result3.reason, now());
+      if (!config.service?.handedBack) rememberGap(store, result3.reason, now());
       await emitRuntimeEvent(api, config, call, "governance_unavailable", null, {
         decision: result3.decision === "allow" ? "guard_unavailable" : "guard_unavailable_blocked",
         phase: result3.phase || "guard",
@@ -3733,7 +5050,7 @@ async function runHook(data, localConfig, dependencies = {}) {
     if (result3.reason === "action_evidence_changed") await cancelUnreleased();
     if (result3.decision === "require_approval") {
       const oneServer = Boolean(result3.ruleRolloutBinding?.mcp_destination);
-      const unread = !oneServer && /^unknown:/.test(JSON.parse(context.input_summary).git_state ?? ""), oneAttempt = oneServer || unread;
+      const unread2 = !oneServer && /^unknown:/.test(JSON.parse(context.input_summary).git_state ?? ""), oneAttempt = oneServer || unread2;
       if (result3.observeOnly !== true && !oneAttempt) updatePending(store, context, result3.actionId, {
         action_id: result3.actionId,
         agent_id: config.agentId,
@@ -3745,12 +5062,12 @@ async function runHook(data, localConfig, dependencies = {}) {
       });
       taken.delete(result3.actionId);
       await emitRuntimeEvent(api, config, call, "tool_requires_approval", result3.actionId, { decision: result3.observeOnly === true ? "observe_would_require_approval" : result3.response?.decision?.decision || "require_approval" });
-      return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio. ${unread ? "OSuite could not tell which repository this command works on, so an approval counts only while the call waits. Send the step that uses the repository in a call of its own, with the folder written out in full at the start: `cd /full/path && \u2026`." : oneServer ? "For this server an approval counts only while the call waits. When a reviewer is ready, submit the call again and have it approved while it waits." : "Once a person has approved it, submit exactly the same call again."}`);
+      return result3.observeOnly === true ? checkedNote("Policy would require approval.") : deny(`Human approval is still required for action ${result3.actionId}. Do not run or automatically retry it. Review it in OSuite Studio. ${unread2 ? "OSuite could not tell which repository this command works on, so an approval counts only while the call waits. Send the step that uses the repository in a call of its own, with the folder written out in full at the start: `cd /full/path && \u2026`." : oneServer ? "For this server an approval counts only while the call waits. When a reviewer is ready, submit the call again and have it approved while it waits." : "Once a person has approved it, submit exactly the same call again."}`);
     }
     if (result3.reason === "long_command_unsupported") {
       const message = `long_command_unsupported (${result3.commandLength} UTF-16 code units). The server must be upgraded to evaluate commands longer than 2,000 characters.`;
       if (result3.observeOnly && fenceUnchanged()) {
-        rememberSizeGap(store, {
+        if (!config.service?.handedBack) rememberSizeGap(store, {
           reason: result3.reason,
           field: "command",
           size: result3.commandLength,
@@ -3775,6 +5092,9 @@ async function runHook(data, localConfig, dependencies = {}) {
       retry_same_operation: result3.retrySameOperation === true,
       retry_after_seconds: result3.retryAfterSeconds ?? null
     });
+    if (result3.reason === "action_evidence_changed" && !JSON.parse(context.input_summary).git_publication) {
+      return deny("Package scripts changed before execution (action_evidence_changed). Submit a new request for review.");
+    }
     const ended = result3.reason === "approval_closed" && reviewEnded(result3.review);
     if (ended) return result3.observeOnly === true ? checkedNote(ended) : deny(ended);
     if (result3.reason === "action_not_registered") {
@@ -3790,7 +5110,8 @@ async function runHook(data, localConfig, dependencies = {}) {
     if (failure2) return result3.observeOnly === true ? checkedNote(`${failure2}: Admission unconfirmed. No authorization is claimed.`) : unconfirmed(failure2);
     return result3.observeOnly === true ? checkedNote(result3.reason === "AGENT_IDENTITY_REVOKED" ? "This agent\u2019s identity was revoked. OSuite did not authorize the call." : "Policy would block this call.") : deny(`OSuite policy did not authorize this exact action (${result3.reason}). Do not retry automatically.`);
   } catch (error) {
-    if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies, data);
+    if (pre && error instanceof InputTooLarge) return sizeResult(error, localConfig, dependencies2, data);
+    localConfig?.service?.unread();
     return pre ? deny("Hook evidence or state is invalid. Execution is blocked; no successful admission is claimed.") : note("Runtime evidence could not be recorded. No completion or authorization is claimed.");
   } finally {
     try {
@@ -3816,40 +5137,47 @@ async function readHookInput(input = process.stdin) {
   if (!isObject(value)) throw new Error("Invalid hook input");
   return value;
 }
-async function runHookProcess(options, handle, formatError = (result3) => result3) {
-  const pre = options.event === "PreToolUse" || options.event === "preToolUse";
-  let result3;
-  function output(reply) {
-    process.exitCode = reply.exitCode;
-    for (const [to, text] of [[1, JSON.stringify(reply.stdout)], [2, reply.stderr]]) {
-      try {
-        if (text) writeSync(to, `${text}
-`);
-      } catch {
-      }
-    }
-  }
-  let deadline;
+var timedOut = (pre) => pre ? unconfirmed("hook_timeout") : note("hook_timeout: Runtime event unconfirmed.");
+var isPre = (event) => event === "PreToolUse" || event === "preToolUse";
+async function answerEvent(options2, handle, formatError, { input, started, output, mayAsk = () => true, service }) {
+  const pre = isPre(options2.event);
+  const elapsed = () => performance.now() - started;
+  let result3, deadline;
   function arm(at) {
     clearTimeout(deadline);
     deadline = setTimeout(() => {
-      if (!result3) output(formatError(pre ? unconfirmed("hook_timeout") : note("hook_timeout: Runtime event unconfirmed.")));
+      if (!result3) output(formatError(timedOut(pre)));
       process.exit(process.exitCode);
-    }, Math.max(1, at - performance.now()));
+    }, Math.max(1, at - elapsed()));
   }
   arm(WORK_DEADLINE_MS);
   function beginApprovalWait(waitMs) {
-    const start = performance.now();
+    const start = elapsed();
     const allowance = Math.min(waitMs, 57e3 - WORK_DEADLINE_MS);
     arm(WORK_DEADLINE_MS + allowance);
-    return () => arm(WORK_DEADLINE_MS + Math.min(allowance, performance.now() - start));
+    return () => arm(WORK_DEADLINE_MS + Math.min(allowance, elapsed() - start));
   }
   let config;
   try {
-    config = { ...loadRuntimeConfig(options), fetchImpl: hookFetch, beginApprovalWait, registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 };
-    const data = await readHookInput();
+    config = {
+      ...loadRuntimeConfig(options2),
+      beginApprovalWait,
+      ...service ? { service } : {},
+      fetchImpl: async (url, request) => {
+        if (!mayAsk(url, request)) throw new Error("Nobody waits for this answer");
+        try {
+          return await hookFetch(url, request);
+        } catch (error) {
+          service?.lost(error, url, request);
+          throw error;
+        }
+      },
+      registrationReadDeadlineMs: WORK_DEADLINE_MS - 3500 + started
+    };
+    const data = await readHookInput(input);
     result3 = await handle(data, config);
   } catch (error) {
+    service?.unread();
     if (pre && error instanceof InputTooLarge) {
       result3 = formatError(await sizeResult(error, config));
     } else {
@@ -3858,15 +5186,68 @@ async function runHookProcess(options, handle, formatError = (result3) => result
   }
   deadline.unref();
   output(result3);
+  return { config, deadline };
 }
-function runHookCli({ host, installDir, event = "PreToolUse", runtimeId, scope } = {}) {
-  return runHookProcess({ host, installDir, event, runtimeId, scope }, (data, config) => {
-    const allowedEvents = event === "PostToolUse" ? ["PostToolUse", "PostToolUseFailure"] : [event];
-    if (data.hook_event_name && !allowedEvents.includes(data.hook_event_name)) throw new Error("Unexpected hook event");
-    data.hook_event_name ||= event;
-    return runHook(data, config);
+var lines = (reply) => [`${JSON.stringify(reply.stdout)}
+`, reply.stderr ? `${reply.stderr}
+` : ""];
+async function runHookProcess(options2, handle, formatError = (result3) => result3) {
+  const late = Number(process.env.OSUITE_HOOK_LATE_MS);
+  delete process.env.OSUITE_HOOK_LATE_MS;
+  const agent = Number(process.env.OSUITE_AGENT_PID), parent = process.ppid, ended = agent === 1 && process.platform === "darwin";
+  const mayAsk = () => !isPre(options2.event) || process.platform === "win32" || process.ppid === parent && !ended && (!agent || agent === parent || parent !== 1 && runs(agent));
+  const { config } = await answerEvent(options2, handle, formatError, {
+    input: process.stdin,
+    started: late > 0 ? -late : 0,
+    mayAsk,
+    output(reply) {
+      process.exitCode = reply.exitCode;
+      for (const [at, text] of lines(reply).entries()) {
+        try {
+          if (text) writeSync(at + 1, text);
+        } catch {
+        }
+      }
+    }
   });
+  if (options2.scope === "user" && config?.hookService) startHookService(options2.installDir);
 }
+var ALLOWED_EVENTS = { PostToolUse: ["PostToolUse", "PostToolUseFailure"] };
+var handlerOf = (event) => (data, config) => {
+  if (data.hook_event_name && !(ALLOWED_EVENTS[event] || [event]).includes(data.hook_event_name)) throw new Error("Unexpected hook event");
+  data.hook_event_name ||= event;
+  return runHook(data, config);
+};
+function runHookCli({ host, installDir, event = "PreToolUse", runtimeId, scope } = {}) {
+  return runHookProcess({ host, installDir, event, runtimeId, scope }, handlerOf(event));
+}
+var SERVICE_IDLE_MS = 15 * 6e4;
+var SERVICE_RETRY_MS = 6e4;
+var HEADER_LIMIT = 4 * 1048576;
+function startHookService(installDir) {
+  try {
+    const script = path10.join(installDir, "hooks/osuite_service.mjs"), starting = path10.join(installDir, "service.starting");
+    if (!hookFetch.answered || !["darwin", "linux"].includes(process.platform) || !existsSync(script) || !existsSync("/usr/bin/perl") || Object.keys(process.env).some((name) => /^(PERL(5OPT|IO|_)|LD_)/.test(name)) || Buffer.byteLength(path10.join(installDir, "service.sock.4194304")) > 100) return;
+    try {
+      mkdirSync(starting, { mode: 448 });
+    } catch {
+      if (Math.abs(Date.now() - lstatSync2(starting).mtimeMs) < SERVICE_RETRY_MS) return;
+      rmdirSync(starting);
+      mkdirSync(starting, { mode: 448 });
+    }
+    const env = Object.fromEntries(["HOME", "PATH", "USER", "LOGNAME", "TMPDIR"].filter((name) => process.env[name] !== void 0).map((name) => [name, process.env[name]]));
+    spawn(process.execPath, [script], { cwd: installDir, detached: true, stdio: "ignore", env }).on("error", () => {
+    }).unref();
+  } catch {
+  }
+}
+var runs = (pid) => {
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return error.code !== "ESRCH";
+  }
+};
 
 // sdk/runtime/mcp.mjs
 import { randomUUID as randomUUID5 } from "node:crypto";
@@ -3904,11 +5285,11 @@ function result2(data, error = false) {
   return { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload, ...error ? { isError: true } : {} };
 }
 var failure = (message) => result2({ authorized: false, error: message }, true);
-function createMcpServer(localConfig, dependencies = {}) {
-  let store = dependencies.store;
+function createMcpServer(localConfig, dependencies2 = {}) {
+  let store = dependencies2.store;
   let sessionId = `sess_${randomUUID5()}`;
   const ensureStore = () => store ||= createStateStore(localConfig);
-  const baseApi = () => dependencies.api || createApiClient(localConfig);
+  const baseApi = () => dependencies2.api || createApiClient(localConfig);
   const fenceUnchanged = (active) => rejectionFenceUnchanged(localConfig, ensureStore(), active.fence) === true;
   const accessChanged2 = () => failure("Runtime access changed during this request. No execution is authorized. Do not retry automatically; reconcile in Studio.");
   const checkedResult = (active, data, error = false) => fenceUnchanged(active) ? result2({ ...active.config.modeEvidence, ...data }, error) : accessChanged2();
@@ -3918,7 +5299,7 @@ function createMcpServer(localConfig, dependencies = {}) {
     if (!remote.available || remote.blocked) return null;
     const config = applyPosture(localConfig, remote.posture, remote);
     if (config.signatureMode === "required" && !config.privateKeyBase64) return null;
-    return { config, fence, api: trackPostureRejections(dependencies.api || createApiClient(config), localConfig, store) };
+    return { config, fence, api: trackPostureRejections(dependencies2.api || createApiClient(config), localConfig, store) };
   }
   async function complete(args, state, { api, config }) {
     if (state.authorized !== true || !["completed", "failed", "cancelled"].includes(args.status)) return failure("An admitted action and an explicit terminal status are required.");
@@ -4041,7 +5422,7 @@ function createMcpServer(localConfig, dependencies = {}) {
       const eventContext = { ...context, tool_name: args.tool_name };
       await emitRuntimeEvent(api, config, eventContext, "tool_preflight", null, { tool_input_digest: context.tool_input_digest, source: "mcp_bridge" });
       if (!fenceUnchanged(active)) return accessChanged2();
-      const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: (response) => validateGitPublication(context, response) });
+      const admitted = await admitAction(context, { api, config: { ...config, approvalWaitMs: 0 }, beforeRelease: (response) => validateRelease(context, response, data, config) });
       if (admitted.identityRefused) {
         await emitRuntimeEvent(api, config, eventContext, "tool_blocked", admitted.actionId, {
           decision: admitted.observeOnly ? "observe_would_block" : "block",
@@ -4102,8 +5483,8 @@ function createMcpServer(localConfig, dependencies = {}) {
   }
   return { callTool, handleRequest };
 }
-async function runMcpCli(options = {}) {
-  const server = createMcpServer(loadRuntimeConfig(options));
+async function runMcpCli(options2 = {}) {
+  const server = createMcpServer(loadRuntimeConfig(options2));
   let buffer = Buffer.alloc(0), framing = null;
   const maximum = 1048576;
   const write = (payload) => {

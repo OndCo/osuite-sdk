@@ -448,3 +448,12 @@ describe('confirmation polling clock', () => {
     expect(client.http).toHaveBeenCalledTimes(1);
   });
 });
+
+it('shows the unused field names when a policy is saved, without passing through unrelated results', async () => {
+  const data = vi.fn();
+  const result = { resource_id: 'pol_2', ignored_fields: ['team_ticket'], raw_key: 'private' };
+  const client = { http: async () => Response.json({ id: example, state: 'done', operation: 'policy.create', result }) };
+  await waitForConfirmation(client, example, { data }, () => {});
+  expect(data).toHaveBeenCalledWith({ status: 'done', confirmation_id: example, resource_id: 'pol_2',
+    ignored_fields: ['team_ticket'] }, expect.stringContaining('team_ticket'));
+});

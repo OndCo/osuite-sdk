@@ -1,8 +1,9 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { sha256 } from '../../sdk/runtime/protocol.mjs';
+import { createApiClient, sha256 } from '../../sdk/runtime/protocol.mjs';
 import { invalidatePostureCache, POSTURE_SCHEMA, resolveRemotePosture } from '../../sdk/runtime/posture.mjs';
 
 const config = { host: 'claude', runtimeId: 'claude_code_hooks', agentId: 'agent-test', apiKey: 'test-only-key',
@@ -220,6 +221,45 @@ describe('Runnable Node hook orchestration', () => {
     expect(second.result.exitCode).toBe(2);
     expect(second.requests.filter(request => request.endpoint === '/api/guard')).toHaveLength(0);
   });
+  it('refuses a call that Studio has already without fencing the calls beside it', async () => {
+    const failAction = { ok: false, status: 409, error: 'http_error', body: { code: 'HOOK_OPERATION_ALREADY_RECORDED' } };
+    const { result, state } = await run({ failAction });
+    expect(result.exitCode).toBe(2);
+    expect(state.has('posture-rejection')).toBe(false);
+    for (const body of [{ code: 'EFFECT_UNRESOLVED', previous_action_id: 'act-1', action_id: 'act-test' }, { code: 'ALREADY_COMMITTED', previous_action_id: 'act-1', action_id: 'act-test' }]) {
+      const repeated = await run({ failAction: { ...failAction, body } });
+      expect(repeated.result.exitCode).toBe(2);
+      expect(repeated.state.has('posture-rejection')).toBe(false);
+    }
+    const stopped = await run({ failAction: { ...failAction, body: { code: 'AGENT_STOPPED' } } });
+    expect(stopped.result.exitCode).toBe(2);
+    expect(stopped.state.has('posture-rejection')).toBe(true);
+  });
+  it('reports a call that a rule blocks without fencing the calls beside it', async () => {
+    const answer = body => run({ cfg: { mode: 'observe' }, remote: posture('observe'), guard: 'block', failAction: { ok: false, status: 403, error: 'http_error', body } });
+    const blocked = await answer({ code: 'ACTION_BLOCKED_BY_RULE' });
+    expect(blocked.result.exitCode).toBe(2);
+    expect(blocked.state.has('posture-rejection')).toBe(false);
+    const refused = await answer(undefined);
+    expect(refused.result.exitCode).toBe(2);
+    expect(refused.state.has('posture-rejection')).toBe(true);
+  });
+  it('takes a 403 for a rule only when it says so about the same call', async () => {
+    const read = async (body, options = { readActionConflict: true }) => (await createApiClient({ ...config, fetchImpl: async () => new Response(JSON.stringify(body), { status: 403 }) })
+      .request('POST', '/api/actions', { action_id: 'act-test' }, options)).body;
+    const blocked = { error: 'Action blocked by policy', action_id: 'act-test', decision: { decision: 'block' } };
+    expect(await read(blocked)).toEqual({ code: 'ACTION_BLOCKED_BY_RULE' });
+    // An amount limit puts its code on the answer and on the decision.
+    expect(await read({ ...blocked, code: 'NATIVE_AMOUNT_REQUIRED', decision: { decision: 'block', code: 'NATIVE_AMOUNT_REQUIRED' } })).toEqual({ code: 'ACTION_BLOCKED_BY_RULE' });
+    for (const other of [{ ...blocked, action_id: 'act-other' }, { ...blocked, action_id: undefined }, { ...blocked, code: 'INVALID_HOOK_OPERATION' }, { ...blocked, decision: { decision: 'allow' } }, { error: 'Forbidden' }, null]) {
+      expect(await read(other)).toBeUndefined();
+    }
+    expect(await read(blocked, {})).toBeUndefined();
+  });
+  it.each([['HOOK_OPERATION_ALREADY_RECORDED', { code: 'HOOK_OPERATION_ALREADY_RECORDED' }], ['AGENT_STOPPED', undefined], ['HOOK_OPERATION_CONFLICT', undefined]])('reads from a rejection only whether it is about this call: %s', async (code, body) => {
+    const api = createApiClient({ ...config, fetchImpl: async () => new Response(JSON.stringify({ code, action_id: 'act-test' }), { status: 409 }) });
+    expect((await api.request('POST', '/api/actions', {}, { readActionConflict: true })).body).toEqual(body);
+  });
   it.each([401, 403, 409])('observe mode does not ignore HTTP %s rejection while recording a would-block action', async status => {
     const first = await run({ cfg: { mode: 'observe' }, remote: posture('observe'), guard: 'block', failAction: { ok: false, status, error: 'http_error' } });
     expect(first.result.exitCode).toBe(2);
@@ -339,4 +379,71 @@ it.each([['stdout'], ['stderr'], ['stdout', 'stderr']])('still blocks when the h
   for (const name of closed) child[name].destroy();
   child.stdin.end(JSON.stringify(event));
   expect(await new Promise(resolve => child.on('exit', resolve))).toBe(2);
+});
+
+it.each([[true, 0], [false, 1]])('counts a call without a decision once when the service hands it back: %s', async (handedBack, counted) => {
+  const large = { ...event, tool_input: { command: `echo ${'x'.repeat(70_000)}` } };
+  for (const input of [event, large]) {
+    const { result, state } = await run({ input, remote: null, cfg: { mode: 'observe', service: { handedBack, unread() {} } } });
+    expect(result.exitCode).toBe(0);
+    expect([...state.keys()].filter(key => key.startsWith('governance-gap'))).toHaveLength(counted);
+  }
+});
+
+it('binds a held call to the full script and rechecks it before release', async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'held-script-'));
+  const input = { ...event, cwd, tool_input: { command: 'npm run build' } };
+  const save = tail => writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { build: 'echo ' + 'x'.repeat(601) + tail } }));
+  const held = async input => {
+    const { state } = await run({ input, cfg: { privateKeyBase64: 'fixture' }, guard: 'require_approval', status: 'pending_approval' });
+    return state.get('pending:sess-test')[0].place;
+  };
+  try {
+    save('one');
+    const first = await held(input);
+    expect(await held(input)).toBe(first);
+    const changed = await run({ input, onRequest: ({ endpoint }) => { if (endpoint === '/api/actions') save('two'); } });
+    expect(changed.result.exitCode).toBe(2);
+    expect(changed.result.stdout.hookSpecificOutput.permissionDecisionReason).toContain('Submit a new request for review');
+    expect(await held(input)).not.toBe(first);
+    expect((await run({ input })).result.exitCode).toBe(0);
+    writeFileSync(path.join(cwd, 'package.json'), '{');
+    expect(await held(input)).toBe(sha256(JSON.stringify([cwd, null, null, null, 'unknown'])));
+    expect((await run({ input })).result.exitCode).toBe(0);
+    expect(await held({ ...event, cwd: '/repo' })).toBe('8beadf2fc875c89c9cfd13f3fe1fbff149722b5e1ee286a40ed6283fe8abc577');
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+it('compares the combined digest when script identities alone exceed the limit', async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'large-script-summary-'));
+  const names = Array.from({ length: 7 }, (_, i) => '"'.repeat(290) + i);
+  const command = names.map(name => `npm run '${name}'`).join('; ');
+  try {
+    const scripts = { build: command, ...Object.fromEntries(names.map(name => [name, 'echo ok'])) };
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts }));
+    const { result, requests } = await run({ input: { ...event, cwd, tool_input: { command: 'npm run build' } } });
+    const sent = requests.find(r => r.endpoint === '/api/actions').body;
+    const folded = JSON.parse(sent.input_summary).package_scripts;
+    expect(folded).toHaveLength(1);
+    expect(folded[0].name.startsWith('build, ')).toBe(true);
+    expect(result.exitCode).toBe(0);
+    const changed = await run({ input: { ...event, cwd, tool_input: { command: 'npm run build' } }, onRequest: ({ endpoint }) => {
+      if (endpoint === '/api/actions') writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { ...scripts, [names.at(-1)]: 'changed' } }));
+    } });
+    expect(changed.result.exitCode).toBe(2);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+it('stops a script that first appears after review', async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'new-script-'));
+  const input = { ...event, cwd, tool_input: { command: 'npm run build' } };
+  const save = scripts => writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ scripts }));
+  try {
+    save({});
+    const { result } = await run({ input, onRequest: ({ endpoint }) => {
+      if (endpoint === '/api/actions') save({ build: 'echo new' });
+    } });
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout.hookSpecificOutput.permissionDecisionReason).toContain('action_evidence_changed');
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 });

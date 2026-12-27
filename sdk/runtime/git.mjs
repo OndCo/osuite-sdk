@@ -1,9 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { canonicalJson, sha256 } from './protocol.mjs';
+
+// Told when a file or Git gave no answer although there may be one. The evidence
+// says so, and that is all in a hook. The service of a computer may lack rights
+// that the agent has, so it sets this and hands the event back.
+export const evidence = { unread() {} };
+const absent = error => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code) || evidence.unread();
+const holdsGit = folder => { try { return Boolean(statSync(path.join(folder, '.git'))); } catch (error) { absent(error); return false; } };
 
 export function collectGitPublication(command, cwd = process.cwd(), env = process.env) {
   const match = /^git push ([A-Za-z0-9][A-Za-z0-9_-]*) ([A-Za-z0-9][A-Za-z0-9_-]*)$/.exec(command);
@@ -34,7 +41,7 @@ export function collectGitPublication(command, cwd = process.cwd(), env = proces
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
     return { schema_version: 'osuite.git_publication.v1', repository: `github.com/${repository[1]}`, remote, branch,
       working_directory: realpathSync(cwd), push_url: urls[0], source_commit: commit, command };
-  } catch { return null; }
+  } catch { evidence.unread(); return null; }
 }
 
 const LEAVES_FOLDER = /(?:^|[\s;&|({'"`])(?:cd|chdir|pushd)(?:[\s<>&]|$)|\sgit\s+-C\b|^git\s+-C\b|--git-dir|--work-tree|(?:^|[\s;&|({'"`])(?:env|sudo)(?=\s)[^;|&\n]*?\s(?:-\w*[CD]|--chdir)|-execdir\b|\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CONFIG\w*)=/;
@@ -64,12 +71,12 @@ function projectRoot(folder, opened = null) {
   if (typeof folder !== 'string' || !path.isAbsolute(folder)) return null;
   // A link may lead into another project. The last parts may not exist yet.
   const real = value => {
-    try { return realpathSync(value); } catch { const above = path.dirname(value); return above === value ? value : path.join(real(above), path.basename(value)); }
+    try { return realpathSync(value); } catch (error) { absent(error); const above = path.dirname(value); return above === value ? value : path.join(real(above), path.basename(value)); }
   };
   const start = real(folder), session = typeof opened === 'string' && path.isAbsolute(opened) ? real(opened) : null;
   let root = session && !path.relative(session, start).startsWith('..') ? session : start;
   for (let at = start; ; at = path.dirname(at)) {
-    if (existsSync(path.join(at, '.git'))) { root = at; break; }
+    if (holdsGit(at)) { root = at; break; }
     if (at === path.dirname(at)) break;
   }
   return { root, start, real };
@@ -127,7 +134,7 @@ function workingFolder(command, cwd) {
   const folder = found[1].replace(/^~(?=\/|$)/, homedir).replace(/^(['"])(.*)\1$/s, '$2');
   // With CDPATH a plain name can lead somewhere else.
   if (/^[-~]/.test(folder) || (process.env.CDPATH && !/^\.{0,2}\//.test(folder))) return null;
-  const real = place => { try { return realpathSync(place); } catch { return null; } };
+  const real = place => { try { return realpathSync(place); } catch (error) { absent(error); return null; } };
   const here = real(cwd), target = path.resolve(cwd, folder), there = real(target);
   // In a folder reached through a link, `..` depends on who follows it.
   if (!there || (!path.isAbsolute(folder) && (!here || there !== real(path.resolve(here, folder))))) return null;
@@ -176,14 +183,20 @@ function renamesBranches({ settings }) {
 // address the same words are another request. A state that nobody could read
 // belongs to this one call.
 const USES_REPOSITORY = /\bgit\b[^\n;|&]*\s(?:push|merge|rebase|reset|revert|cherry-pick|clean|update-ref|branch\s+-\S*(?:[dDmMfcC]\b|delete|move|force|copy))|\b(?:gh|glab|hub)\s/;
-const THIS_RUN = randomUUID();
 // `named`: a folder that only the input of the tool names. A host may pass it
 // over, so when it leads to another repository nobody can tell.
-export function repositoryEvidence(command, cwd = process.cwd(), callId = THIS_RUN, named = cwd) {
+export function repositoryEvidence(command, cwd = process.cwd(), callId = randomUUID(), named = cwd) {
   if (!USES_REPOSITORY.test(command)) return {};
   const folder = workingFolder(command, cwd), known = folder !== null && (named === cwd || sameProject(folder, workingFolder(command, named)));
   const state = known ? readRepository(folder) : undefined;
-  if (state === null) return {};
+  if (state === null) {
+    // Git says the same about a repository that it may not read.
+    for (let at = folder; ; at = path.dirname(at)) {
+      if (holdsGit(at)) evidence.unread();
+      if (at === path.dirname(at)) return {};
+    }
+  }
+  if (!state && known) evidence.unread();
   const pushes = state && /\bgit\b[^\n;|&]*\spush\b/.test(command), branch = pushes && pushedBranch(state);
   return { ...(branch ? { git_push_branch: branch } : {}), ...(pushes && renamesBranches(state) ? { git_push_renames: true } : {}), git_state: state ? sha256(canonicalJson(state)) : `unknown:${callId}` };
 }

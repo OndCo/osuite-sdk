@@ -127,9 +127,9 @@ test('a completed operation never executes twice and never fabricates a cached n
   assert.equal(f.counts.writes, 1); assert.equal(f.counts.actionPosts, 1);
 });
 
-test('reports unsupported amount configuration and never runs it against an older Studio', async t => {
+test('reports an unknown currency and never runs the call', async t => {
   const name = params().name;
-  const f = await setup(t, { bindings: { [name]: { ...bindings[name], amount: { currency: 'EUR', unit: 'minor', path: ['amount'] } } } });
+  const f = await setup(t, { bindings: { [name]: { ...bindings[name], amount: { currency: 'XXX', unit: 'minor', path: ['amount'] } } } });
   await assert.rejects(f.tools.run('unsupported', params(), f.write), error => {
     assert.equal(error.code, 'NATIVE_AMOUNT_UNSUPPORTED');
     assert.match(error.details.configurationHint, /USD.*minor.*path/);

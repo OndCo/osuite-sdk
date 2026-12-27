@@ -129,10 +129,34 @@ describe('independently witnessed native proof', () => {
 
   it('reports each owner finding and verifies the full range with pinned keys', () => {
     const result = verify();
-    expect(result).toMatchObject({ verified: true, scope, count: 3, reasons: [], outcomes: { committed: 2, absent: 1, unknown: 0 } });
-    expect(result.records.map(({ position, outcome, verified }) => [position, outcome, verified])).toEqual([
-      [1, 'committed', true], [2, 'absent', true], [3, 'committed', true],
-    ]);
+    expect(JSON.stringify(result)).toBe(JSON.stringify({ verified: true, scope: decode(candidate).scope, reasons: [], count: 3,
+      outcomes: { committed: 2, absent: 1, unknown: 0 }, evidenceClasses: { resource_signed: 3, keyed_readback: 0 },
+      records: records.map((record, index) => ({ index, position: index + 1, action_id: decode(record.dsse_envelope).predicate.action_id,
+        outcome: index === 1 ? 'absent' : 'committed', verified: true, reasons: [], evidence_class: 'resource_signed' })) }));
+  });
+
+  it('accepts a signed refusal without an owner finding and rejects one that contradicts its own record', () => {
+    const decided_at = '2026-01-01T00:01:00.000Z';
+    const refuse = change => {
+      const altered = rewrite((p, statement) => {
+        const { proof_bundle: proof, observation } = p;
+        const { input_digest } = proof.action_envelope.native_resource;
+        const state = { status: 'blocked', timestamp_end: decided_at };
+        Object.assign(observation, state, { error_message: 'Above limit.', route_decision: 'block' });
+        Object.assign(proof, { proof_kind: 'non_execution_proof', completeness_status: 'complete', route_decision: 'block',
+          policy_snapshot: { effective_decision: 'deny', effective_rule_metadata: [{ rule_id: 'limit', rule_type: 'threshold', outcome_action: 'block' }] },
+          approvals: [], approval_receipts: [], execution: state, outcome: { ...state, non_execution: { source: 'policy', decision: 'deny',
+            action_id: p.action_id, input_digest, input_digest_kind: 'tool_input', actor_id: 'osuite_workspace_guard',
+            decided_at, reason: 'Above limit.', guard_decision_id: 'guard-1', rule_ids: ['limit'], previous_proof_digest: null } } });
+        change?.(proof.outcome.non_execution);
+        rehashStatement(p, statement);
+      });
+      return verify(altered, { checkpoint: witnessRecords(altered) });
+    };
+    const result = refuse();
+    expect(result).toMatchObject({ verified: true, outcomes: { committed: 1, absent: 1, unknown: 0, refused: 1 } });
+    expect(result.records[0]).toMatchObject({ outcome: 'refused', refusal: { source: 'policy', actor_id: 'osuite_workspace_guard', decided_at } });
+    expect(refuse(denial => { denial.input_digest = sha256('other'); }).records[0].reasons).toEqual(['INVALID_REFUSAL']);
   });
 
   it.each([
@@ -264,7 +288,7 @@ it('stores a countersigned checkpoint and verifies it from separate files', () =
     '--witness-key', file('witness.pub', spki('witness'))];
   const verified = cli(...verifyArgs, '--bundles', bundles);
   expect(verified.status).toBe(0);
-  expect(JSON.parse(verified.stdout)).toMatchObject({ verified: true, count: 3 });
+  expect(JSON.parse(verified.stdout)).toEqual(verify());
   const failed = cli(...verifyArgs, '--bundles', file('reduced.json', pack(records.slice(1))));
   expect(failed.status).toBe(1);
   expect(JSON.parse(failed.stdout).reasons).toContain('INCOMPLETE_RANGE');

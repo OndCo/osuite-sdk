@@ -81,6 +81,218 @@ export function unwrapShellArgv(tokens) {
   return argv;
 }
 
+export const PACKAGE_VALUES = set('-C --dir --cwd --prefix -w --workspace --filter -F --registry --tag --access --otp --userconfig --cache --loglevel --config --manifest-path --package -p --project --directory');
+// Keep the policy parser's value flags stable. Manager-specific options below
+// only resolve which scripts the hook should read.
+const YARN_BUILTINS = set('add config create dlx exec help init install link list pack publish remove upgrade version why info');
+const PNPM_CHANGES = set('update up upgrade dedupe prune rebuild rb link ln install-test it add remove rm uninstall un');
+const PNPM_BUILTINS = new Set([...PNPM_CHANGES, ...set('config create dlx exec help init install i list pack publish version store why info deploy')]);
+const BUN_BUILTINS = set('build test install i add remove rm update link unlink x exec create init publish pm upgrade outdated patch why audit info');
+// npm 11 @npmcli/config definitions. The server must keep its original operand boundaries.
+const NPM_SWITCHES = new Set(`
+  --all -a --allow-same-version --audit --bin-links --browser --bypass-2fa --color --commit-hooks
+  --dangerously-allow-all-scripts --description --dev --diff-ignore-all-space --diff-name-only
+  --diff-no-prefix --diff-text --dry-run --engine-strict --expect-results --force -f --foreground-scripts
+  --format-package-lock --fund --git-tag-version --global -g --global-style --if-present --ignore-scripts
+  --include-staged --include-workspace-root --include-attestations --init-private --install-links --json
+  --legacy-bundling --legacy-peer-deps --link --long -l --offline --omit-lockfile-registry-resolved --optional
+  --package-lock --package-lock-only --parseable -p --allow-scripts-pending --allow-scripts-pin
+  --prefer-dedupe --prefer-offline --prefer-online --production --progress --provenance --read-only
+  --rebuild-bundle --save -S --save-bundle -B --save-dev -D --save-exact -E --save-optional -O --save-peer
+  --save-prod -P --packages-all --shrinkwrap --sign-git-commit --sign-git-tag --strict-peer-deps
+  --strict-allow-scripts --strict-ssl --timing --unicode --update-notifier --usage -? -H -h --version -v
+  --versions --workspaces --workspaces-update --yes -y`.trim().split(/\s+/));
+const NPM_VALUES = new Set(`
+  --_auth --access --allow-directory --allow-file --allow-git --allow-remote --allow-scripts --also
+  --audit-level --auth-type --before --ca --cache --cache-max --cache-min --cafile --call -c --cert --cidr
+  --cpu --depth --diff --diff-dst-prefix --diff-src-prefix --diff-unified --editor --expect-result-count
+  --expires --fetch-retries --fetch-retry-factor --fetch-retry-maxtimeout --fetch-retry-mintimeout
+  --fetch-timeout --git --globalconfig --heading --https-proxy --include --init-author-email
+  --init-author-name --init-author-url --init-license --init-module --init-type --init-version
+  --init.author.email --init.author.name --init.author.url --init.license --init.module --init.version
+  --install-strategy --key --libc --local-address --location -L --lockfile-version --loglevel --logs-dir
+  --logs-max --name --maxsockets --message -m --min-release-age --min-release-age-exclude --node-gyp
+  --node-options --noproxy --omit --only --orgs --os --otp --package --pack-destination --packages --prefix -C
+  --preid --provenance-file --proxy --registry --replace-registry-host --save-prefix --sbom-format --sbom-type
+  --scope --scopes --packages-and-scopes-permission --orgs-permission --password --token-description
+  --script-shell --searchexclude --searchlimit --searchopts --searchstaleness --shell --tag
+  --tag-version-prefix --umask --user-agent --userconfig --viewer --which --workspace -w`.trim().split(/\s+/));
+const PACKAGE_VERBS = set('run run-script test t start stop restart');
+
+// npm 11 lib/utils/cmd-list.js. An unfamiliar word can be an abbreviation.
+const NPM_COMMANDS = set('access adduser approve-scripts audit bugs cache ci completion config dedupe deny-scripts deprecate diff dist-tag docs doctor edit exec explain explore find-dupes fund get help help-search init install install-ci-test install-scripts install-test link ll login logout ls org outdated owner pack ping pkg prefix profile prune publish query rebuild repo restart root run sbom search set shrinkwrap stage star stars start stop team test token trust undeprecate uninstall unpublish unstar update version view whoami');
+const NPM_ALIASES = set('author home issues info show find unlink remove rm r un rb list ln create u up c s se ddp v why la innit hlep dist-tags upgrade udpate ogr add-user');
+const npmVerb = new Map();
+for (const group of [
+  'update u up upgrade udpate', 'uninstall remove rm r un unlink', 'dedupe ddp', 'link ln', 'rebuild rb',
+  'run run-script rum urn', 'test t tst', 'version verison', 'exec x',
+  'install add i in ins inst insta instal isnt isnta isntal isntall',
+  'ci clean-install install-clean isntall-clean ic', 'install-test it', 'install-ci-test cit clean-install-test sit',
+]) {
+  const names = group.split(' ');
+  for (const name of names) npmVerb.set(name, names[0]);
+}
+
+const hooks = name => ['pre' + name, name, 'post' + name];
+const install = hooks('install'), prepare = hooks('prepare');
+const pack = ['prepack', 'prepare', 'postpack'];
+const publish = ['prepublishOnly', ...pack, 'publish', 'postpublish'];
+const npmInstall = [...install, 'prepublish', ...prepare];
+
+function lifecycle(manager, verb, arg) {
+  if (verb === 'install' || (verb === 'i' && manager === 'bun')) {
+    if (manager === 'pnpm') return ['pnpm:devPreinstall', ...install, ...prepare];
+    if (manager === 'bun') return [...install, ...prepare];
+    return [...install, 'prepublish', 'prepare'];
+  }
+  if (verb === 'pack') return manager === 'yarn' ? ['prepack', 'postpack'] : pack;
+  if (verb === 'publish' && manager === 'bun') return arg ? null : publish;
+  if (verb === 'publish') return manager === 'pnpm' ? ['prepublishOnly', 'prepublish', ...pack, 'publish', 'postpublish']
+    : ['prepublish', ...publish];
+  if (verb === 'version' && (arg || manager === 'yarn')) return hooks('version');
+  return null;
+}
+
+export const RUNNERS = set('run-s run-p npm-run-all npm-run-all2 concurrently cross-env start-server-and-test server-test start-test');
+const EXTRA_SWITCHES = set('--silent -s --verbose -d -dd -ddd --help --prod --no-install --no --quiet -q');
+const OTHER_SWITCHES = set('--bun --frozen-lockfile --immutable --prefer-frozen-lockfile --ignore-workspace-root-check --no-lockfile --non-interactive --pure-lockfile --flat --ignore-engines --ignore-platform --offline --fix-lockfile --lockfile-only --no-frozen-lockfile --shell-mode');
+const SENSITIVE = ['--prefix', '--workspace', '--workspaces', '--include-workspace-root', '--ignore-scripts', '--script-shell', '--call', '--global'];
+const dependencies = hooks('dependencies');
+const reifies = set('install ci update uninstall dedupe prune');
+const local = arg => /^(?:\.{1,2}(?:\/|$)|\/|file:)|\/$|\$/.test(arg);
+
+function npmLifecycle(verb, args, global, dry) {
+  const [arg, sub] = args;
+  const stage = verb === 'stage' && arg === 'publish';
+  const test = verb === 'install-test' || verb === 'install-ci-test';
+  if (test) verb = verb === 'install-test' ? 'install' : 'ci';
+  if (stage) verb = 'publish';
+  if (verb === 'explore' && sub) return { opaque: true };
+  if (verb === 'version' && arg) return { events: hooks('version') };
+  if (!reifies.has(verb) && !['audit', 'link', 'rebuild', 'pack', 'publish'].includes(verb)) return null;
+  const folders = (stage ? args.slice(1) : args).filter(local);
+  const deps = !dry && (reifies.has(verb) || (verb === 'audit' && arg === 'fix')) ? dependencies : [];
+  if (verb === 'pack' || verb === 'publish') {
+    const events = verb === 'pack' ? pack : publish;
+    if (folders.length || stage) return { events, uncertain: true, folders, explicitTarget: folders.length > 0 };
+    return arg ? null : { events };
+  }
+  if (verb === 'install' && global && arg && !folders.length && !test) return null;
+  if (verb === 'link' || verb === 'rebuild' || (verb === 'install' && (folders.length || global)) || (verb === 'ci' && arg)) {
+    return { events: [...dependencies, ...npmInstall, ...(test ? hooks('test') : [])], uncertain: true, folders };
+  }
+  if (global) return null;
+  if (verb === 'install' || verb === 'ci') {
+    return { ancestors: true, events: [...deps, ...(arg ? [] : npmInstall), ...(test ? hooks('test') : [])] };
+  }
+  return deps.length ? { ancestors: true, events: deps } : null;
+}
+
+// Stop at the child executable. Its flags belong to the next layer.
+export function packageScriptCall(manager, args, start = 0, xargs = false) {
+  const npm = manager === 'npm', npx = manager === 'npx', cli = npm || npx;
+  const pnpm = manager === 'pnpm', yarn = manager === 'yarn';
+  const builtins = pnpm ? PNPM_BUILTINS : yarn ? YARN_BUILTINS : cli ? NPM_COMMANDS : BUN_BUILTINS;
+  const operands = [];
+  let dir, verb, command, positional = false, ignore = false, global = false, prod = false, dry = false;
+  let launcher = npx || manager === 'pnpx' || manager === 'bunx', unfamiliar = false;
+  for (let i = start; i < args.length; i++) {
+    const word = args[i];
+    if (!positional && word === '--') { positional = true; continue; }
+    if (positional || !word.startsWith('-')) {
+      if (launcher) {
+        if (unfamiliar || command || /\s/.test(word)) return { opaque: true };
+        return { next: i, dir: cli ? undefined : dir };
+      }
+      if (verb) {
+        operands.push(word);
+        if (!cli && (verb === 'run' || verb === 'run-script')) {
+          if (unfamiliar) return 'unknown';
+          positional = true;
+        }
+        continue;
+      }
+      verb = npm ? npmVerb.get(word) || word : pnpm && word === 'tst' ? 'test' : word;
+      launcher = verb === 'exec' && manager !== 'bun' || verb === 'dlx' && !npm || manager === 'bun' && verb === 'x';
+      if (!npm && RUNNERS.has(word.split('@', 1)[0])) return unfamiliar ? { opaque: true } : { next: i, dir };
+      if (!cli && !launcher && !builtins.has(verb) && !['run', 'run-script', 'npm', 'pkg'].includes(verb)) {
+        if (unfamiliar) return 'unknown';
+        positional = true;
+      }
+      continue;
+    }
+    const eq = word.indexOf('=');
+    const flag = eq < 0 ? word : word.slice(0, eq);
+    // nopt can expand a single dash into a long option or several shorthands.
+    const short = npm && !flag.startsWith('--');
+    if (short && !/^-[afglpSBDEOP?Hhvyndqs]+$/.test(flag)) return 'unknown';
+    if (npm && (flag === '--dir' || flag === '--cwd')) return 'unknown';
+    if ((pnpm && flag === '--workspace-root') || /^-[wrF]/.test(flag) || ['--workspace', '--workspaces', '--ws', '--include-workspace-root', '--iwr', '--filter', '--recursive'].includes(flag)) return 'unknown';
+    const directory = ['--prefix', '--dir', '--cwd'].includes(flag) || flag.startsWith('-C');
+    if (directory && (verb === 'run' || verb === 'run-script') && (pnpm || yarn)) return 'unknown';
+    const takes = directory || (cli ? NPM_VALUES.has(flag) || (npx && flag === '-p')
+      : PACKAGE_VALUES.has(flag) || flag === '--reporter');
+    const positive = flag.startsWith('--no-') ? '--' + flag.slice(5) : flag;
+    const toggle = short || NPM_SWITCHES.has(positive) || EXTRA_SWITCHES.has(flag) || (!cli && OTHER_SWITCHES.has(flag));
+    if (cli && takes && eq < 0 && args[i + 1]?.startsWith('-')) return 'unknown';
+    if (npm && toggle && eq >= 0 && !['true', 'false'].includes(word.slice(eq + 1))) return 'unknown';
+    if (!takes && !toggle) {
+      if (cli && flag.startsWith('--') && SENSITIVE.some(key => key.startsWith(positive))) return 'unknown';
+      unfamiliar = true;
+      const next = args[i + 1];
+      if (!launcher && eq < 0 && flag.startsWith('--') && next && !next.startsWith('-') && !PACKAGE_VERBS.has(next) && !builtins.has(next)) return 'unknown';
+      continue;
+    }
+    const value = eq >= 0 ? word.slice(eq + 1) : flag.startsWith('-C') && flag.length > 2 ? flag.slice(2)
+      : takes || (cli && ['true', 'false'].includes(args[i + 1])) ? args[++i] : 'true';
+    if (directory) {
+      if (dir !== undefined || !value || /[$`*?[\]{}]|^~/.test(value)) return 'unknown';
+      dir = value;
+    }
+    if (flag === '--ignore-scripts') ignore = value !== 'false';
+    if (flag === '--no-ignore-scripts') ignore = false;
+    if (['--global', '-g'].includes(flag) || (short && flag.includes('g'))) global = value !== 'false';
+    if (['--location', '-L'].includes(flag)) global = value === 'global';
+    if (flag === '--prod' || flag === '--production') prod = value !== 'false';
+    if (flag === '--dry-run') dry = value !== 'false';
+    if (cli && (flag === '-c' || flag === '--call')) command = value;
+  }
+  if (xargs && (!verb || launcher || (['run', 'run-script'].includes(verb) && !operands.length))) return 'unknown';
+  if (launcher) return command ? unfamiliar ? 'unknown' : { command } : null;
+  if (!verb && (manager === 'yarn' || manager === 'pnpm')) verb = 'install';
+  if (!verb) return null;
+  if (verb === 'workspace' || verb === 'workspaces' || /[$`]/.test(verb)) return 'unknown';
+  const [script] = operands;
+  if ((verb === 'pkg' && ['set', 'delete'].includes(script)) || ['set-script', 'unset-script'].includes(verb)) return { changed: true };
+  if (npm && !NPM_COMMANDS.has(verb) && !NPM_ALIASES.has(verb)) return 'unknown';
+  if (pnpm && (verb.startsWith('/') || ['recursive', 'multi', 'm'].includes(verb) || (['run', 'run-script'].includes(verb) && script?.startsWith('/')))) return 'unknown';
+  if (yarn && verb === 'npm' && script === 'publish') return ignore ? null : { events: ['prepublish', 'prepack', 'postpack'], dir };
+  if (manager === 'bun' && verb === 'pm' && ['pack', 'version'].includes(script)) verb = script;
+  if (npm) {
+    const call = npmLifecycle(verb, operands, global, dry);
+    if (call) return ignore && call.events ? null : { ...call, dir };
+  } else {
+    const changes = pnpm && PNPM_CHANGES.has(verb);
+    const installing = changes || verb === 'install' || (pnpm && verb === 'i') || (yarn && verb === 'upgrade');
+    const events = lifecycle(manager, installing ? 'install' : verb, script);
+    if (verb === 'version' && ['bun', 'pnpm'].includes(manager) && dry) return null;
+    if (events) {
+      if (global || ignore) return null;
+      if (['it', 'install-test'].includes(verb)) events.push(...hooks('test'));
+      const adding = verb === 'add' && script && !operands.some(local);
+      return { events, dir, ancestors: installing && (pnpm || yarn),
+        uncertain: verb === 'upgrade' || (pnpm && installing && (prod || (!adding && (changes || !!script)))) };
+    }
+  }
+  if (!npm && builtins.has(verb)) return null;
+  let name;
+  if (verb === 'run' || verb === 'run-script') name = script;
+  else if (manager !== 'bun' && PACKAGE_VERBS.has(verb)) name = verb === 't' ? 'test' : verb;
+  else if (!npm) name = verb;
+  const forwarded = verb === 'run' || verb === 'run-script' ? operands.slice(1) : operands;
+  return name ? { name, dir, only: ignore, defaults: npm, forwarded } : null;
+}
+
 function result(type, risk, reversible, canonical) {
   return { action_type: type, risk_score: risk, reversible, systems_touched: canonical.systems_touched,
     summary: { tool_name: canonical.executable, tool_category: canonical.tool_category, canonical_action: canonical,
