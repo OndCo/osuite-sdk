@@ -48,7 +48,7 @@
       "source": "scripts/sdk-release/template/Formula/osuite.rb",
       "size": 583,
       "mode": 420,
-      "sha256": "44edc69879ec9a170f9a24a4f5235e8de307fdc8828874a7b7104b1fb96a318d"
+      "sha256": "31124976e21e786608f3389e5103f8589a05574ef0ab4c610279b845fdb1b653"
     },
     {
       "path": "LICENSE",
