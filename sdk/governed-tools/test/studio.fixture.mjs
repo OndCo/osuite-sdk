@@ -61,6 +61,7 @@ export async function studioFixture({ ownerPublicKey } = {}) {
     }
     if (url.pathname === '/api/actions' && req.method === 'POST') {
       counts.actionPosts++;
+      if (control.conflict) return send(res, 409, { action_id: body.action_id, ...control.conflict });
       let action = actions.get(body.action_id), reused = false;
       if (action?.status === 'running' && action.approved_by && !action.approval_redeemed_at) {
         action.approval_redeemed_at = new Date().toISOString(); reused = true;

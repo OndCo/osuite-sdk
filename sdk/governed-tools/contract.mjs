@@ -37,6 +37,12 @@ function unknownOutcomeMessage(phase) {
 }
 
 function recoveryGuidance(code, state, details) {
+  if (code === 'EFFECT_UNRESOLVED' || code === 'ALREADY_COMMITTED') {
+    const committed = code === 'ALREADY_COMMITTED';
+    return Object.freeze({ nextStep: committed ? 'stop' : 'review_same_operation', preserveOperationId: true,
+      message: committed ? 'An earlier payment already took effect. Do not send it again.'
+        : 'Check the earlier payment. Only if it did not take effect, retry with the same operation ID and unchanged input while the approval is valid.' });
+  }
   if (code === 'ORDER_DIFFERENT' || code === 'ORDER_UNCONFIRMED' || (code === 'CONFLICT' && details?.field === 'order')) {
     const sent = details?.phase === 'result', named = details?.fields?.length ? ` (${details.fields.join(', ')})` : '';
     if (sent) return Object.freeze({ nextStep: 'reconcile_without_resend', preserveOperationId: true,
@@ -488,10 +494,12 @@ export function matchesStoredAction(payload, record, config) {
 export function publicStatus(record, baseUrl, failureCode = null) {
   if (!record) return null;
   const order = orderCheck(record.errorCode);
+  const conflict = record.state === 'held' && !failureCode ? record.errorCode : null;
   return Object.freeze({ operationId: record.operationId, actionId: record.actionId, state: record.state,
+    ...(conflict ? { errorCode: conflict } : {}),
     resultDigest: record.resultDigest || null, reportState: record.reportState, ...(order ? { order } : {}),
     reviewUrl: `${baseUrl}/approvals?action=${encodeURIComponent(record.actionId)}`,
     replayUrl: `${baseUrl}/replay/${encodeURIComponent(record.actionId)}`,
     admissionPath: ADMISSION_PATH, coverage: COVERAGE, retryAutomatically: false,
-    resultRetained: false, recovery: recoveryGuidance(failureCode, record.state) });
+    resultRetained: false, recovery: recoveryGuidance(failureCode || conflict, record.state) });
 }

@@ -215,7 +215,7 @@ function createApiClient(config, {
             const { body: body2 } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
             if (!signal.aborted && ["mcp_binding_changed", ALREADY_RECORDED].includes(body2?.code)) return { ...failure2, body: { code: body2.code } };
             const conflict = actionConflict(body2);
-            return conflict && !signal.aborted ? { ...failure2, body: conflict } : failure2;
+            return conflict && !signal.aborted ? { ...failure2, body: conflict, actionBlocked: body2.decision === "block" } : failure2;
           }
           if (status === 403 && method === "POST" && endpoint === "/api/actions" && options2.readActionConflict === true) {
             const { body: body2 } = await readJsonBody(response, maxResponseBytes).catch(() => ({}));

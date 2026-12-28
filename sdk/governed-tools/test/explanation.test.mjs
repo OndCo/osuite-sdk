@@ -34,6 +34,48 @@ test('failed plus a matching terminal denial, an execution error and an uncertai
   assert.doesNotMatch(JSON.stringify(unknown), /internal detail/);
 });
 
+for (const [fields, message] of [
+  [{ approval_decision: null, approval_votes: [] }, 'The request expired before anyone decided.'],
+  [{ approval_decision: 'allow' }, 'The approval expired before the call ran.'],
+  [{}, 'The review expired.'],
+  [{ approval_decision: null, approval_votes: 'unreadable' }, 'The review expired.'],
+  [{ approval_decision: null, approval_votes: [{ decision: 'allow' }] }, 'The review expired.'],
+  [{ approval_decision: 'allow', approval_redeemed_at: 'used' }, 'The review expired.'],
+]) {
+  test(`expired review with ${JSON.stringify(fields)}`, async () => {
+    const expired = { ...action, status: 'expired', ...fields };
+    const result = await explainOperation({ action: expired, approval: { state: 'expired' } });
+    assert.equal(result.summary, message);
+  });
+}
+
+test('expiry of an allowed action takes precedence over its old decision, but never over uncertainty', async () => {
+  const expired = { ...action, status: 'expired', approval_decision: 'allow' };
+  const result = await explainOperation({ action: expired });
+  assert.equal(result.summary, 'The approval expired before the call ran.');
+  assert.equal(result.approval.state, 'expired');
+  assert.equal(result.business.decision, null);
+  const unknown = await explainOperation({ action: { ...expired, outcome_unknown: true } });
+  assert.match(unknown.summary, /outcome is unknown/);
+});
+
+test('a call that runs past the end of its approval is not reported as expired', async () => {
+  // waitForApproval() returns without redeeming, and the caller goes on.
+  const running = { ...action, status: 'running', approval_decision: 'allow', approval_redeemed_at: null,
+    approval_expires_at: '2020-01-01T00:00:00Z' };
+  for (const approval of [undefined, { state: 'approved' }]) {
+    const result = await explainOperation({ action: running, approval });
+    assert.equal(result.approval.state, 'approved');
+    assert.doesNotMatch(result.summary, /expired/);
+  }
+});
+
+test('a server expiry with no vote history stays neutral', async () => {
+  const client = { getApprovalStatus: async () => ({ action_id: actionId, execution: { state: 'not_started' },
+    approval: { state: 'expired' }, summary: 'The approval request expired.' }) };
+  assert.equal((await explainOperation({ client, actionId })).summary, 'The review expired.');
+});
+
 test('server explanation preserves quorum, basis and release, and cannot override conflicting evidence', async () => {
   const client = { getApprovalStatus: async id => { assert.equal(id, actionId); return server; } };
   const online = await explainOperation({ client, actionId, operationId });

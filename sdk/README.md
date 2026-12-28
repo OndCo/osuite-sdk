@@ -479,7 +479,6 @@ console.log(pcaa.checkpoints);
 ### Learning & Optimization
 - `getLearningVelocity()` -- Track agent improvement rate.
 - `getLearningCurves()` -- Measure efficiency gains per action type.
-- `getLessons({ actionType, limit })` -- Fetch consolidated lessons from scored outcomes.
 - `renderPrompt(context)` -- Fetch rendered prompt templates from OSuite.
 
 ### Learning Loop
@@ -497,13 +496,6 @@ console.log(res.learning);
 //   patterns: ['Deploys after 5pm have 3x higher failure rate'],
 //   feedback_summary: { positive: 12, negative: 2 }
 // }
-
-// Fetch consolidated lessons for an action type
-const { lessons, drift_warnings } = await osuite.getLessons({ actionType: 'deploy' });
-lessons.forEach(l => console.log(l.guidance));
-// Each lesson includes: action_type, confidence, success_rate,
-// hints (risk_cap, prefer_reversible, confidence_floor, expected_duration, expected_cost),
-// guidance, sample_size
 ```
 
 ### Scoring Profiles

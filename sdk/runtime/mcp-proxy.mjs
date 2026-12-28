@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { expiryMessage } from '../approvalStatus.mjs';
 import { actionAdmission, admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { loadRuntimeConfig } from './config.mjs';
 import { buildActionContext, hiddenPaymentCodes, summarizeToolInput, withPaymentCodes } from './context.mjs';
@@ -101,16 +102,20 @@ function decisionReason(body, config) {
   return secrets.some(secret => secret && value.includes(secret)) ? '' : ' ' + value.trim().slice(0, 240);
 }
 
+function expired(body) {
+  const action = body?.action ?? body;
+  return body?.approval?.state === 'expired' || action?.status === 'expired' || Date.parse(action?.approval_expires_at) <= Date.now();
+}
+
 function closedReason(body) {
   const action = body?.action ?? body;
-  if (body?.approval?.state === 'expired' || action?.status === 'expired'
-      || Date.parse(action?.approval_expires_at) <= Date.now()) return 'Approval expired.';
+  if (expired(body)) return expiryMessage(action, body?.approval);
   if (body?.approval?.state === 'denied' || action?.approval_decision === 'deny'
       || ['denied', 'cancelled', 'blocked'].includes(action?.status)) return 'Approval denied or closed.';
   if (body?.decision === 'block' || body?.decision?.decision === 'block') return 'Blocked by OSuite policy.';
 }
 
-async function waitForReview(api, context, held, config, request, resume) {
+async function waitForReview(api, context, held, config, request, resume, forget) {
   const { wait } = config;
   const { params } = request.message;
   const token = params._meta?.progressToken;
@@ -134,7 +139,10 @@ async function waitForReview(api, context, held, config, request, resume) {
       if (response.error === 'timeout' && wait && performance.now() >= end) break;
       if (!response.ok || !matchesEcho(body, context) || !matchesAction(body, context, held)) return UNCONFIRMED;
       const reason = closedReason(body);
-      if (reason) return reason + decisionReason(body, config);
+      if (reason) {
+        forget(body);
+        return reason + decisionReason(body, config);
+      }
       if (action.status === 'pending_approval') continue;
       if (action.status !== 'running' || action.timestamp_end != null || action.approval_redeemed_at != null) return UNKNOWN;
       return action.approved_by || action.approved_at ? null : UNCONFIRMED;
@@ -197,6 +205,8 @@ function governance(config, target, identity) {
       const stale = prior?.sent && prior.receipt.tool_use_id;
       const live = current => current?.sent && current.receipt.tool_use_id === stale ? null : current;
       if (stale) prior = null;
+      const reviewed = prior?.reviewed;
+      if (reviewed) prior = null;
       if (prior && (!prior.held || prior.receipt?.tool_input_digest !== digest || prior.receipt.tool_name !== params.name)) return UNCONFIRMED;
       const receipt = prior?.receipt || { runtime_session_id: session, tool_name: params.name,
         tool_input_digest: digest, tool_use_id: 'tool_' + randomUUID() };
@@ -207,6 +217,12 @@ function governance(config, target, identity) {
       signal.throwIfAborted();
       await event('tool_preflight', null, { tool_input_digest: digest, source: 'mcp_proxy' });
       let held = prior?.held;
+      // With an expired review still in the store, the same arguments would get
+      // the old answer for good. The next call opens a new one, and doesn't run
+      // without OSuite, whatever OSUITE_GUARD_FAILURE_MODE says.
+      const forget = body => {
+        if (held && expired(body)) store.update(key, saved => (saved?.held?.actionId === held.actionId ? { reviewed: true } : saved ?? null));
+      };
       // Persist before writing to either transport. A crash or uncertain reply leaves
       // the marker in place. Only a correlated terminal response clears it.
       function claim(actionId) {
@@ -230,13 +246,14 @@ function governance(config, target, identity) {
       } };
       for (;;) {
         if (held) {
-          const message = await waitForReview(api, context, held, config, request, !!prior);
+          const message = await waitForReview(api, context, held, config, request, !!prior, forget);
           if (message) return message;
         }
         signal.throwIfAborted();
         const result = await admitAction(context, { api: decisionApi, config });
         const { actionId, response, decision } = result;
         if (!held && result.degraded && decision === 'allow') {
+          if (reviewed) return UNCONFIRMED;
           claim(null);
           void event('governance_unavailable', null, { decision: 'guard_unavailable' });
           return null;
@@ -244,6 +261,7 @@ function governance(config, target, identity) {
         const reason = closedReason(response);
         if (reason || (!result.authorized && decision !== 'require_approval')) {
           void event('tool_blocked', actionId, { reason: result.reason });
+          forget(response);
           if (reason) return reason + decisionReason(response, config);
           return result.rejectedStatus === 403 ? 'Blocked by OSuite policy.' : UNCONFIRMED;
         }

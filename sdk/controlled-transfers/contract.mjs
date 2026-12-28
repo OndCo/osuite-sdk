@@ -1,5 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { types } from 'node:util';
+import { isLowOrderKey } from '../governed-tools/dsse.mjs';
 import { canonicalJson, sha256, validatedBaseUrl } from '../runtime/protocol.mjs';
 
 export const CONTROLLED_TRANSFER_PROFILE = 'matoi.controlled-transfer.v1';
@@ -75,7 +76,7 @@ export function issuerIdentity(pem, code = 'INVALID_CONFIGURATION') {
     const encoded = match[1].replace(/\n/g, ''), der = Buffer.from(encoded, 'base64');
     if (der.toString('base64') !== encoded) throw new Error();
     const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
-    if (key.asymmetricKeyType !== 'ed25519' || !key.export({ type: 'spki', format: 'der' }).equals(der)) throw new Error();
+    if (key.asymmetricKeyType !== 'ed25519' || !key.export({ type: 'spki', format: 'der' }).equals(der) || isLowOrderKey(der)) throw new Error();
     return Object.freeze({ key, fingerprint: sha256(key.export({ type: 'spki', format: 'der' })) });
   } catch { fail(code); }
 }

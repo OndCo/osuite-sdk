@@ -66,6 +66,78 @@ test('a held call confirms the same Studio record after redeeming approval', asy
   assert.equal(f.counts.writes, 1);
 });
 
+const conflict = { code: 'EFFECT_UNRESOLVED', decision: 'block', previous_action_id: 'act_earlier' };
+
+test('a blocked redemption preserves the original approval across restart and runs once after reconciliation', async t => {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  await assert.rejects(f.tools.run('payment', params(), f.write), { code: 'AWAITING_APPROVAL' });
+  f.approve();
+  const [action] = f.actions.values();
+  f.control.conflict = conflict;
+  await assert.rejects(f.tools.run('payment', params(), f.write), error => {
+    assert.equal(error.code, conflict.code);
+    assert.equal(error.details.previous_action_id, conflict.previous_action_id);
+    assert.equal(error.status.state, 'held');
+    assert.equal(error.retryAutomatically, false);
+    return true;
+  });
+  f.tools.close();
+  const tools = f.open();
+  const held = await tools.status('payment');
+  assert.equal(held.state, 'held');
+  assert.equal(held.actionId, action.action_id);
+  assert.equal(held.errorCode, conflict.code);
+  assert.equal(held.recovery.nextStep, 'review_same_operation');
+  assert.equal(action.approval_redeemed_at, null);
+  assert.equal(f.counts.actionPosts, 2);
+  assert.equal(f.counts.writes, 0);
+  f.control.conflict = null;
+  await tools.run('payment', params(), f.write);
+  assert.ok(action.approval_redeemed_at);
+  assert.equal((await tools.status('payment')).errorCode, undefined);
+  await assert.rejects(tools.run('payment', params(), f.write), { code: 'ALREADY_COMPLETED' });
+  assert.equal(f.counts.reviews, 1);
+  assert.equal(f.counts.creates, 1);
+  assert.equal(f.counts.writes, 1);
+});
+
+test('a confirmed earlier payment stops redemption without consuming approval', async t => {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  await assert.rejects(f.tools.run('payment', params(), f.write), { code: 'AWAITING_APPROVAL' });
+  f.approve();
+  f.control.conflict = { ...conflict, code: 'ALREADY_COMMITTED' };
+  await assert.rejects(f.tools.run('payment', params(), f.write), { code: 'ALREADY_COMMITTED' });
+  const held = await f.tools.status('payment');
+  assert.equal(held.state, 'held');
+  assert.equal(held.recovery.nextStep, 'stop');
+  assert.equal(f.counts.writes, 0);
+});
+
+test('only an exact conflict during redemption can restore a hold', async t => {
+  const f = await setup(t);
+  f.control.conflict = conflict;
+  await assert.rejects(f.tools.run('first', params(), f.write), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal((await f.tools.status('first')).state, 'uncertain_request');
+  f.control.decision = 'hold';
+  for (const fields of [{ code: 'OTHER' }, { decision: undefined }, { decision: 'allow' },
+    { action_id: 'act_other' }, { action_id: undefined }, { previous_action_id: undefined },
+    { previous_action_id: 123 }, { previous_action_id: '../bad' }, { padding: 'x'.repeat(4096) }, 'self']) {
+    f.control.conflict = null;
+    const id = 'payment-' + f.counts.actionPosts;
+    const run = () => f.tools.run(id, params(), f.write);
+    await assert.rejects(run(), { code: 'AWAITING_APPROVAL' });
+    f.approve();
+    f.control.conflict = { ...conflict, ...(fields === 'self' ? { previous_action_id: (await f.tools.status(id)).actionId } : fields) };
+    await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+    assert.equal((await f.tools.status(id)).state, 'uncertain_redemption');
+    f.control.conflict = null;
+    await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+  }
+  assert.equal(f.counts.writes, 0);
+});
+
 test('an unconfirmed action registration keeps the resource callback blocked', async t => {
   const f = await setup(t);
   f.control.sendReceipt = res => res.writeHead(201).end('{}');

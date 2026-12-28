@@ -1,3 +1,11 @@
+# SDK 3.3.0
+
+- When an earlier payment blocks an approved tool call, the SDK reports `EFFECT_UNRESOLVED` or `ALREADY_COMMITTED` and identifies the earlier action. If you confirm the earlier payment did not go through, you can retry with the same operation ID and input while the original approval is valid.
+- The MCP proxy and SDK now distinguish a request that expired before anyone decided from an approval that expired before the call ran. If the record is unclear, they simply say the review expired.
+- After a review expired, the MCP proxy kept answering the same call with the old result. The next call now opens a new review.
+- Offline verification now rejects low-order Ed25519 public keys that would let anyone forge a signature.
+- Use `osuite policies create --policy-type allowed_values` to propose a payee list or `osuite policies create --policy-type business_hours` to set business hours. Supply `--name` and `--rules`, then confirm the proposal in Studio.
+
 # SDK 3.2.0
 
 - **Check ranges that include refusals.** `osuite checkpoint verify` now reports `refused` when Studio's signed evidence shows that an approver, a rule, a callback or a revocation stopped a call before dispatch. These calls need no receipt from the target system.

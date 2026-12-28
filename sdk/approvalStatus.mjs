@@ -18,13 +18,32 @@ function summaryObject(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-function describeResult(result) {
+export function expiryMessage(action, review, released) {
+  const neutral = 'The review expired.';
+  if (released || action.approval_redeemed_at != null || action.released || ['completed', 'failed'].includes(action.status)
+      || review?.state === 'denied' || action.approval_decision === 'deny') return neutral;
+  if (action.approval_decision === 'allow' || (review?.state === 'approved' && action.approval_decision == null)) {
+    return 'The approval expired before the call ran.';
+  }
+  // A partial vote is neither a grant nor evidence that nobody decided.
+  const votes = summaryObject(action.approval_votes);
+  if (action.approval_decision != null || action.approved_at || action.approved_by || review?.decided_at || review?.decided_by
+      || review?.approvals_granted || review?.approvers?.length || review?.received || review?.programmatic_votes
+      || action.approval_receipts?.length || action.proof_bundle?.approval_receipts?.length
+      || (action.approval_votes != null && (!Array.isArray(votes) || votes.length))) return neutral;
+  return action.approval_decision === null || Array.isArray(votes) || review?.approvals_granted === 0
+    || (review?.received === 0 && review.programmatic_votes === 0)
+    ? 'The request expired before anyone decided.' : neutral;
+}
+
+function describeResult(result, action, review) {
   const { uncertainty, execution, approval, business } = result;
   if (uncertainty.includes('OPERATION_ID_MISMATCH')) return 'The operation identifiers disagree. Reconcile the original action.';
   if (uncertainty.includes('OUTCOME_UNKNOWN')) return 'The execution outcome is unknown. Check the resource before taking further action.';
   if (uncertainty.includes('APPROVAL_OPEN')) return 'Approval is still open. Wait for the existing review.';
   if (business.decision === 'deny') return 'The action was denied before release.';
-  if (approval.state === 'expired' || approval.state === 'cancelled') return `The review was ${approval.state}.`;
+  if (approval.state === 'expired') return expiryMessage(action, review, execution.released);
+  if (approval.state === 'cancelled') return 'The review was cancelled.';
   if (execution.state === 'failed') return 'Execution failed. No reviewer denial was confirmed.';
   if (approval.state === 'approved' && !execution.released) return 'Approved. Release has not been confirmed.';
   return `Execution is ${execution.state.replaceAll('_', ' ')}.`;
@@ -48,11 +67,12 @@ function checkIdentity({ actionId, operationId, status, action: payload, server 
 }
 
 function localReview(action, review, lifecycle) {
+  if (lifecycle === 'expired') return 'expired';
   if (review.state) return review.state;
   if (action.approval_decision === 'deny') return 'denied';
   if (action.approval_decision === 'allow') return 'approved';
   if (lifecycle === 'pending_approval' || lifecycle === 'held') return 'pending';
-  if (['expired', 'cancelled', 'denied'].includes(lifecycle)) return lifecycle;
+  if (['cancelled', 'denied'].includes(lifecycle)) return lifecycle;
   return 'not_required';
 }
 
@@ -114,7 +134,8 @@ export function approvalExplanation(input) {
     basis: server?.basis ?? (review.state || action.approval_decision ? [{ kind: 'approval', ref: review.id ?? actionId }] : []),
     uncertainty: [...uncertainty],
   };
-  result.summary = uncertainty.size || !server?.summary ? describeResult(result) : server.summary;
+  result.summary = uncertainty.size || !server?.summary || approvalState === 'expired'
+    ? describeResult(result, action, server?.approval ?? review) : server.summary;
   return result;
 }
 

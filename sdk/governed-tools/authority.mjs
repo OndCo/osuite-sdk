@@ -158,6 +158,7 @@ export function createStudioAuthority(config, journalPath) {
           const window = registering ? actionWindow : guardRequest ? { timeoutMs: guardTimeoutMs, signal } : options;
           const response = await api.request(method, endpoint, body, {
             ...window, readForbiddenBody: registering || guardRequest,
+            readActionConflict: registering && phase === 'redeeming',
           });
           if (guardRequest) {
             if (aborted()) reject('ABORTED');
@@ -182,6 +183,15 @@ export function createStudioAuthority(config, journalPath) {
             actionWindow = registrationWindow(response.body);
           }
           if (registering) {
+            // Studio blocks this redemption before it spends the original grant.
+            if (phase === 'redeeming' && response.status === 409 && response.actionBlocked
+                && response.body.action_id === record.actionId && response.body.previous_action_id !== record.actionId) {
+              const { code, previous_action_id } = response.body;
+              if (settle('held', { errorCode: code })) {
+                claimed = false;
+                reject(code, null, { ...failureDetails('action_registration', response), cause: code, previous_action_id });
+              }
+            }
             if (record.document && response.status === 403 && response.body?.code === 'DOCUMENT_CLAIMED') {
               if (settle('denied')) reject('DOCUMENT_CLAIMED');
             }
@@ -249,7 +259,7 @@ export function createStudioAuthority(config, journalPath) {
         reject(issue?.code || 'POLICY_DENIED', null, { phase: 'guard', reason: result.response?.reason });
       }
       if (result.decision === 'require_approval' && result.response?.action?.status === 'pending_approval') {
-        if (!settle('held', { fingerprint: cavaFingerprint(result.response) })) reject('OUTCOME_UNKNOWN');
+        if (!settle('held', { fingerprint: cavaFingerprint(result.response), errorCode: null })) reject('OUTCOME_UNKNOWN');
         return null;
       }
       if (claimed) settle(phase === 'redeeming' ? 'uncertain_redemption' : 'uncertain_request');

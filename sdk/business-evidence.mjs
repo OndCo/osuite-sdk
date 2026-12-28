@@ -1,5 +1,6 @@
 import { createPublicKey, verify } from 'node:crypto';
 import { types } from 'node:util';
+import { isLowOrderKey } from './governed-tools/dsse.mjs';
 
 const PROFILE = 'osuite.refund_evidence.v1';
 const DOMAIN = 'osuite.refund_evidence.signature.v1';
@@ -62,7 +63,7 @@ function pin(text) {
     try {
       const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' });
       const spki = key.export({ format: 'der', type: 'spki' });
-      if (key.asymmetricKeyType === 'ed25519' && spki.equals(bytes)) return { key, spki };
+      if (key.asymmetricKeyType === 'ed25519' && spki.equals(bytes) && !isLowOrderKey(bytes)) return { key, spki };
     } catch {
       // Incorrect SPKI or unsupported algorithm: never fall back to an envelope key.
     }

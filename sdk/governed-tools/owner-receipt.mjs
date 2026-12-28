@@ -1,6 +1,7 @@
 import { targetConnectors } from './target-verification.mjs';
 import { createPublicKey, verify } from 'node:crypto';
 import { canonicalJson, isObject, safeId, sha256 } from '../runtime/protocol.mjs';
+import { isLowOrderKey } from './dsse.mjs';
 
 export const OWNER_RECEIPT_SCHEMA = 'osuite.native_owner_receipt.v1';
 export const OWNER_CLOSURE_RECEIPT_SCHEMA = 'osuite.native_owner_receipt.v2';
@@ -50,7 +51,7 @@ export function ownerReceiptKey(value) {
   if (!spki) return null;
   try {
     const key = createPublicKey({ key: spki, format: 'der', type: 'spki' });
-    return key.asymmetricKeyType === 'ed25519' ? { key, id: sha256(spki) } : null;
+    return key.asymmetricKeyType === 'ed25519' && !isLowOrderKey(spki) ? { key, id: sha256(spki) } : null;
   } catch { return null; }
 }
 

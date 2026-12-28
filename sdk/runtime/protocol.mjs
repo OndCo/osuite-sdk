@@ -211,7 +211,7 @@ export function createApiClient(config, { fetchImpl = config.fetchImpl ?? global
             const { body } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
             if (!signal.aborted && ['mcp_binding_changed', ALREADY_RECORDED].includes(body?.code)) return { ...failure, body: { code: body.code } };
             const conflict = actionConflict(body);
-            return conflict && !signal.aborted ? { ...failure, body: conflict } : failure;
+            return conflict && !signal.aborted ? { ...failure, body: conflict, actionBlocked: body.decision === 'block' } : failure;
           }
           if (status === 403 && method === 'POST' && endpoint === '/api/actions' && options.readActionConflict === true) {
             const { body } = await readJsonBody(response, maxResponseBytes).catch(() => ({}));

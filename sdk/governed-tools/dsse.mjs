@@ -5,6 +5,23 @@ export function exactFields(value, fields) {
   return isObject(value) && Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
 }
 
+// Anyone can sign for these Ed25519 keys without a private key, and some Node versions accept such signatures.
+const lowOrder = new Set([
+  '0000000000000000000000000000000000000000000000000000000000000000',
+  '0100000000000000000000000000000000000000000000000000000000000000',
+  '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05',
+  'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a',
+  'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+  'eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f',
+]);
+
+export function isLowOrderKey(key) {
+  const point = Buffer.from((Buffer.isBuffer(key) ? key : key.export({ format: 'der', type: 'spki' })).subarray(-32));
+  point[31] &= 0x7f; // The top bit is the sign of x.
+  return lowOrder.has(point.toString('hex'));
+}
+
 export function keyPin(key) {
   const publicKey = key.type === 'public' ? key : createPublicKey(key);
   return { key, id: sha256(publicKey.export({ format: 'der', type: 'spki' })) };
@@ -18,7 +35,7 @@ export function publicKeyPin(value, algorithm) {
     const key = pem.startsWith('-----BEGIN PUBLIC KEY-----')
       ? createPublicKey(pem)
       : der.toString('base64') === pem && createPublicKey({ key: der, format: 'der', type: 'spki' });
-    return key?.asymmetricKeyType === algorithm ? keyPin(key) : null;
+    return key?.asymmetricKeyType === algorithm && !isLowOrderKey(key) ? keyPin(key) : null;
   } catch { return null; }
 }
 

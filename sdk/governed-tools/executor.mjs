@@ -467,7 +467,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         args.push(Object.freeze({ action_id: admitted.confirmedActionId }));
       }
       const { target, customTarget } = bindings[invocation.params.name].ownerReceipt || {};
-      let dispatchPatch = target ? { errorCode: targetCode(target, Date.now(), 'pending', invocation.marker.document) } : {};
+      let dispatchPatch = { errorCode: target ? targetCode(target, Date.now(), 'pending', invocation.marker.document) : null };
       if (recovery) {
         try { dispatchPatch = await recovery.beforeDispatch(local(operationId), admitted); }
         catch (error) {

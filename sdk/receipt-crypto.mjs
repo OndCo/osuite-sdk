@@ -1,5 +1,5 @@
 import { createPublicKey, sign, verify } from 'node:crypto';
-import { exactFields, pae } from './governed-tools/dsse.mjs';
+import { exactFields, isLowOrderKey, pae } from './governed-tools/dsse.mjs';
 import { canonicalJson, isObject, sha256 } from './runtime/protocol.mjs';
 
 export const HYBRID_PROFILE = 'hybrid-v1';
@@ -48,7 +48,7 @@ export function pinnedReceiptSpki(value, keyid, { publicBytes }) {
 
 export function importReceiptPublicKey(der, { type }) {
   const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
-  return key.asymmetricKeyType === type && key.export({ format: 'der', type: 'spki' }).equals(der) ? key : null;
+  return key.asymmetricKeyType === type && key.export({ format: 'der', type: 'spki' }).equals(der) && !isLowOrderKey(der) ? key : null;
 }
 
 export function signReceiptPayload(payloadType, data, keys) {

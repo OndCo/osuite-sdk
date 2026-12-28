@@ -1,6 +1,7 @@
 import { createPublicKey, verify } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
+import { isLowOrderKey } from '../governed-tools/dsse.mjs';
 import { sha256 } from '../runtime/protocol.mjs';
 import { maxBytes } from './camt.mjs';
 import { csvRows, limits } from './refundInput.mjs';
@@ -222,6 +223,7 @@ export function trustedKeys(keys) {
         raw = der.subarray(-32).toString('hex');
       }
     }
+    if (isLowOrderKey(Buffer.from(raw, 'hex'))) invalid(key, 1, 'Supply an Ed25519 public key in hex or PEM.');
     trusted.set(raw.toLowerCase(), publicKey(raw));
   }
   return { trusted, files, fingerprints: [...trusted.keys()].map(k => sha256(Buffer.from(k, 'hex'))) };
@@ -258,7 +260,7 @@ export function verifier(file, trusted) {
     const issuer = trusted.get(key);
     // An unknown key can only distinguish a bad signature from an untrusted signer.
     const signed = key && typeof signature === 'string' && /^[a-f0-9]{128}$/i.test(signature) &&
-      verify(null, payload, issuer ?? publicKey(key), Buffer.from(signature, 'hex'));
+      !isLowOrderKey(Buffer.from(key, 'hex')) && verify(null, payload, issuer ?? publicKey(key), Buffer.from(signature, 'hex'));
     if (!signed || r.payload_hash !== hash) findings.push('signature_invalid');
     else if (!issuer) findings.push('key_not_trusted');
     return findings;

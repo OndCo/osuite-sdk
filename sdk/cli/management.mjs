@@ -26,9 +26,9 @@ function fieldsOnly(data, fields) {
 
 // POST requires JSON text. PATCH accepts the same representation. Preserve
 // already encoded fields, including numeric literals in the original rules.
-function policyJson(value, valid, message) {
+function policyJson(value, valid, message, limit = 4000) {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
-  if (!text || text.length > 4000 || !valid(parseJson(text))) throw usage(message);
+  if (!text || text.length > limit || !valid(parseJson(text))) throw usage(message);
   return text;
 }
 
@@ -66,7 +66,9 @@ function policyBody(args, userId) {
     throw usage('Use 0 or 1 for --active.');
   }
   if (data.rules !== undefined) {
-    data.rules = policyJson(data.rules, isObject, 'Use a JSON object of at most 4000 characters for --rules.');
+    // An edit can omit its type. The API checks the stored rule in that case.
+    const limit = data.policy_type === 'allowed_values' || (edit && !data.policy_type) ? 40000 : 4000;
+    data.rules = policyJson(data.rules, isObject, `Use a JSON object of at most ${limit} characters for --rules.`, limit);
   }
   if (data.agent_ids != null) {
     const validIds = ids => Array.isArray(ids) && ids.every(name => typeof name === 'string' && name.trim() && name.length <= 128);

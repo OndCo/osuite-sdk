@@ -841,6 +841,8 @@ creates a different scope: never use that as a recovery shortcut.
 | State / error | Required application behavior |
 | --- | --- |
 | `AWAITING_APPROVAL` | Show the existing review; resume the same ID and exact input. |
+| `EFFECT_UNRESOLVED` | Check the earlier payment identified by `error.details.previous_action_id`. Only after confirming it had no effect, retry with the same operation ID and exact input while the original approval is valid. |
+| `ALREADY_COMMITTED` | The earlier payment identified by `error.details.previous_action_id` already took effect. Do not send it again. |
 | `ALREADY_COMPLETED` | Do not execute again. Load business output from your own store. |
 | `OPERATION_BUSY` | Another caller owns the transition; read status, do not invent an ID. |
 | `OUTCOME_UNKNOWN` | Studio admission or the resource outcome is unconfirmed. Preserve the original ID and journal. Retry only `tools.status(operationId)`. Compare the Studio action with the resource's own record or receipt. Keep missing evidence unresolved and never resend the write under the same or a new ID. |
@@ -858,10 +860,15 @@ retry instruction. `retryAutomatically` remains false on errors. After an
 unknown dispatch, `reconcile_without_resend` means inspect the resource, not
 call the wrapper with a new ID.
 
+When Studio returns either payment conflict for this exact redemption, the
+tool never runs and the approval remains unused. `tools.status(operationId)`
+shows `held` and the conflict in `errorCode` while the review remains valid.
+An incomplete or mismatched refusal still gives `OUTCOME_UNKNOWN`.
+
 Restart can resume a held review. It cannot infer that a request was not sent
 from a timeout, missing response, crashed process, or lost completion report.
 Only an exact server record that is still pending can repair an uncertain
-initial creation into a held state. Redemption/dispatch fences are not reset.
+initial creation into a held state. An uncertain redemption or dispatch stays blocked.
 A successful GET showing approval is not a grant to send: a fresh signed POST
 must validate and redeem the original request.
 

@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { exactFields, keyPin, openDsse, pae, signDsse } from '../governed-tools/dsse.mjs';
+import { exactFields, keyPin, openDsse, pae, publicKeyPin, signDsse } from '../governed-tools/dsse.mjs';
+import { ownerReceiptKey } from '../governed-tools/owner-receipt.mjs';
 import { NATIVE_PROOF_TYPE } from '../native-proof.mjs';
-import { hybridPublicTrust, hybridSigner, supportsHybridReceipts } from '../receipt-crypto.mjs';
+import { hybridPublicTrust, hybridSigner, importReceiptPublicKey, receiptAlgorithms, supportsHybridReceipts } from '../receipt-crypto.mjs';
 import { BASIC_RECEIPT_SCHEMA, signBasicReceipt, verifyReceipt } from '../receipt.mjs';
 import { canonicalJson, sha256 } from '../runtime/protocol.mjs';
 
@@ -44,6 +45,23 @@ test('legacy native receipt authenticates the original DSSE statement with a pin
   assert.equal(verifyReceipt(json(record), { keys, requireHybrid: true }).code, 'HYBRID_REQUIRED');
   record.dsse_envelope.signatures.push(record.dsse_envelope.signatures[0]);
   assert.equal(verifyReceipt(json(record), { keys }).verified, false);
+});
+
+test('a public key anyone can sign for is refused as a trusted key', () => {
+  const spki = point => Buffer.concat([receiptAlgorithms[0].spkiPrefix, point]);
+  const accepted = der => [publicKeyPin(der.toString('base64'), 'ed25519'), importReceiptPublicKey(der, receiptAlgorithms[0]),
+    ownerReceiptKey(der.toString('base64'))].filter(Boolean).length;
+  for (const y of ['00'.repeat(32), `01${'00'.repeat(31)}`, `ec${'ff'.repeat(30)}7f`, `ed${'ff'.repeat(30)}7f`, `ee${'ff'.repeat(30)}7f`,
+    '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05',
+    'c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a']) {
+    const point = Buffer.from(y, 'hex');
+    assert.equal(accepted(spki(point)), 0, y);
+    point[31] |= 0x80;
+    assert.equal(accepted(spki(point)), 0, `${y} with the sign bit set`);
+  }
+  for (let i = 0; i < 20; i++) {
+    assert.equal(accepted(generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' })), 3);
+  }
 });
 
 test('older runtimes report hybrid verification as unavailable', { skip: hybridAvailable }, () => {
