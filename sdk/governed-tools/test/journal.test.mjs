@@ -38,6 +38,7 @@ const states = [
 const transitions = {
   requesting: ['held', 'denied', 'expired', 'uncertain_request', 'dispatching'],
   redeeming: ['held', 'denied', 'expired', 'cancelled', 'uncertain_redemption', 'dispatching'],
+  uncertain_redemption: ['denied', 'expired', 'cancelled'],
   dispatching: ['completed', 'uncertain'],
 };
 
@@ -417,7 +418,7 @@ journalTest('held releases the request owner, while late responses cannot settle
   assert.equal(journal.get(scope, record.operationId).fingerprint, fingerprint);
 });
 
-journalTest('recovery changes only requesting or uncertain_request into held and fences stale replies', t => {
+journalTest('recovery without a redemption snapshot changes only requesting or uncertain_request into held and fences stale replies', t => {
   const f = storage(t);
   const journal = f.open();
   for (const state of states) {
@@ -1167,4 +1168,22 @@ journalTest('concurrent reopen-only recoveries persist only the winning fingerpr
   assert.equal(journal.settle(scope, record.operationId, 'owner-1', 'requesting', 'dispatching'), false);
   const events = f.raw().prepare("SELECT fingerprint FROM evidence WHERE kind='recover_held'").all();
   assert.deepEqual(events.map(event => event.fingerprint), [fingerprint]);
+});
+
+journalTest('a Studio read for one redemption cannot release another owner or a dispatch', t => {
+  const journal = storage(t).open();
+  enter(journal, 'requesting');
+  const { operationId } = record;
+  assert.ok(journal.settle(scope, operationId, 'owner-1', 'requesting', 'held', { fingerprint: 'original' }));
+  assert.ok(journal.claim(scope, operationId, ['held'], 'redeeming', 'first'));
+  assert.ok(journal.settle(scope, operationId, 'first', 'redeeming', 'uncertain_redemption'));
+  const snapshot = journal.get(scope, operationId);
+  const resume = expected => journal.recoverHeld(scope, operationId, 'original', expected);
+  assert.ok(resume(snapshot));
+  assert.ok(journal.claim(scope, operationId, ['held'], 'redeeming', 'second'));
+  assert.equal(resume(snapshot), false);
+  assert.ok(journal.settle(scope, operationId, 'second', 'redeeming', 'dispatching'));
+  assert.equal(resume(journal.get(scope, operationId)), false);
+  assert.ok(journal.settle(scope, operationId, 'second', 'dispatching', 'uncertain'));
+  assert.equal(resume(journal.get(scope, operationId)), false);
 });

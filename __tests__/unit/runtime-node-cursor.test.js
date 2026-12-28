@@ -84,6 +84,50 @@ describe('Cursor native hook protocol', () => {
     expect(calls).toHaveLength(0);
   });
 
+  // Recorded from Grok Build 2.0.9: two IDs, one per line.
+  const grokId = 'call-0b8f7a52-6d1e-4c39-9f27-3a5c1e84d6b0-0\nfc_7d2c9e41-58ab-4f06-b3d7-92e1c60a4f58_0';
+
+  it('accepts the two-line call ID of Grok Build and names the call the same way before and after it runs', async () => {
+    const { normalizeCursorInput } = await adapter();
+    const before = normalizeCursorInput({ ...input, tool_use_id: grokId });
+    expect(before.tool_use_id).toBe('call_' + sha256(grokId));
+    expect(normalizeCursorInput({ ...input, hook_event_name: 'postToolUse', tool_use_id: grokId, tool_output: '{"exitCode":0}' }).tool_use_id)
+      .toBe(before.tool_use_id);
+    expect(normalizeCursorInput({ ...input, tool_use_id: grokId.replace('_0', '_1') }).tool_use_id).not.toBe(before.tool_use_id);
+    const { result, calls } = await exercise({ data: { ...input, tool_use_id: grokId } });
+    expect(result.stdout.permission).toBe('allow');
+    expect(calls.find(call => call.endpoint === '/api/actions').body.tool_use_id).toBe(before.tool_use_id);
+  });
+
+  it.each(['\n', 'call-1\n', '\ncall-1', 'call-1\n../unsafe', 'call-1\r\nfc-1', 'call 1', 'x'.repeat(129), Array(9).fill('x'.repeat(60)).join('\n'), 7])
+  ('still refuses the call ID %j', async toolUseId => {
+    const { result, calls } = await exercise({ data: { ...input, tool_use_id: toolUseId } });
+    expect(result.stdout.permission).toBe('deny');
+    expect(calls).toHaveLength(0);
+  });
+
+  const unnamed = { ...input, cwd: '', workspace_roots: ['/fixture'], tool_input: { command: 'printf harmless', cwd: '' } };
+
+  it.each(['enforce', 'strict'])('asks for the folder in %s mode when Grok does not name one, and requests nothing', async mode => {
+    const { result, calls } = await exercise({ data: unnamed, localMode: mode, remoteMode: mode });
+    expect(result).toMatchObject({ exitCode: 2, stdout: { permission: 'deny' } });
+    expect(result.stdout.agent_message).toContain('Name the working directory in the tool call');
+    expect(calls.some(call => ['/api/guard', '/api/actions'].includes(call.endpoint))).toBe(false);
+  });
+
+  it('records a call without a folder in observe mode and does not stop it', async () => {
+    const { result, calls } = await exercise({ data: unnamed, guard: 'block', localMode: 'observe', remoteMode: 'observe' });
+    expect(result.stdout.permission).toBe('allow');
+    expect(calls.some(call => call.endpoint === '/api/actions')).toBe(true);
+  });
+
+  it.each([{ workspace_roots: undefined }, { workspace_roots: [] }, { workspace_roots: ['fixture'] }, { workspace_roots: [''] }, { tool_name: 'Write' }])
+  ('refuses an empty folder it cannot place: %j', async extra => {
+    const { result, calls } = await exercise({ data: { ...unnamed, ...extra }, localMode: 'observe', remoteMode: 'observe' });
+    expect(result.stdout.permission).toBe('deny');
+    expect(calls).toHaveLength(0);
+  });
+
   it('requires verified posture and a fresh action POST before returning Cursor allow', async () => {
     const { result, calls, state } = await exercise();
     expect(result).toEqual({ exitCode: 0, stdout: { permission: 'allow' }, stderr: '' });

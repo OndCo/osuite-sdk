@@ -1,5 +1,6 @@
+import path from 'node:path';
 import { deny, runHookProcess, runHook } from './hook.mjs';
-import { isObject, safeId } from './protocol.mjs';
+import { isObject, safeId, sha256 } from './protocol.mjs';
 
 const EVENTS = {
   preToolUse: 'PreToolUse', postToolUse: 'PostToolUse', postToolUseFailure: 'PostToolUseFailure',
@@ -7,6 +8,14 @@ const EVENTS = {
 };
 const toolEvents = new Set(['preToolUse', 'postToolUse', 'postToolUseFailure']);
 const knownEvent = name => typeof name === 'string' && Object.hasOwn(EVENTS, name);
+
+// Grok joins two IDs with a line break. Such a call goes by a digest, which is
+// the same before and after it runs.
+function callId(id) {
+  if (typeof id !== 'string' || id.length > 512) return null;
+  if (safeId(id)) return id.length <= 128 ? id : null;
+  return id.split('\n').every(safeId) ? `call_${sha256(id)}` : null;
+}
 
 export function normalizeCursorInput(data) {
   if (!isObject(data) || !knownEvent(data.hook_event_name)) throw new Error('Unsupported Cursor hook event');
@@ -16,10 +25,16 @@ export function normalizeCursorInput(data) {
   }
   const normalized = { hook_event_name: EVENTS[data.hook_event_name], session_id: session };
   if (!toolEvents.has(data.hook_event_name)) return normalized;
-  if (!safeId(data.tool_use_id) || data.tool_use_id.length > 128 || typeof data.tool_name !== 'string'
+  const toolUseId = callId(data.tool_use_id);
+  // Grok leaves the folder empty when the command does not name one. Its shell
+  // may be in another folder since an earlier `cd`, so the workspace is a guess.
+  const guessed = data.cwd === '' && data.tool_name === 'Shell' && data.hook_event_name === 'preToolUse';
+  const cwd = guessed && Array.isArray(data.workspace_roots) ? data.workspace_roots[0] : data.cwd;
+  if (!toolUseId || typeof data.tool_name !== 'string'
       || !data.tool_name || data.tool_name.length > 128 || !isObject(data.tool_input)
-      || typeof data.cwd !== 'string' || !data.cwd || data.cwd.includes('\0')) throw new Error('Invalid Cursor tool evidence');
-  Object.assign(normalized, { cwd: data.cwd, tool_name: data.tool_name, tool_use_id: data.tool_use_id, tool_input: data.tool_input });
+      || typeof cwd !== 'string' || !cwd || cwd.includes('\0') || (guessed && !path.isAbsolute(cwd))) throw new Error('Invalid Cursor tool evidence');
+  Object.assign(normalized, { cwd, tool_name: data.tool_name, tool_use_id: toolUseId, tool_input: data.tool_input,
+    ...(guessed ? { folder_guessed: true } : {}) });
   if (data.hook_event_name === 'postToolUseFailure') {
     if (!['timeout', 'error', 'permission_denied'].includes(data.failure_type) || typeof data.error_message !== 'string') {
       throw new Error('Invalid Cursor failure evidence');

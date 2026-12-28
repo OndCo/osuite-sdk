@@ -29,7 +29,16 @@ let tools;
 try {
   await send({ type: 'booted', nodeVersion: process.versions.node });
   const { config, journalPath, namespace, operationId, mode } = await command('init');
-  if (!['normal', 'pause-after-effect', 'exit-after-effect'].includes(mode)) throw new Error('invalid child fixture mode');
+  if (mode === 'before-post' || mode === 'after-post') {
+    const request = fetch;
+    globalThis.fetch = async (url, options) => {
+      if (options.method !== 'POST' || new URL(url).pathname !== '/api/actions') return request(url, options);
+      const response = mode === 'after-post' ? await request(url, options) : null;
+      await send({ type: 'paused' });
+      await command('release');
+      return response ?? request(url, options);
+    };
+  } else if (!['normal', 'pause-after-effect', 'exit-after-effect'].includes(mode)) throw new Error('invalid child fixture mode');
   tools = createGovernedTools({ config, journalPath, namespace, bindings, initializeJournal: false });
   await send({ type: 'ready', journalPath, operationId });
   await command('run');

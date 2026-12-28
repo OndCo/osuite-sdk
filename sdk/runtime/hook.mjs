@@ -431,6 +431,10 @@ export async function runHook(data, localConfig, dependencies = {}) {
     if (remote.blocked) return pre ? deny('POSTURE_UNAVAILABLE. Verified runtime posture is unavailable or expired. Execution is blocked. Reconnect or restore access.')
       : note('Verified runtime posture is unavailable. Enforce hooks will block execution until it can be verified.');
     if (!pre && event !== 'SessionStart' && event !== 'SessionEnd') return note('Unsupported hook event; no execution decision was made.');
+    // What a command does depends on its folder. Never judge it by a guess.
+    if (pre && data.folder_guessed && config.mode !== 'observe') {
+      return deny('This command does not say which folder it runs in, and an earlier command may have changed it. Name the working directory in the tool call, then run the command again.');
+    }
     const bundle = pre && remote.bundleHookRecords === true;
     // Backlogged size reports still need a session before the first Guard.
     const pendingGaps = bundle ? store.read(SIZE_GAPS) : null;

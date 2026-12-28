@@ -11,6 +11,7 @@ import { nativeAmountIssue } from './amount.mjs';
 import { isPrincipalDelegationCode } from './principal-delegation.mjs';
 
 const receiptWindow = Object.freeze({ headersTimeoutMs: 2500, timeoutMs: 5000 });
+export const MAX_REDEMPTION_MS = receiptWindow.timeoutMs + MAX_GUARD_WEBHOOK_TIMEOUT_MS;
 const guardTimeoutMs = MAX_GUARD_WEBHOOK_TIMEOUT_MS + 5000;
 
 function registrationWindow(guard) {
@@ -123,6 +124,7 @@ export function createStudioAuthority(config, journalPath) {
       principalTarget: invocation.marker.principal_delegation,
       delegationDigest: invocation.context.business_authority_assertion && sha256(canonicalJson(invocation.context.business_authority_assertion.claims)),
       ...(invocation.recovery ? { recovery: invocation.recovery } : {}) };
+    if (!record.recovery && !['prepared', 'held'].includes(record.state)) reject('OPERATION_BUSY');
     const phase = record.state === 'held' ? 'redeeming' : 'requesting';
     const { api, effective } = await current(aborted);
     if (aborted()) reject('ABORTED');
@@ -193,12 +195,17 @@ export function createStudioAuthority(config, journalPath) {
               }
             }
             if (record.document && response.status === 403 && response.body?.code === 'DOCUMENT_CLAIMED') {
-              if (settle('denied')) reject('DOCUMENT_CLAIMED');
+              // An earlier request of this operation can arrive late and make the claim itself.
+              const own = phase === 'redeeming' && !record.recovery
+                && (await read(record, signal)).action?.approval_redeemed_at !== null;
+              if (!own && settle('denied')) reject('DOCUMENT_CLAIMED');
             }
             if (response.status === 403 && isPrincipalDelegationCode(response.body?.code)) {
               if (settle('denied')) reject(response.body.code, null, { ...failureDetails('action_registration', response), cause: response.body.code });
             }
-            if (response.status === 403 && response.body?.decision?.decision === 'block'
+            // Studio also closes an expired grant as blocked. Its review says so, the answer to this request does not.
+            const lapsed = phase === 'redeeming' && !record.recovery && response.body?.decision?.approval_unused === true;
+            if (!lapsed && response.status === 403 && response.body?.decision?.decision === 'block'
                 && response.body.action?.status === 'blocked' && matchesStoredAction(response.body, record, config)) {
               const code = nativeAmountIssue(response.body.decision.code)?.code || 'POLICY_DENIED';
               if (settle('denied')) reject(code, null, { ...failureDetails('action_registration', response),
@@ -207,7 +214,8 @@ export function createStudioAuthority(config, journalPath) {
             if (!response.ok || !matchesStoredAction(response.body, record, config)
                 || !cavaFingerprint(response.body)) {
               settle(phase === 'redeeming' ? 'uncertain_redemption' : 'uncertain_request');
-              reject('OUTCOME_UNKNOWN', null, failureDetails('action_registration', response, true));
+              reject('OUTCOME_UNKNOWN', null, { ...failureDetails('action_registration', response, true),
+                ...(lapsed ? { reason: response.body.decision.reason } : {}) });
             }
           }
           return response;

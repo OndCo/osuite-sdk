@@ -293,17 +293,18 @@ test('adapter descriptors reject accessors and proxies without running them', as
   assert.equal(calls, 0);
 });
 
-for (const fault of ['create', 'redemption']) test(`lost recovery ${fault} reply is never replayed`, async t => {
+for (const fault of ['create', 'redemption', 'unused']) test(`unconfirmed recovery (${fault}) is never replayed`, async t => {
   const f = await setup(t); await uncertain(f);
-  if (fault === 'redemption') {
+  if (fault !== 'create') {
     f.control.decision = 'hold';
     await assert.rejects(f.tools.recover(operationId, params()), { code: 'AWAITING_APPROVAL' });
     f.approve();
   }
-  f.control.drop = fault;
+  if (fault === 'unused') f.control.conflict = { code: 'REJECTED' };
+  else f.control.drop = fault;
   await assert.rejects(f.tools.recover(operationId, params()), { code: 'OUTCOME_UNKNOWN' });
   const posts = f.counts.actionPosts, observations = f.resource.observations;
-  f.control.drop = null;
+  f.control.drop = null; f.control.conflict = null;
   await assert.rejects(f.open().recover(operationId, params()), { code: 'OUTCOME_UNKNOWN' });
   assert.equal(f.counts.actionPosts, posts); assert.equal(f.resource.observations, observations);
   assert.equal(f.resource.calls, 1);

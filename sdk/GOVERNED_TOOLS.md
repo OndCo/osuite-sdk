@@ -140,6 +140,8 @@ the mapping, not that the mapping is semantically complete. Studio still owns
 the allow/hold/deny decision. Do not put secrets in `input_summary`: that bounded
 description is sent to Studio even though full native arguments stay local.
 
+If an argument is just a file path or URL, include a digest of the content (such as SHA-256) in the `input_summary` returned by `describe` so a change invalidates the old approval. Execute with the exact bytes you checked.
+
 ### Explicit redemption
 
 Pass `reviewActionId` in the fourth argument of `run` to name a held Studio
@@ -845,7 +847,8 @@ creates a different scope: never use that as a recovery shortcut.
 | `ALREADY_COMMITTED` | The earlier payment identified by `error.details.previous_action_id` already took effect. Do not send it again. |
 | `ALREADY_COMPLETED` | Do not execute again. Load business output from your own store. |
 | `OPERATION_BUSY` | Another caller owns the transition; read status, do not invent an ID. |
-| `OUTCOME_UNKNOWN` | Studio admission or the resource outcome is unconfirmed. Preserve the original ID and journal. Retry only `tools.status(operationId)`. Compare the Studio action with the resource's own record or receipt. Keep missing evidence unresolved and never resend the write under the same or a new ID. |
+| Interrupted after approval | Reopen the original journal with the same operation ID and input. The SDK can continue only if Studio confirms the same approval is unused and valid. |
+| `OUTCOME_UNKNOWN` | Studio admission or the resource outcome is unconfirmed. Preserve the original ID and journal. If the callback was blocked before the approval was used, the same call with the same ID and unchanged input continues. Otherwise it stops again and sends nothing. Compare the Studio action with the resource's own record or receipt. Keep missing evidence unresolved and never send the write under a new ID. |
 | `POLICY_DENIED` / expiry / cancellation | Respect the terminal refusal. A new intention needs explicit operator action. |
 | `CURRENT_AUTHORITY_UNAVAILABLE` | Restore current server/identity configuration; never fall back to ungoverned execution. |
 | `JOURNAL_BUSY` | Preserve the same ID and journal; inspect contention and existing status. No automatic resend or state reset. |
@@ -867,10 +870,11 @@ An incomplete or mismatched refusal still gives `OUTCOME_UNKNOWN`.
 
 Restart can resume a held review. It cannot infer that a request was not sent
 from a timeout, missing response, crashed process, or lost completion report.
-Only an exact server record that is still pending can repair an uncertain
-initial creation into a held state. An uncertain redemption or dispatch stays blocked.
-A successful GET showing approval is not a grant to send: a fresh signed POST
-must validate and redeem the original request.
+If Studio was still creating the review, the SDK can resume only a matching
+pending request. If the process stopped after approval, the SDK lets any active
+worker finish first. It must then [verify the unused approval](GOVERNED_RECOVERY.md#after-an-interruption-during-approval)
+and submit a fresh signed request to use it. Once the tool may have run,
+the SDK blocks another write.
 
 When the review attached to that exact request is already denied, expired, or
 cancelled, a still-pending action summary does not mean "keep waiting." Status

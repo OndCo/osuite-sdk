@@ -26,10 +26,12 @@ const recoveryMessages = Object.freeze({
   inspect_configuration: 'Check the supported runtime, input, mapping and connection configuration. Keep any existing operation ID and journal; do not automatically repeat a possibly sent call.',
 });
 
+const resumeMessage = 'Keep the original operation ID and journal. You can make the same call again with unchanged input: the SDK continues only if Studio confirms that the approval was never used. Otherwise compare the Studio action with the resource\'s own record or receipt. Keep missing evidence unresolved. Never send the write under a new ID.';
+
 function unknownOutcomeMessage(phase) {
   let whatHappened = 'OSuite could not confirm Studio admission or the resource outcome. The write may have reached the resource.';
   if (phase === 'action_registration') {
-    whatHappened = 'OSuite could not confirm Studio action registration or approval redemption. The resource callback was blocked.';
+    return `OSuite could not confirm Studio action registration or approval redemption. The resource callback was blocked. ${resumeMessage}`;
   } else if (phase === 'action_readback') {
     whatHappened = 'Studio did not return a matching active action record. The resource callback was blocked.';
   }
@@ -81,7 +83,7 @@ function recoveryGuidance(code, state, details) {
   else nextStep = 'inspect_configuration';
   const message = code === 'RECOVERY_UNSUPPORTED' && state === 'uncertain'
     ? 'No resource recovery contract was installed for this call. Keep the same operation ID and reconcile against the original receipt. An empty lookup is not permission to resend.'
-    : recoveryMessages[nextStep];
+    : !code && ['redeeming', 'uncertain_redemption'].includes(state) ? resumeMessage : recoveryMessages[nextStep];
   return Object.freeze({ nextStep, preserveOperationId: true, message });
 }
 

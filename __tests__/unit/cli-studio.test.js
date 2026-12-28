@@ -292,6 +292,7 @@ it.each(['codex', 'claude', 'cursor'])('only installs %s hooks after Studio appr
   // Cursor starts by only watching. That is a working connection, and the text says what is missing.
   expect(second.code, second.stderr).toBe(0);
   if (runtime === 'cursor') expect(second.stderr).toContain('Connected, but only watching');
+  expect(second.stderr.includes('The Grok Build terminal runs these hooks only with')).toBe(runtime === 'cursor');
   expect(second.stdout).toBe('');
   expect(second.stderr).not.toContain('Installing project files into');
   expect(second.stderr).toMatch(/Approve this terminal[\s\S]*Approved in Studio[\s\S]*Install hooks[\s\S]*3\/3  Test/);

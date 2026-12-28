@@ -28,6 +28,7 @@ const STATES = [
 const SETTLEMENTS = new Map([
   ['requesting', ['held', 'denied', 'expired', 'uncertain_request', 'dispatching']],
   ['redeeming', ['held', 'denied', 'expired', 'cancelled', 'uncertain_redemption', 'dispatching']],
+  ['uncertain_redemption', ['denied', 'expired', 'cancelled']],
   ['dispatching', ['completed', 'uncertain']],
 ]);
 
@@ -483,19 +484,24 @@ export class OperationJournal {
     });
   }
 
-  recoverHeld(scope, operationId, fingerprint) {
-    // The caller must independently prove that this exact server action is still pending.
+  recoverHeld(scope, operationId, fingerprint, redemption) {
+    // A Studio read must still refer to the claim that was checked before the read.
     return this.#run(() => {
       identity(scope, operationId);
       const patch = validatePatch(fingerprint === undefined ? {} : { fingerprint });
       return this.#transaction(() => {
         const before = this.#read(scope, operationId);
-        if (!before || !['requesting', 'uncertain_request'].includes(before.state)) return false;
+        if (!before) return false;
+        if (redemption) {
+          if (!['redeeming', 'uncertain_redemption'].includes(before.state) || before.state !== redemption.state
+              || before.owner !== redemption.owner || before.updated_at !== redemption.updatedAt
+              || !before.fingerprint || before.fingerprint !== fingerprint) return false;
+        } else if (!['requesting', 'uncertain_request'].includes(before.state)) return false;
         const nextFingerprint = Object.hasOwn(patch, 'fingerprint') ? patch.fingerprint : before.fingerprint;
         if (before.fingerprint !== null && nextFingerprint !== before.fingerprint) fail('CONFLICT', 'fingerprint');
         const changed = this.#db.prepare(`UPDATE operations SET state='held',owner=NULL,fingerprint=?,updated_at=?
-          WHERE scope=? AND operation_id=? AND state IN ('requesting','uncertain_request')`)
-          .run(nextFingerprint, Math.max(Date.now(), before.updated_at), scope, operationId).changes;
+          WHERE scope=? AND operation_id=? AND state=? AND owner=?`)
+          .run(nextFingerprint, Math.max(Date.now(), before.updated_at), scope, operationId, before.state, before.owner).changes;
         if (changed !== 1) return false;
         this.#event('recover_held', before, this.#read(scope, operationId));
         return true;

@@ -1829,7 +1829,11 @@ async function connectProject(target = 'auto', args = {}) {
     process.exitCode = 1;
   }
 
-  if (!process.exitCode) ui.next();
+  if (!process.exitCode) {
+    // Grok passes over the hooks without a word until both are done.
+    if (runtime === 'cursor') write('  The Grok Build terminal runs these hooks only with cursor_hook_entries on and the folder trusted: https://docs.osuite.ai/docs/api-sdk/cursor-hooks');
+    ui.next();
+  }
 }
 
 // Both setups would run for the same action, and each would ask for its own approval.

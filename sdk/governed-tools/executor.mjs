@@ -6,7 +6,7 @@ import { canonicalJson, safeId, sha256, validatedBaseUrl } from '../runtime/prot
 import { terminalReview } from '../approvalStatus.mjs';
 import { cavaFingerprint } from '../runtime/admission.mjs';
 import { OperationJournal } from './journal.mjs';
-import { createStudioAuthority } from './authority.mjs';
+import { createStudioAuthority, MAX_REDEMPTION_MS } from './authority.mjs';
 import { amountBinding, compareOrders, GovernedToolError, canonicalInputSummary, jsonSnapshot, makeInvocation, orderCode, orderSnapshot, publicStatus, reject, scopeFor } from './contract.mjs';
 import { recoveryAdapter, recoveryScope, makeRecoveryInvocation, observeEvidence, validateEvidence, checkRecoveryAuthority } from './recovery.mjs';
 import { approvedPlan, customMarker, targetAction, verifyTargetReceipt } from './custom-target-receipt.mjs';
@@ -339,10 +339,35 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
     const parent = status(local(operationId)), recoveryAttempt = recoveryStatus(operationId);
     return Object.freeze({ ...(recoveryAttempt || parent), parent, recoveryAttempt });
   };
-  function stopForState(record) {
+  function interruptedRedemption(record) {
+    return record.state === 'uncertain_redemption' || record.state === 'redeeming';
+  }
+  function stopForState(record, resume = false) {
+    if (resume && interruptedRedemption(record)) {
+      if (record.state === 'redeeming' && Date.now() - record.updatedAt <= MAX_REDEMPTION_MS) reject('OUTCOME_UNKNOWN', status(record));
+      return;
+    }
     if (record.state === 'completed') reject('ALREADY_COMPLETED', status(record));
     if (Object.hasOwn(terminalCodes, record.state)) reject(terminalCodes[record.state], status(record));
     if (!['prepared', 'held', 'requesting', 'uncertain_request'].includes(record.state)) reject('OUTCOME_UNKNOWN', status(record));
+  }
+  async function checkUnusedApproval(record, signal, details) {
+    const observed = await authority.read(record, signal);
+    if (!observed.available || !record.fingerprint || record.fingerprint !== cavaFingerprint(observed.body)
+        || observed.action.approval_redeemed_at !== null) return false;
+    const { action, body } = observed;
+    let terminal = terminalReview(action.status, body.approval?.state);
+    if (!terminal) {
+      if (action.status !== 'running' || action.timestamp_end != null || body.approval?.state !== 'approved'
+          || action.approval_decision !== 'allow' || typeof action.approved_by !== 'string' || !action.approved_by.trim()) return false;
+      const approved = Date.parse(action.approved_at), expiry = Date.parse(action.approval_expires_at), now = Date.now();
+      if (!Number.isFinite(approved) || approved > now || !Number.isFinite(expiry)) return false;
+      if (expiry > now) return true;
+      terminal = 'expired';
+    }
+    if (!journal.settle(record.scope, record.operationId, record.owner, record.state, terminal)) reject('OPERATION_BUSY');
+    reject(terminalCodes[terminal], status(journal.get(record.scope, record.operationId)),
+      details && { ...details, cause: terminalCodes[terminal] });
   }
   function transitionHeld(record, next, owner) {
     if (!journal.claim(record.scope, record.operationId, ['held'], 'redeeming', owner)
@@ -414,11 +439,14 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
     let record = journal.prepare(invocation.record), waited = false;
     const waiting = () => reject('AWAITING_APPROVAL', { ...status(local(operationId)), elapsedMs: Math.round(performance.now() - started) });
     while (true) {
-      record = local(operationId); stopForState(record);
+      record = local(operationId); stopForState(record, !recovery);
       if (recovery && !['prepared', 'held'].includes(record.state)) reject('OUTCOME_UNKNOWN', status(record));
       if (closed) reject('CLOSED');
       if (aborted()) reject('ABORTED', status(record));
-      if (record.state !== 'prepared') {
+      if (interruptedRedemption(record)) {
+        if (!await checkUnusedApproval(record, signal)) reject('OUTCOME_UNKNOWN', status(record));
+        if (!journal.recoverHeld(scope, operationId, record.fingerprint, record)) reject('OPERATION_BUSY', status(local(operationId)));
+      } else if (record.state !== 'prepared') {
         const observed = await authority.read(record);
         if (!observed.available) reject(record.state !== 'held' ? 'OUTCOME_UNKNOWN'
           : observed.mismatch ? 'BINDING_MISMATCH' : 'CURRENT_AUTHORITY_UNAVAILABLE', status(record));
@@ -454,8 +482,14 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
       let admitted;
       try { admitted = await authority.admit(invocation, journal, owner, settings); }
       catch (error) {
-        if (error instanceof GovernedToolError) throw new GovernedToolError(error.code, status(local(operationId)), error.details);
-        reject('OUTCOME_UNKNOWN', status(local(operationId)));
+        const failed = local(operationId);
+        if (!(error instanceof GovernedToolError)) reject('OUTCOME_UNKNOWN', status(failed));
+        if (!recovery && failed.state === 'uncertain_redemption' && failed.owner === owner
+            && error.details?.phase === 'action_registration' && error.details.httpStatus >= 400) {
+          // A rejection may race cancellation. Only a later invocation may use a still-valid approval.
+          await checkUnusedApproval(failed, signal, error.details);
+        }
+        throw new GovernedToolError(error.code, status(failed), error.details);
       }
       // Somebody has to decide, however soon they do.
       if (!admitted) { waited = true; if (performance.now() >= deadline) waiting(); continue; }
@@ -601,7 +635,7 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
         if (settings.aborted()) reject('ABORTED');
         if (settings.reviewActionId) {
           const held = journal.get(invocation.record.scope, operationId);
-          if (!held || held.state !== 'held' || held.actionId !== settings.reviewActionId
+          if (!held || (held.state !== 'held' && !interruptedRedemption(held)) || held.actionId !== settings.reviewActionId
               || held.actionId !== invocation.record.actionId) reject('CONFLICT');
           if (held.inputDigest !== invocation.record.inputDigest || held.bindingDigest !== invocation.record.bindingDigest) {
             // A diagnostic Guard read cannot claim the journal, redeem or execute.
@@ -613,13 +647,17 @@ export function createGovernedTools({ config: rawConfig, namespace, journalPath,
           const prior = local(operationId);
           if (prior) {
             checkPrior(prior, invocation.record);
-            stopForState(prior);
+            stopForState(prior, true);
           }
           const document = await documentResult(invocation, false, settings.signal);
-          if (document.state !== 'open') reject('DOCUMENT_CLAIMED', status(prior), { document });
+          if (document.state !== 'open') {
+            // This operation made the claim, so its approval is spent.
+            if (prior && document.actionId === prior.actionId) stopForState(prior);
+            reject('DOCUMENT_CLAIMED', status(prior), { document });
+          }
         }
         const { order } = bindings[invocation.params.name], prior = order && local(operationId);
-        if (prior) { checkPrior(prior, invocation.record); stopForState(prior); }
+        if (prior) { checkPrior(prior, invocation.record); stopForState(prior, true); }
         return perform(await bindInvocation(await bindOrder(invocation, settings.signal)), execute, settings);
       });
     },

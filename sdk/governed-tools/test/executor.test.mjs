@@ -115,7 +115,7 @@ test('a confirmed earlier payment stops redemption without consuming approval', 
   assert.equal(f.counts.writes, 0);
 });
 
-test('only an exact conflict during redemption can restore a hold', async t => {
+test('only an exact conflict immediately restores a hold, otherwise a new call must verify the unused approval', async t => {
   const f = await setup(t);
   f.control.conflict = conflict;
   await assert.rejects(f.tools.run('first', params(), f.write), { code: 'OUTCOME_UNKNOWN' });
@@ -133,9 +133,11 @@ test('only an exact conflict during redemption can restore a hold', async t => {
     await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
     assert.equal((await f.tools.status(id)).state, 'uncertain_redemption');
     f.control.conflict = null;
-    await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+    const writes = f.counts.writes;
+    await run();
+    await assert.rejects(run(), { code: 'ALREADY_COMPLETED' });
+    assert.equal(f.counts.writes, writes + 1);
   }
-  assert.equal(f.counts.writes, 0);
 });
 
 test('an unconfirmed action registration keeps the resource callback blocked', async t => {
@@ -628,4 +630,81 @@ test('explicit review requires a matching Studio refusal and never consumes the 
   f.control.sendGuard = null;
   await f.tools.run('review', params(), f.write, options);
   assert.equal(f.counts.writes, 1);
+});
+
+for (const [state, code] of [['cancelled', 'CANCELLED'], ['blocked', 'POLICY_DENIED'], ['expired', 'APPROVAL_EXPIRED']]) {
+  test(`an unused approval closed as ${state} during redemption stops immediately and on reopen`, async t => {
+    const f = await setup(t);
+    f.control.decision = 'hold';
+    for (const id of ['closed', 'control']) {
+      await assert.rejects(f.tools.run(id, params(), f.write), { code: 'AWAITING_APPROVAL' });
+    }
+    f.approve();
+    const [action] = f.actions.values();
+    f.control.beforePosture = () => { action.status = state; action.timestamp_end = new Date().toISOString(); };
+    await assert.rejects(f.tools.run('closed', params(), f.write), { code });
+    assert.equal(action.approval_redeemed_at, null);
+    f.tools.close();
+    f.control.beforePosture = null;
+    const reopened = f.open();
+    await assert.rejects(reopened.run('closed', params(), f.write), { code });
+    assert.equal(f.counts.writes, 0);
+    assert.equal((await reopened.run('control', params(), f.write)).write, 1);
+  });
+}
+
+test('unconfirmed redemption needs a matching, explicitly unused and valid approval', async t => {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  const run = () => f.tools.run('resume', params(), f.write);
+  await assert.rejects(run(), { code: 'AWAITING_APPROVAL' });
+  f.approve();
+  f.control.conflict = { code: 'UNKNOWN' };
+  await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+  f.control.conflict = null;
+  for (const change of [
+    null,
+    action => { action.action_id = 'other'; },
+    action => { action.action_envelope.cava.fingerprint = 'other'; },
+    action => { delete action.approval_redeemed_at; },
+    action => { action.approval_redeemed_at = action.approved_at; action.status = 'cancelled'; },
+    action => { action.approval_decision = null; },
+    action => { action.approved_at = 'invalid'; },
+    action => { action.approval_expires_at = null; },
+    action => { action.timestamp_end = action.approved_at; },
+  ]) {
+    f.control.sendActionRead = (res, body) => {
+      if (!change) return res.writeHead(503).end('{}');
+      change(body.action);
+      res.writeHead(200).end(JSON.stringify(body));
+    };
+    await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+    assert.equal(f.counts.actionPosts, 2);
+  }
+  f.control.sendActionRead = null;
+  const [reviewActionId] = f.actions.keys();
+  assert.equal((await f.tools.run('resume', params(), f.write, { reviewActionId })).write, 1);
+});
+
+test('the entire redemption window is reserved even when approval expires during the interruption', async t => {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  const { MAX_REDEMPTION_MS } = await import('../authority.mjs');
+  const run = () => f.tools.run('interrupted', params(), f.write);
+  await assert.rejects(run(), { code: 'AWAITING_APPROVAL' });
+  f.approve();
+  const [action] = f.actions.values();
+  const db = new DatabaseSync(f.journalPath);
+  const start = Date.now();
+  try {
+    db.prepare("UPDATE operations SET state='redeeming', owner='worker', updated_at=?").run(start);
+  } finally { db.close(); }
+  action.approval_expires_at = new Date(start + MAX_REDEMPTION_MS).toISOString();
+  let now = start + MAX_REDEMPTION_MS;
+  t.mock.method(Date, 'now', () => now);
+  await assert.rejects(run(), { code: 'OUTCOME_UNKNOWN' });
+  now++;
+  await assert.rejects(run(), { code: 'APPROVAL_EXPIRED' });
+  assert.equal(f.counts.actionPosts, 1);
+  assert.equal(f.counts.writes, 0);
 });

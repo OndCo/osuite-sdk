@@ -1,3 +1,9 @@
+# SDK 3.3.1
+
+- The Cursor hooks now work in the Grok Build terminal. Before, they refused every shell command there. Turn on `cursor_hook_entries` in Grok's settings and trust the project folder, or the terminal passes over the hooks without a message. `osuite connect cursor` now says so.
+- When a command in that terminal does not name its folder, the hook refuses it and asks the agent to name one, because an earlier `cd` may have changed the folder. In Observe, the call is recorded and goes on.
+- If a governed tool stops after approval, reopen the same journal and call `tools.run()` with the original operation ID and input. The SDK can continue if Studio confirms the approval is unused and still valid. If it was cancelled, denied or expired before use, you get that reason immediately. A used or unverifiable approval still leaves the outcome unknown. Do not resend a write that may have reached the resource.
+
 # SDK 3.3.0
 
 - When an earlier payment blocks an approved tool call, the SDK reports `EFFECT_UNRESOLVED` or `ALREADY_COMMITTED` and identifies the earlier action. If you confirm the earlier payment did not go through, you can retry with the same operation ID and input while the original approval is valid.

@@ -36,6 +36,22 @@ connection or a 503 leaves the effect unconfirmed. Preserve the operation ID
 and journal, check schema health and receipt bindings with the resource owner,
 and keep automatic retries disabled.
 
+## After an interruption during approval
+
+If your process stopped after review, reopen the original journal. Call
+`tools.run()` with the same operation ID and unchanged input. Allow time for
+any other worker to finish using the approval. The SDK never retries on its own.
+
+| What Studio confirms for the original call | What happens next |
+| --- | --- |
+| The approval is unused and still valid | The SDK checks current policy and asks Studio to use the approval once. You do not need a second review. |
+| The unused approval was cancelled, denied or expired | The SDK stops with `CANCELLED`, `POLICY_DENIED` or `APPROVAL_EXPIRED`. No write was sent. |
+| The approval was used, the record is unavailable or it does not match | The SDK returns `OUTCOME_UNKNOWN`. Keep the ID and journal. Check the resource record or receipt without sending another write. |
+
+If the tool may already have run, the SDK never sends the write again through
+`run()`. Reading `tools.status()` never uses an approval. The separate
+`tools.recover()` procedure below keeps its original limits.
+
 ## Trust boundary
 
 The developer installs a trusted, versioned adapter on a tool binding **before

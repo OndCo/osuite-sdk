@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { fork } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { studioFixture, bindings, params } from './studio.fixture.mjs';
@@ -369,4 +370,70 @@ test('a held child returns AWAITING_APPROVAL and a different child redeems the s
   assert.equal(f.counts.reports, 1);
   assert.equal(f.counts.writes, 1);
   assert.equal(f.counts.invalidSignatures, 0);
+});
+
+async function approvedWorker(t, mode) {
+  const f = await setup(t);
+  f.control.decision = 'hold';
+  async function run(fault) {
+    const child = await f.start('approved', fault);
+    await child.send({ type: 'run' });
+    return child;
+  }
+  const held = await finishedOutcome(await run());
+  assert.equal(held.error.code, 'AWAITING_APPROVAL');
+  f.approve();
+  const original = await run(mode);
+  await original.waitFor(mode === 'exit-after-effect' ? 'effect' : 'paused');
+  return { ...f, original, run, action: f.actions.get(held.status.actionId) };
+}
+
+function ageClaim(f) {
+  const db = new DatabaseSync(f.journalPath);
+  try { db.exec("UPDATE operations SET created_at=0, updated_at=0 WHERE operation_id='approved'"); }
+  finally { db.close(); }
+}
+
+for (const cut of ['before-post', 'after-post', 'exit-after-effect']) {
+  test(`restart after approval at ${cut} only resumes an unused grant`, { timeout: 20000 }, async t => {
+    const f = await approvedWorker(t, cut);
+    if (cut === 'exit-after-effect') assert.equal((await f.original.closed).code, crashExitCode);
+    else await f.original.stop();
+    assert.equal((await f.inspect('approved')).state, cut === 'exit-after-effect' ? 'dispatching' : 'redeeming');
+    assert.equal(f.action.approval_redeemed_at === null, cut === 'before-post');
+    assert.equal(f.counts.writes, Number(cut === 'exit-after-effect'));
+    ageClaim(f);
+    const resumed = await finishedOutcome(await f.run());
+    if (cut === 'before-post') assert.equal(resumed.ok, true);
+    else assert.equal(resumed.error.code, 'OUTCOME_UNKNOWN');
+    const again = await finishedOutcome(await f.run());
+    assert.equal(again.error.code, cut === 'before-post' ? 'ALREADY_COMPLETED' : 'OUTCOME_UNKNOWN');
+    assert.equal(f.counts.actionPosts, 2);
+    assert.equal(f.counts.writes, Number(cut !== 'after-post'));
+  });
+}
+
+test('a competing process cannot interrupt a live redemption', { timeout: 20000 }, async t => {
+  const f = await approvedWorker(t, 'before-post');
+  const peer = await finishedOutcome(await f.run());
+  assert.ok(['OPERATION_BUSY', 'OUTCOME_UNKNOWN'].includes(peer.error.code));
+  assert.equal(f.counts.actionPosts, 1);
+  await f.original.send({ type: 'release' });
+  assert.equal((await finishedOutcome(f.original)).ok, true);
+  assert.equal(f.counts.writes, 1);
+});
+
+test('a revived worker that wins redemption has lost the right to dispatch', { timeout: 20000 }, async t => {
+  const f = await approvedWorker(t, 'before-post');
+  ageClaim(f);
+  const replacement = await f.run('before-post');
+  await replacement.waitFor('paused');
+  await f.original.send({ type: 'release' });
+  assert.equal((await finishedOutcome(f.original)).ok, false);
+  assert.ok(f.action.approval_redeemed_at);
+  await replacement.send({ type: 'release' });
+  assert.equal((await finishedOutcome(replacement)).error.code, 'OUTCOME_UNKNOWN');
+  assert.equal((await finishedOutcome(await f.run())).error.code, 'OUTCOME_UNKNOWN');
+  assert.equal(f.counts.actionPosts, 3);
+  assert.equal(f.counts.writes, 0);
 });
