@@ -16,6 +16,13 @@
   ],
   "files": [
     {
+      "path": ".claude-plugin/marketplace.json",
+      "source": "scripts/sdk-release/template/.claude-plugin/marketplace.json",
+      "size": 280,
+      "mode": 420,
+      "sha256": "9bf33d3ebc1ed3d74eff6c933f738712384b92bf28c253a5ca27288f697e5b9d"
+    },
+    {
       "path": ".github/workflows/ci.yml",
       "source": "scripts/sdk-release/template/.github/workflows/ci.yml",
       "size": 2671,
@@ -60,9 +67,9 @@
     {
       "path": "README.md",
       "source": "scripts/sdk-release/template/README.md",
-      "size": 3495,
+      "size": 3896,
       "mode": 420,
-      "sha256": "a068800d19c9db49353bc17c1bf98109fb4e859cd42e1bef0a42ea50f7d13918"
+      "sha256": "b6ca744107b6616ccf16c829563258dbceea59313a8b552aeb59f4bdad3c3d0e"
     },
     {
       "path": "RELEASING.md",
@@ -413,6 +420,244 @@
       "size": 1498,
       "mode": 420,
       "sha256": "d3f4681918afdc340bfca4170e0d8ea4e48bc2828c3d7d10b9a44d8a86cf0f05"
+    },
+    {
+      "path": "plugins/osuite-claude/.claude-plugin/icon.png",
+      "source": "plugins/osuite-claude/.claude-plugin/icon.png",
+      "size": 15439,
+      "mode": 420,
+      "sha256": "6ca133ac4058d94cab3c97d075f6e5f41c9df64a4d297a7378117c1fc8bbb70c"
+    },
+    {
+      "path": "plugins/osuite-claude/.claude-plugin/plugin.json",
+      "source": "plugins/osuite-claude/.claude-plugin/plugin.json",
+      "size": 513,
+      "mode": 420,
+      "sha256": "c3b8fccc495a98172dc2e11e3dbd32cb77af8f0a4363751bd478d84dce83e784"
+    },
+    {
+      "path": "plugins/osuite-claude/LICENSE",
+      "source": "plugins/osuite-claude/LICENSE",
+      "size": 1071,
+      "mode": 420,
+      "sha256": "21ab7fb6a83e510c81c5f3c35c14ecd293559da0df348559489cce0e45be9c25"
+    },
+    {
+      "path": "plugins/osuite-claude/PostToolUse.mjs",
+      "source": "plugins/osuite-claude/PostToolUse.mjs",
+      "size": 68,
+      "mode": 420,
+      "sha256": "e36142f575fab76e53862c84f38904455e151568413dd2f060f430a8d2e10816"
+    },
+    {
+      "path": "plugins/osuite-claude/PreToolUse.mjs",
+      "source": "plugins/osuite-claude/PreToolUse.mjs",
+      "size": 67,
+      "mode": 420,
+      "sha256": "fc45726c8485ff8047b41997c3343700ba6ce3134587f64461dd5694120b4d74"
+    },
+    {
+      "path": "plugins/osuite-claude/README.md",
+      "source": "plugins/osuite-claude/README.md",
+      "size": 2871,
+      "mode": 420,
+      "sha256": "ceae9a80cb837a91a22d2114c5cc9b4eff4b6ac86ca8d352e8beba265366a221"
+    },
+    {
+      "path": "plugins/osuite-claude/SessionStart.mjs",
+      "source": "plugins/osuite-claude/SessionStart.mjs",
+      "size": 69,
+      "mode": 420,
+      "sha256": "5a1063ef6fb351aa47bab4b2734ee81bb03686bba9582e85610c8462f30c61a3"
+    },
+    {
+      "path": "plugins/osuite-claude/Stop.mjs",
+      "source": "plugins/osuite-claude/Stop.mjs",
+      "size": 61,
+      "mode": 420,
+      "sha256": "d7bd93302608ea7a616db6529eb60fab62d9ce297966cc07772c217f68117770"
+    },
+    {
+      "path": "plugins/osuite-claude/cli/deviceConnect.mjs",
+      "source": "plugins/osuite-claude/cli/deviceConnect.mjs",
+      "size": 3825,
+      "mode": 420,
+      "sha256": "af806116c9409a640c7ca1ffa9c1f9fff3dadad9a6589839c1a1fa2b01a67c5a"
+    },
+    {
+      "path": "plugins/osuite-claude/commands/connect.md",
+      "source": "plugins/osuite-claude/commands/connect.md",
+      "size": 1106,
+      "mode": 420,
+      "sha256": "ac1b33a8771d09903446ac7fbb7939da066b55fa923f3997b2ac6a6d2a0f6f7b"
+    },
+    {
+      "path": "plugins/osuite-claude/connect.mjs",
+      "source": "plugins/osuite-claude/connect.mjs",
+      "size": 3744,
+      "mode": 420,
+      "sha256": "03bab9a49297300385e129f13269cae5988cd0cc24211f3aee88f80e1b86daf8"
+    },
+    {
+      "path": "plugins/osuite-claude/connection.mjs",
+      "source": "plugins/osuite-claude/connection.mjs",
+      "size": 3452,
+      "mode": 420,
+      "sha256": "9e1e4089458c70c2b5ae751823aae1659ca917c55f431d86cb6de2b6ea96cdc3"
+    },
+    {
+      "path": "plugins/osuite-claude/handle.mjs",
+      "source": "plugins/osuite-claude/handle.mjs",
+      "size": 2770,
+      "mode": 420,
+      "sha256": "fa12d3fc695ce128466c11037bb23ef4aaa50de37cd61f9be287eddfe89011e5"
+    },
+    {
+      "path": "plugins/osuite-claude/hooks/hooks.json",
+      "source": "plugins/osuite-claude/hooks/hooks.json",
+      "size": 1182,
+      "mode": 420,
+      "sha256": "1ff22aafb1f1bb832d5538b4105a8d25df3d31d067d5cc911775892f81356c99"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/admission.mjs",
+      "source": "plugins/osuite-claude/runtime/admission.mjs",
+      "size": 33258,
+      "mode": 420,
+      "sha256": "a8ba22d6d5b08ed4d536838031f9810ead6b6c53abb9e271ab2666665d9a244c"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/coding-agent-facts.mjs",
+      "source": "plugins/osuite-claude/runtime/coding-agent-facts.mjs",
+      "size": 12985,
+      "mode": 420,
+      "sha256": "437088b4e2272a5cda3208aa5bab76f549f654424db8d05afa423353092e1f5c"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/command-form.mjs",
+      "source": "plugins/osuite-claude/runtime/command-form.mjs",
+      "size": 5472,
+      "mode": 420,
+      "sha256": "485418203bb6d9fa5ca12a7d0b9d02bbd777d21ed94c48cc3ce767626523ef93"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/common.mjs",
+      "source": "plugins/osuite-claude/runtime/common.mjs",
+      "size": 10105,
+      "mode": 420,
+      "sha256": "f688f7d99928c3f8ed1a56b07e6b396eb84a63390902320d9c9b3fce111b9fa3"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/config.mjs",
+      "source": "plugins/osuite-claude/runtime/config.mjs",
+      "size": 4708,
+      "mode": 420,
+      "sha256": "d3f156850609c3da90c91e2b880b581cff52c0d221c50f46a37b0129781873de"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/context.mjs",
+      "source": "plugins/osuite-claude/runtime/context.mjs",
+      "size": 33643,
+      "mode": 420,
+      "sha256": "5be58425032d20b6bc9fc2d5f321457e4f01415280128e7665f58a1533fc23db"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/credentials.mjs",
+      "source": "plugins/osuite-claude/runtime/credentials.mjs",
+      "size": 15464,
+      "mode": 420,
+      "sha256": "035789d23f8d31464df27becb32ceb5504a4db81874aca75a7ce15c493329ef7"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/git.mjs",
+      "source": "plugins/osuite-claude/runtime/git.mjs",
+      "size": 13465,
+      "mode": 420,
+      "sha256": "2d6fa56f9a1e546b3431962bf792e767e8c2bf7a056bcbfd45dd6fff29116d19"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/hook.mjs",
+      "source": "plugins/osuite-claude/runtime/hook.mjs",
+      "size": 64802,
+      "mode": 420,
+      "sha256": "dde8a8d8751b141753b2d5e788cb25423968a8ce2c9c72df0724e2ade40e44a9"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/mcp-destination-format.mjs",
+      "source": "plugins/osuite-claude/runtime/mcp-destination-format.mjs",
+      "size": 2113,
+      "mode": 420,
+      "sha256": "795e0b0e0a577ed4f24867762b454602f54325b2348ee970c6495e9a16fac0cd"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/mcp-destination.mjs",
+      "source": "plugins/osuite-claude/runtime/mcp-destination.mjs",
+      "size": 15270,
+      "mode": 420,
+      "sha256": "91bd6070e9fc02770d81c3bdf326ab7304a38169f4e56413d0a157cc1cbd8882"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/mcp-toml.mjs",
+      "source": "plugins/osuite-claude/runtime/mcp-toml.mjs",
+      "size": 4656,
+      "mode": 420,
+      "sha256": "5c87b546afb7db5aabb179cb0b3a3bb72303df9715178c932f4afe3085db795a"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/outcome.mjs",
+      "source": "plugins/osuite-claude/runtime/outcome.mjs",
+      "size": 10879,
+      "mode": 420,
+      "sha256": "b43afcefabb77e33575111dc6d343e55eaa585b0312b8c4fddad81fa3cd311d2"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/package-scripts.mjs",
+      "source": "plugins/osuite-claude/runtime/package-scripts.mjs",
+      "size": 36214,
+      "mode": 420,
+      "sha256": "cace88fb2e2ba40a9b0a6a2e764d4b7852567ff9b83d3aeebfefd0e578d1e713"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/posture.mjs",
+      "source": "plugins/osuite-claude/runtime/posture.mjs",
+      "size": 19981,
+      "mode": 420,
+      "sha256": "4d9bfa2d6ae01dac57dc93d88df9bb3224b1169f192b19ce9d83f7bcf21f1d5a"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/project/pretool.mjs",
+      "source": "plugins/osuite-claude/runtime/project/pretool.mjs",
+      "size": 5427,
+      "mode": 420,
+      "sha256": "8b3a19fedead46c75ed0b65fc584c3b52ab0dee51206b4bd2041f2bc25972cd5"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/protocol.mjs",
+      "source": "plugins/osuite-claude/runtime/protocol.mjs",
+      "size": 13775,
+      "mode": 420,
+      "sha256": "3d33b55a22cdd606baefd037714ad9b75d1b84394634dc0aa2bc4f5039cc59ae"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/shell.mjs",
+      "source": "plugins/osuite-claude/runtime/shell.mjs",
+      "size": 28466,
+      "mode": 420,
+      "sha256": "db239696fa568ebdb60e57833b3bfccd9a4171e17511b90413f2b7f565f4bba2"
+    },
+    {
+      "path": "plugins/osuite-claude/runtime/state.mjs",
+      "source": "plugins/osuite-claude/runtime/state.mjs",
+      "size": 6133,
+      "mode": 420,
+      "sha256": "44b7c707c99d30fbfafa4df1eaf99be2e0635312f2b1a47183f35d9cbfb47fb5"
+    },
+    {
+      "path": "plugins/osuite-claude/skills/osuite/SKILL.md",
+      "source": "plugins/osuite-claude/skills/osuite/SKILL.md",
+      "size": 751,
+      "mode": 420,
+      "sha256": "5e4ed738036b0f535ab5a0152f94361aab6d088d6f3cbd0238888f9f1ce1ede5"
     },
     {
       "path": "plugins/osuite-codex-governance/.codex-plugin/plugin.json",

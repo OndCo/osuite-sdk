@@ -1,0 +1,15 @@
+{
+  "name": "osuite",
+  "displayName": "OSuite",
+  "version": "1.0.0",
+  "description": "Check Claude Code tool calls against your OSuite workspace rules and show requests for human approval.",
+  "author": {
+    "name": "Ond Holdings Inc.",
+    "email": "support@osuite.ai"
+  },
+  "repository": "https://github.com/OndCo/osuite-sdk",
+  "privacyPolicyUrl": "https://ond.cc/privacy",
+  "supportUrl": "https://github.com/OndCo/osuite-sdk/issues",
+  "network": { "hosts": ["studio.osuite.ai"] },
+  "license": "MIT"
+}

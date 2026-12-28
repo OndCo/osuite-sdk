@@ -1,0 +1,8 @@
+{
+  "name": "ondco",
+  "owner": { "name": "Ond Holdings Inc.", "email": "support@osuite.ai" },
+  "metadata": { "description": "Check Claude Code tool calls against your OSuite workspace rules." },
+  "plugins": [
+    { "name": "osuite", "source": "./plugins/osuite-claude" }
+  ]
+}

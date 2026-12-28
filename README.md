@@ -15,6 +15,17 @@ npx osuite@latest doctor
 
 Use `codex`, `cursor`, `sdk` or `mcp` in place of `claude`. Your browser opens once so you can approve the connection. `doctor` then says whether everything is in place. The [guide](https://docs.osuite.ai/docs/getting-started/connect) shows each step.
 
+## Use the Claude Code plugin instead
+
+If you prefer plugins, run these in Claude Code:
+
+```text
+/plugin install osuite --marketplace OndCo/osuite-sdk
+/osuite:connect
+```
+
+Use the plugin or `connect claude`, not both. The [plugin page](plugins/osuite-claude/README.md) lists what it runs, what it sends and how to remove it.
+
 ## Review calls to an MCP server you already use
 
 ```sh
@@ -68,7 +79,7 @@ npm run test:governed-tools   # Node.js 24 on macOS or Linux
 
 To try this source without replacing an installed copy, run `node /path/to/osuite-sdk/sdk/cli.js` in place of `osuite`.
 
-`source-manifest.json` lists every reviewed file with the SHA-256 of its exact bytes. It is an inventory, not a signature. `npm run build:plugin` rebuilds the Codex plugin, and the tests compare it with the copy here.
+`source-manifest.json` lists every reviewed file with the SHA-256 of its exact bytes. It is an inventory, not a signature. `npm run build:plugin` rebuilds the Codex plugin, and the tests compare it with the copy here. The Claude Code plugin is built in the product repository and copied here.
 
 ## More
 
