@@ -35,7 +35,8 @@ export function collectGitPublication(command, cwd = process.cwd(), env = proces
     }
     const urls = git(['remote', 'get-url', '--push', '--all', remote]).split(/\r?\n/);
     if (urls.length !== 1) return null;
-    const repository = /^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0]);
+    const address = ['git@github.com:', 'https://github.com/', 'ssh://git@github.com/'].find(prefix => urls[0].startsWith(prefix));
+    const repository = address && /^([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0].slice(address.length));
     if (!repository) return null;
     const commit = git(['rev-parse', '--verify', `refs/heads/${branch}^{commit}`]);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;

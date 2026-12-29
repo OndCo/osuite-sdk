@@ -5,7 +5,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/PreToolUse.mjs\"",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/PreToolUse.mjs"
+            ],
             "timeout": 60,
             "onFailure": "block"
           }
@@ -17,7 +20,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/PostToolUse.mjs\"",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/PostToolUse.mjs"
+            ],
             "timeout": 60
           }
         ]
@@ -28,7 +34,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/SessionStart.mjs\"",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/SessionStart.mjs"
+            ],
             "timeout": 60
           }
         ]
@@ -39,7 +48,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/Stop.mjs\"",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/Stop.mjs"
+            ],
             "timeout": 60
           }
         ]
@@ -50,7 +62,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/PostToolUse.mjs\"",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/PostToolUse.mjs"
+            ],
             "timeout": 60
           }
         ]

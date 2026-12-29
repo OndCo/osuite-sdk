@@ -25,16 +25,16 @@
     {
       "path": ".github/dependabot.yml",
       "source": "scripts/sdk-release/template/.github/dependabot.yml",
-      "size": 368,
+      "size": 463,
       "mode": 420,
-      "sha256": "c33f41f23ed6ac5358c7a33800203dd473edce26e06127c3809080fa2a15b223"
+      "sha256": "fff820387530c812d26c577479f69f9f94b754c98a67114e8a673bc228d88bd4"
     },
     {
       "path": ".github/workflows/ci.yml",
       "source": "scripts/sdk-release/template/.github/workflows/ci.yml",
-      "size": 2671,
+      "size": 2800,
       "mode": 420,
-      "sha256": "ef453e45c2da06f19b216d93e929c3f521a47e3c85611d379e6ad32064feccdc"
+      "sha256": "270d60ce332bfe277587a5ca4b8c79e5cee907698a7dd94fd936e67f5aa6b3b6"
     },
     {
       "path": ".github/workflows/codeql.yml",
@@ -447,7 +447,7 @@
       "source": "plugins/osuite-claude/.claude-plugin/plugin.json",
       "size": 513,
       "mode": 420,
-      "sha256": "c3b8fccc495a98172dc2e11e3dbd32cb77af8f0a4363751bd478d84dce83e784"
+      "sha256": "78275d9a5912d2cd7a0c167527b3727f3a6ed80fcb13c460c6899c96df761e20"
     },
     {
       "path": "plugins/osuite-claude/LICENSE",
@@ -529,9 +529,9 @@
     {
       "path": "plugins/osuite-claude/hooks/hooks.json",
       "source": "plugins/osuite-claude/hooks/hooks.json",
-      "size": 1182,
+      "size": 1427,
       "mode": 420,
-      "sha256": "1ff22aafb1f1bb832d5538b4105a8d25df3d31d067d5cc911775892f81356c99"
+      "sha256": "09645a246485c98b41c38c735fb5d110cd7bf19096e4c6c766ce215eae316012"
     },
     {
       "path": "plugins/osuite-claude/runtime/admission.mjs",
@@ -543,9 +543,9 @@
     {
       "path": "plugins/osuite-claude/runtime/coding-agent-facts.mjs",
       "source": "plugins/osuite-claude/runtime/coding-agent-facts.mjs",
-      "size": 12985,
+      "size": 13009,
       "mode": 420,
-      "sha256": "437088b4e2272a5cda3208aa5bab76f549f654424db8d05afa423353092e1f5c"
+      "sha256": "3e6c40f65bd3b640bd382acda47c8f6894243ac57b51ce1e57d8f74a56966131"
     },
     {
       "path": "plugins/osuite-claude/runtime/command-form.mjs",
@@ -585,9 +585,9 @@
     {
       "path": "plugins/osuite-claude/runtime/git.mjs",
       "source": "plugins/osuite-claude/runtime/git.mjs",
-      "size": 13465,
+      "size": 13560,
       "mode": 420,
-      "sha256": "2d6fa56f9a1e546b3431962bf792e767e8c2bf7a056bcbfd45dd6fff29116d19"
+      "sha256": "2b2c3c5dc6f879f81ed72b645927aafc0d82842bd57f981a190d4d4ec66d3d90"
     },
     {
       "path": "plugins/osuite-claude/runtime/hook.mjs",
@@ -606,9 +606,9 @@
     {
       "path": "plugins/osuite-claude/runtime/mcp-destination.mjs",
       "source": "plugins/osuite-claude/runtime/mcp-destination.mjs",
-      "size": 15270,
+      "size": 15294,
       "mode": 420,
-      "sha256": "91bd6070e9fc02770d81c3bdf326ab7304a38169f4e56413d0a157cc1cbd8882"
+      "sha256": "7b82c99b51f948f5c2be37aebc7322f6c5e8df34ac40ce2a8e2b3379b97bea55"
     },
     {
       "path": "plugins/osuite-claude/runtime/mcp-toml.mjs",
@@ -732,9 +732,9 @@
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
       "source": "plugins/osuite-codex-governance/hooks/osuite_runtime.mjs",
-      "size": 302030,
+      "size": 302175,
       "mode": 420,
-      "sha256": "70857e7d9238c7b998996dd8f6765e4343f58b667096f80d5a410c52480a479d"
+      "sha256": "5b9f6ebbb5ad10593640bcd4b952494a723c3f2306f3e3b519535985e1978a1e"
     },
     {
       "path": "plugins/osuite-codex-governance/hooks/osuite_session.mjs",
@@ -2006,9 +2006,9 @@
     {
       "path": "sdk/runtime/coding-agent-facts.mjs",
       "source": "sdk/runtime/coding-agent-facts.mjs",
-      "size": 12985,
+      "size": 13009,
       "mode": 420,
-      "sha256": "437088b4e2272a5cda3208aa5bab76f549f654424db8d05afa423353092e1f5c"
+      "sha256": "3e6c40f65bd3b640bd382acda47c8f6894243ac57b51ce1e57d8f74a56966131"
     },
     {
       "path": "sdk/runtime/command-form.mjs",
@@ -2055,9 +2055,9 @@
     {
       "path": "sdk/runtime/git.mjs",
       "source": "sdk/runtime/git.mjs",
-      "size": 13465,
+      "size": 13560,
       "mode": 420,
-      "sha256": "2d6fa56f9a1e546b3431962bf792e767e8c2bf7a056bcbfd45dd6fff29116d19"
+      "sha256": "2b2c3c5dc6f879f81ed72b645927aafc0d82842bd57f981a190d4d4ec66d3d90"
     },
     {
       "path": "sdk/runtime/hook.mjs",
@@ -2076,9 +2076,9 @@
     {
       "path": "sdk/runtime/mcp-destination.mjs",
       "source": "sdk/runtime/mcp-destination.mjs",
-      "size": 15270,
+      "size": 15294,
       "mode": 420,
-      "sha256": "91bd6070e9fc02770d81c3bdf326ab7304a38169f4e56413d0a157cc1cbd8882"
+      "sha256": "7b82c99b51f948f5c2be37aebc7322f6c5e8df34ac40ce2a8e2b3379b97bea55"
     },
     {
       "path": "sdk/runtime/mcp-proxy-http.mjs",

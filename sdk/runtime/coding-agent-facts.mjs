@@ -39,7 +39,7 @@ function copyOperands(args, operands) {
 function readHost(value) {
   if (typeof value !== 'string') return null;
   try {
-    const url = new URL(value.includes('://') ? value : `https://${value}`);
+    const url = value.includes('://') ? new URL(value) : new URL('//' + value, 'https://localhost');
     if (!['http:', 'https:', 'ftp:', 'ssh:', 'sftp:'].includes(url.protocol) || !url.hostname) return null;
     return { host: url.hostname.toLowerCase().replace(/\.$/, ''), pathname: url.pathname.toLowerCase() };
   } catch { return null; }

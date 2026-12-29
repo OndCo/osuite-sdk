@@ -180,7 +180,7 @@ async function claude(ctx) {
       const alias = scope === 'plugin' ? key.replace(/[^a-zA-Z0-9_-]/g, '_') : key.replace(/[. ]/g, '_');
       if ((explicit ? key : alias) === name && !layers.some(item => item.key === key)) {
         if (provided) {
-          requireConfig(['http', 'streamable-http', 'sse'].includes(def?.type) && /^https:\/\//i.test(def.url)
+          requireConfig(['http', 'streamable-http', 'sse'].includes(def?.type) && String(def.url).toLowerCase().startsWith('https://')
             && !['command', 'args', 'env', 'headersHelper'].some(field => Object.hasOwn(def, field)));
         }
         layers.push({ key, def, source: scope === 'local' ? 'project' : scope });

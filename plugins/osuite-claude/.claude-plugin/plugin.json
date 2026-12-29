@@ -1,7 +1,7 @@
 {
   "name": "osuite",
   "displayName": "OSuite",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Check Claude Code tool calls against your OSuite workspace rules and show requests for human approval.",
   "author": {
     "name": "Ond Holdings Inc.",

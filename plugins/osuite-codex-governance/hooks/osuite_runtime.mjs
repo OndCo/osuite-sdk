@@ -569,7 +569,7 @@ async function claude(ctx) {
       const alias = scope === "plugin" ? key.replace(/[^a-zA-Z0-9_-]/g, "_") : key.replace(/[. ]/g, "_");
       if ((explicit ? key : alias) === name && !layers.some((item) => item.key === key)) {
         if (provided2) {
-          requireConfig(["http", "streamable-http", "sse"].includes(def?.type) && /^https:\/\//i.test(def.url) && !["command", "args", "env", "headersHelper"].some((field) => Object.hasOwn(def, field)));
+          requireConfig(["http", "streamable-http", "sse"].includes(def?.type) && String(def.url).toLowerCase().startsWith("https://") && !["command", "args", "env", "headersHelper"].some((field) => Object.hasOwn(def, field)));
         }
         layers.push({ key, def, source: scope === "local" ? "project" : scope });
       }
@@ -1684,7 +1684,8 @@ function collectGitPublication(command, cwd = process.cwd(), env = process.env) 
     }
     const urls = git(["remote", "get-url", "--push", "--all", remote]).split(/\r?\n/);
     if (urls.length !== 1) return null;
-    const repository = /^(?:git@github\.com:|https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0]);
+    const address = ["git@github.com:", "https://github.com/", "ssh://git@github.com/"].find((prefix) => urls[0].startsWith(prefix));
+    const repository = address && /^([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*?)(?:\.git)?$/.exec(urls[0].slice(address.length));
     if (!repository) return null;
     const commit = git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
@@ -3161,7 +3162,7 @@ function copyOperands(args, operands) {
 function readHost(value) {
   if (typeof value !== "string") return null;
   try {
-    const url = new URL(value.includes("://") ? value : `https://${value}`);
+    const url = value.includes("://") ? new URL(value) : new URL("//" + value, "https://localhost");
     if (!["http:", "https:", "ftp:", "ssh:", "sftp:"].includes(url.protocol) || !url.hostname) return null;
     return { host: url.hostname.toLowerCase().replace(/\.$/, ""), pathname: url.pathname.toLowerCase() };
   } catch {
