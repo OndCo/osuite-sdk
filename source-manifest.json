@@ -23,11 +23,25 @@
       "sha256": "9bf33d3ebc1ed3d74eff6c933f738712384b92bf28c253a5ca27288f697e5b9d"
     },
     {
+      "path": ".github/dependabot.yml",
+      "source": "scripts/sdk-release/template/.github/dependabot.yml",
+      "size": 368,
+      "mode": 420,
+      "sha256": "c33f41f23ed6ac5358c7a33800203dd473edce26e06127c3809080fa2a15b223"
+    },
+    {
       "path": ".github/workflows/ci.yml",
       "source": "scripts/sdk-release/template/.github/workflows/ci.yml",
       "size": 2671,
       "mode": 420,
       "sha256": "ef453e45c2da06f19b216d93e929c3f521a47e3c85611d379e6ad32064feccdc"
+    },
+    {
+      "path": ".github/workflows/codeql.yml",
+      "source": "scripts/sdk-release/template/.github/workflows/codeql.yml",
+      "size": 726,
+      "mode": 420,
+      "sha256": "8e835238bef54a22bfed0c6296b42ae7fa0835420f8689b4303baa50a5de351f"
     },
     {
       "path": ".github/workflows/publish.yml",
@@ -46,9 +60,9 @@
     {
       "path": "CONTRIBUTING.md",
       "source": "scripts/sdk-release/template/CONTRIBUTING.md",
-      "size": 986,
+      "size": 1280,
       "mode": 420,
-      "sha256": "34cc21df69a2f62daa8906fc4b57f78b604f38ed58fefa4118b0538ac0fe3667"
+      "sha256": "e89c1c83ad240aa29d261c4540fee6d0c723fb909bf28b535d76e4706736fa1b"
     },
     {
       "path": "Formula/osuite.rb",

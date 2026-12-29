@@ -11,6 +11,11 @@ Add regression cases for denial, missing evidence, timeouts and replay, not just
 successful requests. Test temporary projects; do not enable your everyday Hook
 as part of a test script.
 
+- Every major new feature must include automated tests for both positive and
+  negative cases in the same PR. List the test file paths and results in the PR.
+- Resolve any new CodeQL alerts before submitting a change. For each false
+  positive, explain in the PR why the alert does not apply.
+
 The maintained source is synchronized from an explicitly reviewed product
 manifest. Maintainers must bring accepted patches into that manifest before
 the next release, so an export cannot silently overwrite a contribution. Public
