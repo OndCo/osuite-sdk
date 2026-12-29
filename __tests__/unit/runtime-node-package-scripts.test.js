@@ -755,9 +755,14 @@ it('lists local prepare hooks and skips global registry installs', () => {
 
 it('bounds repeated visits to a large script with forwarded arguments', () => {
   put({ x: 'echo ' + 'a'.repeat(900000) });
-  const start = performance.now();
-  expect(namesOf('npm run x a; '.repeat(1000))).toEqual(['x']);
-  expect(performance.now() - start).toBeLessThan(300);
+  // Compare with a single visit: a limit in milliseconds depends on how busy the computer is.
+  const best = visits => Math.min(...Array.from({ length: 5 }, () => {
+    const start = performance.now();
+    expect(namesOf('npm run x a; '.repeat(visits))).toEqual(['x']);
+    return performance.now() - start;
+  }));
+  best(1);
+  expect(best(1000) / best(1)).toBeLessThan(9);
 });
 
 it('stays quick on a script that was written to slow credential detection down', () => {

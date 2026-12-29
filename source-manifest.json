@@ -270,9 +270,9 @@
     {
       "path": "__tests__/unit/runtime-node-package-scripts.test.js",
       "source": "__tests__/unit/runtime-node-package-scripts.test.js",
-      "size": 44700,
+      "size": 44921,
       "mode": 420,
-      "sha256": "ea14884de66f3e9f6b219c90e9dc42523d80a0c5bc2e68e7f845cd9a45e4f137"
+      "sha256": "06b663208132c6ddeeaaf68c90f8744ee62dc77aebc6500166082fbe5a058098"
     },
     {
       "path": "__tests__/unit/runtime-node-plugin.test.js",
