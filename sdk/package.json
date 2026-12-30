@@ -1,6 +1,6 @@
 {
   "name": "osuite",
-  "version": "3.3.1",
+  "version": "3.4.0",
   "description": "OSuite governed action SDK for AI agents. Approve, replay, prove, and verify runtime decisions.",
   "type": "module",
   "publishConfig": {
@@ -48,6 +48,8 @@
     "workspace-window.mjs",
     "WORKSPACE_WINDOWS.md",
     "machineSetup.mjs",
+    "scan.mjs",
+    "scanRules.mjs",
     "onboardingCli.js",
     "credentials.js",
     "installationIdentity.js",

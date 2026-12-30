@@ -79,7 +79,7 @@ npm run test:governed-tools   # Node.js 24 on macOS or Linux
 
 To try this source without replacing an installed copy, run `node /path/to/osuite-sdk/sdk/cli.js` in place of `osuite`.
 
-`source-manifest.json` lists every reviewed file with the SHA-256 of its exact bytes. It is an inventory, not a signature. `npm run build:plugin` rebuilds the Codex plugin, and the tests compare it with the copy here. The Claude Code plugin is built in the product repository and copied here.
+`source-manifest.json` lists every reviewed file with the SHA-256 of its exact bytes. It is an inventory, not a signature. `npm run build:plugin` rebuilds the Codex plugin and `node scripts/build-claude-plugin.mjs` the Claude Code plugin. The tests compare both with the copies here.
 
 ## More
 

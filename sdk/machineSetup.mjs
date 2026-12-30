@@ -15,7 +15,7 @@ const HOSTS = {
   claude: { label: 'Claude Code', binary: 'claude', folder: '.claude', override: 'CLAUDE_CONFIG_DIR', file: 'settings.json' },
   codex: { label: 'Codex', binary: 'codex', folder: '.codex', override: 'CODEX_HOME', file: 'hooks.json' },
 };
-const MANAGED = {
+export const MANAGED = {
   claude: { darwin: '/Library/Application Support/ClaudeCode/managed-settings.json',
     linux: '/etc/claude-code/managed-settings.json', win32: 'C:\\Program Files\\ClaudeCode\\managed-settings.json' },
   codex: { darwin: '/etc/codex/requirements.toml', linux: '/etc/codex/requirements.toml' },
@@ -67,8 +67,10 @@ export function detectHosts(env = process.env) {
 
 /** An administrator can already run these checks, or keep every other hook out. */
 export function managedPolicy(runtime, files = MANAGED) {
-  let text;
-  try { text = readText(files[runtime]?.[process.platform] || '') || ''; } catch { return null; }
+  try { return policyIn(readText(files[runtime]?.[process.platform] || '')); } catch { return null; }
+}
+
+export function policyIn(text) {
   if (/osuite/i.test(text)) return 'osuite';
   return /"allowManagedHooksOnly"\s*:\s*true|^\s*allow_managed_hooks_only\s*=\s*true/m.test(text) ? 'locked' : null;
 }
@@ -243,11 +245,13 @@ export function removeMachineSetup({ env = process.env } = {}) {
 /** Whether the coding agent already asks OSuite in every project. */
 export function installedForComputer(runtime, env = process.env) {
   if (!MACHINE_RUNTIMES.includes(runtime)) return false;
+  try { return hasMachineHooks(parseSettings(readText(hostFile(runtime, env)))); } catch { return false; }
+}
+
+export function hasMachineHooks(settings) {
   const root = machineRoot();
-  try {
-    return Object.values(parseSettings(readText(hostFile(runtime, env))).hooks || {}).flat()
-      .some(group => (group?.hooks || []).some(hook => pointsHere(hook, root)));
-  } catch { return false; }
+  return Object.values(settings.hooks || {}).flat()
+    .some(group => (group?.hooks || []).some(hook => pointsHere(hook, root)));
 }
 
 const PROJECT_FOLDERS = Object.values(RUNTIME_HOOKS).map(spec => spec.dir);

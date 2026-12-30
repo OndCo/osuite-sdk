@@ -45,6 +45,22 @@ describe('atomic credential helper', () => {
     expect(() => readCredentialFile(root, relative)).toThrow(/symlink/);
   });
 
+  it.skipIf(process.platform === 'win32')('finds no credentials in a folder of another user, and trusts none that lie there', () => {
+    const root = fixture();
+    const relative = '.osuite/.env';
+    vi.spyOn(process, 'getuid').mockReturnValue(process.getuid() + 1);
+    expect(readCredentialFile(root, relative)).toBeNull();
+    expect(inspectCredentialFile(root, relative)).toMatchObject({ exists: false, safe: true });
+    expect(() => writeCredentialFile(root, relative, 'OSUITE_API_KEY=fixture\n')).toThrow(/ownership/);
+    fs.mkdirSync(path.join(root, '.osuite'));
+    expect(readCredentialFile(root, relative)).toBeNull();
+    fs.symlinkSync('/nonexistent', path.join(root, relative));
+    expect(() => readCredentialFile(root, relative)).toThrow(/ownership/);
+    fs.rmSync(path.join(root, relative));
+    fs.writeFileSync(path.join(root, relative), 'OSUITE_API_KEY=fixture\n', { mode: 0o600 });
+    expect(() => readCredentialFile(root, relative)).toThrow(/ownership/);
+  });
+
   it('does not invoke repository-configured filesystem monitors while inspecting credentials', () => {
     const root = fixture();
     const git = (...args) => execFileSync('git', ['-C', root, ...args], { stdio: 'pipe', env: { PATH: process.env.PATH, HOME: root } });

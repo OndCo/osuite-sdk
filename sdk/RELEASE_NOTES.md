@@ -1,3 +1,8 @@
+# SDK 3.4.0
+
+- **See what your agents can already do.** `osuite scan` reads the settings of Claude Code, Codex and Cursor for this computer and for the projects they know. It lists what goes ahead without anyone being asked, such as a refund, a push or a deployment, and names the file, line and rule behind each one. It needs no account, changes nothing and sends nothing. Add a folder to check only that folder, and `--json` for a report that a program can read.
+- `osuite mcp-proxy` now starts in a folder that belongs to another user, such as the root-owned working directory of a hardened container, when the credentials come from the environment. It still refuses a credential file that lies in such a folder.
+
 # SDK 3.3.1
 
 - The Cursor hooks now work in the Grok Build terminal. Before, they refused every shell command there. Turn on `cursor_hook_entries` in Grok's settings and trust the project folder, or the terminal passes over the hooks without a message. `osuite connect cursor` now says so.

@@ -95,10 +95,15 @@ function sharedProjectRoot(root, stat, relative, create) {
 function safePath(projectRoot, relativePath, { create = false } = {}) {
   const project = fs.realpathSync(projectRoot);
   const relative = projectPath(project, relativePath);
+  const logicalPath = relative.split(path.sep).join('/');
+  // A hardened container runs in a folder that root owns. Without a file there,
+  // nothing is read, and the credentials come from the environment.
+  if (!create && !owned(metadata(project)) && !metadata(path.join(project, relative))) {
+    return { project, relativePath: logicalPath, stat: null };
+  }
   const projectStat = checkDirectory(project, { allowGroupWrite: true });
   const shared = POSIX && (projectStat.mode & 0o020) !== 0;
   const root = shared ? sharedProjectRoot(project, projectStat, relative, create) : project;
-  const logicalPath = relative.split(path.sep).join('/');
   if (!root) return { project, relativePath: logicalPath, stat: null };
   const absolute = path.join(root, relative);
   let directory = root;

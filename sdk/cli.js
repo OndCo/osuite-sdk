@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { DEFAULT_BASE_URL, normalizedBaseUrl, startDeviceConnect as startDevice, pollDevice, acknowledgeDevice, assertConnectionCredentialScope } from './cli/deviceConnect.mjs';
 import { helpText, registry, management, confirmable } from './cli/registry.mjs';
 import { parse, topics, agentGuide } from './cli/parser.mjs';
 import { deviceStep, displayStep, missingSession, scoped, waitMs, handoff } from './cli/handoff.mjs';
@@ -75,7 +76,6 @@ const GIT_OBSERVATION_RISKS = {
 };
 const PUBLIC_FILE_HOST_HINTS = ['transfer.sh', 'file.io', 'tmpfiles.org', '0x0.st', 'ufile.io', 'gofile.io', 'wetransfer.com'];
 const SECURITY_CONTROL_WEAKENING_RE = /(\bspctl\b[\s\S]*(--master-disable|--global-disable|--disable)|\bcsrutil\b[\s\S]*\bdisable\b|Set-MpPreference[\s\S]*Disable(?:RealtimeMonitoring|BehaviorMonitoring|IOAVProtection)[\s\S]*(true|\$true|1)|netsh\s+advfirewall\s+set\s+allprofiles\s+state\s+off|\bsystemctl\b[\s\S]*\b(stop|disable|mask)\b[\s\S]*(auditd|falcon|crowdstrike|osquery|defender|mdatp|sentinel|carbonblack|firewalld|ufw)|\bufw\b[\s\S]*\bdisable\b)/i;
-const DEFAULT_BASE_URL = 'https://studio.osuite.ai';
 // The Studio this shell names, or the one this computer is already connected to.
 const usualStudio = () => readConfig(SHELL_ENV).baseUrl || computerSetup(machineRoot())?.baseUrl || DEFAULT_BASE_URL;
 const CLI_CREDENTIAL_PATHS = [...CREDENTIAL_PATHS, MCP_ENV_PATH, TERMINAL_ENV_PATH];
@@ -212,10 +212,6 @@ function requireClient() {
   const config = readConfig();
   if (!config.baseUrl || !config.apiKey) throw disconnected();
   return new OSuite(config);
-}
-
-function normalizedBaseUrl(value) {
-  return String(value || DEFAULT_BASE_URL).replace(/\/$/, '');
 }
 
 function sanitizeRuntimeTarget(value, fallback = 'auto') {
@@ -384,55 +380,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postJson(url, body, timeoutMs = 15000) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body || {}),
-    signal: AbortSignal.timeout(timeoutMs),
-    redirect: 'error',
-  });
-  const text = await response.text();
-  let payload = {};
-  if (text) {
-    try {
-      payload = JSON.parse(text);
-    } catch {
-      payload = { raw: text };
-    }
-  }
-  return { response, payload };
-}
-
-async function startDeviceConnect({ baseUrl, runtime, agentId, previousKey, installationId, onboarding, sample, requests, expectedOrgId, projectRoot = process.cwd(), installScope }) {
-  const { response, payload } = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/start`, {
-    runtime,
-    agent_id: agentId,
-    ...(installationId ? { installation_id: installationId } : {}),
-    project_root: projectRoot,
-    ...(installScope ? { install_scope: installScope } : {}),
-    protocol_version: 2,
-    client_version: pkg.version,
-    ...(previousKey ? { previous_key: previousKey } : {}),
-    ...(onboarding ? { onboarding: true, sample_only: Boolean(sample), runtime_requests: requests || [] } : {}),
-    ...(expectedOrgId ? { expected_org_id: expectedOrgId } : {}),
-  });
-  if (!response.ok) {
-    const failure = { status: response.status, code: payload.code, retryAfter: response.headers.get('retry-after') };
-    if (onboarding) {
-      const reasons = {
-        DEVICE_CONNECT_V2_DISABLED: 'Studio has not enabled terminal enrollment. Check Setup Status or ask your workspace administrator.',
-        LOCAL_DEMO_REQUIRED: 'Use osuite demo with a loopback Studio running in local Demo mode.',
-      };
-      throw Object.assign(new Error(reasons[payload.code] || `Could not start terminal enrollment (HTTP ${response.status}).`), { ...failure, publicOnboardingError: true });
-    }
-    throw Object.assign(new Error(`Could not start the browser handoff (HTTP ${response.status}).`), failure);
-  }
-  if (!payload.device_code || !payload.poll_token || !payload.user_code) {
-    throw new Error('Studio did not return a complete device-connect payload.');
-  }
-  return payload;
-}
+const startDeviceConnect = options => startDevice(options, pkg.version);
 
 // Opens the handoff in the browser, as `gh auth login` does. Not with
 // --no-browser or OSUITE_NO_BROWSER=1, in CI, over SSH, without a terminal or
@@ -469,10 +417,7 @@ async function pollDeviceConnect({ baseUrl, deviceCode, pollToken, timeoutMs, in
   while (Date.now() < deadline) {
     let result;
     try {
-      result = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/poll`, {
-        device_code: deviceCode,
-        poll_token: pollToken,
-      }, Math.max(1, Math.min(15000, deadline - Date.now())));
+      result = await pollDevice(baseUrl, { device_code: deviceCode, poll_token: pollToken }, Math.max(1, Math.min(15000, deadline - Date.now())));
     } catch (error) {
       checkIdentity();
       // The time was up while this check was on its way.
@@ -531,10 +476,7 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
     validateLive();
     let result;
     try {
-      result = await postJson(`${normalizedBaseUrl(baseUrl)}/api/onboarding/device-connect/ack`, {
-        protocol_version: 2, device_code: session.device_code, poll_token: session.poll_token,
-        key_id: credential.key_id, ack_token: credential.ack_token,
-      });
+      result = await acknowledgeDevice(baseUrl, session, credential);
     } catch {
       checkIdentity();
       // A lost response may mean the transaction committed. Retry the same receipt.
@@ -565,19 +507,6 @@ async function finalizeDeviceConnect(journal, journalPath, validateLive) {
     await sleep(100 * (attempt + 1));
   }
   throw new Error('Could not confirm finalization. The recovery journal is saved; rerun the same osuite connect command to resume safely.');
-}
-
-function assertConnectionCredentialScope(credential, { baseUrl, runtime, agentId }) {
-  const adapter = { codex: 'codex_hooks', claude: 'claude_code_hooks', cursor: 'cursor_hooks' }[runtime] || runtime;
-  const env = credential?.env;
-  if (credential?.protocol_version !== 2 || !env || !credential.key_id || !credential.ack_token
-    || !env.OSUITE_API_KEY || !env.OSUITE_PRIVATE_KEY_BASE64
-    || typeof env.OSUITE_BASE_URL !== 'string' || normalizedBaseUrl(env.OSUITE_BASE_URL) !== baseUrl
-    || env.OSUITE_AGENT_ID !== agentId || env.OSUITE_RUNTIME_ADAPTER_ID !== adapter
-    || (credential.runtime !== undefined && credential.runtime !== runtime)
-    || (credential.agent_id !== undefined && credential.agent_id !== agentId)) {
-    throw new Error('Delivered credentials do not match this connection. No acknowledgement or local replacement was attempted; inspect this enrollment in Studio.');
-  }
 }
 
 function projectFilePath(relativePath) {
@@ -2153,6 +2082,14 @@ async function dispatch({ entry, args, sub, raw, personal, onWait }) {
   if (command === 'uninstall') return uninstall(args);
   if (['login', 'setup', 'test', 'demo'].includes(command)) {
     const sample = command === 'demo';
+    if (command === 'setup' && !opts.json && !args.resume) {
+      try {
+        const { scan, countText, things } = await import('./scan.mjs');
+        const { findings, not_read } = scan(undefined, { budget: 1500 });
+        const { size } = things(findings);
+        if (size && !not_read.length) io.progress(countText(size, ' today') + ' See them with osuite scan.');
+      } catch { /* A settings scan must never interrupt setup. */ }
+    }
     if (command === 'login' && !args.resume && !projectSetup()) {
       const detected = detectProjectRuntimes(process.cwd());
       const asked = typeof args.runtimes === 'string' ? args.runtimes.split(',') : Object.keys(detected).filter(runtime => detected[runtime]);
@@ -2257,6 +2194,10 @@ async function main() {
   if (command === 'records') {
     const { checkRecords } = await import('./cli/records.mjs');
     return checkRecords(parsed, io);
+  }
+  if (command === 'scan') {
+    const { runScan } = await import('./scan.mjs');
+    return runScan(parsed, io);
   }
   if (command === 'payments') {
     const { checkPayments } = await import('./cli/payments.mjs');

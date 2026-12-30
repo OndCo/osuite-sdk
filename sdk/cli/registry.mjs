@@ -51,6 +51,7 @@ const exportFields = [
 export const confirmable = new Set(['policies create', 'policies edit', 'policies delete',
   'policies export-preapprovals add', 'keys create', 'runtimes posture set']);
 const flags = {
+  scan: [value('output', 'Save all findings in a new private JSON file.', null, 'o')],
   'policies create': [...policy, value('policy-type', 'Required policy type.')],
   'policies edit': [...policy, value('policy-type', 'Optional check against the existing type. The type cannot change.')],
   'policies export-preapprovals add': [body, ...exportFields],
@@ -182,7 +183,7 @@ const examples = {
 
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
-  'Get started': 'setup login connect status doctor test uninstall',
+  'Get started': 'scan setup login connect status doctor test uninstall',
   Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds payments records',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
@@ -232,7 +233,7 @@ function add(path, summary, usage = '', aliases = []) {
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   const person = confirmable.has(path) || ['login', 'setup', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
   registry.push({ path, aliases, summary, ...(person && { person }), ...(fields[path] && { fields: fields[path].split(' ') }), ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...(['refunds', 'payments', 'records'].includes(handler) ? checkGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    flags: [...(['refunds', 'payments', 'records', 'scan'].includes(handler) ? checkGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -241,6 +242,7 @@ add('completion', 'Generate shell completion scripts.', '<shell>');
 for (const shell of ['bash', 'zsh', 'fish', 'powershell']) add(`completion ${shell}`, `Generate completion for ${shell}.`);
 add('help', 'Show help for a command.', '[command]');
 add('version', 'Print the installed CLI version.', '', ['--version', '-v']);
+add('scan', 'Show what coding agents can do without asking.', '[DIR] [-o FILE] [--json]');
 add('setup', 'Connect Claude Code and Codex for every project on this computer.', '[--runtimes LIST] [--no-browser] [--no-test]');
 add('uninstall', 'Remove the setup of this computer or this project.', '[--project-only] [--yes]');
 add('login', 'Approve this terminal in Studio and set up only this project.', '[--runtimes LIST] [--no-browser] [--yes] [--test|--no-test]');
@@ -410,6 +412,10 @@ export function helpText(entry, version) {
     if (entry.auth !== 'none') {
       lines.push('', 'Identity  ' + entry.auth + (entry.offlineFlag ? ' (none with --' + entry.offlineFlag + ')' : ''));
     }
+    if (entry.handler === 'scan') lines.push('',
+      'Read local settings for this computer and known projects. Supply DIR to check only that folder.',
+      'Project rules count as if you already trust the folder. Choices made inside a session or on its command line are not in these files.',
+      'Exit codes are 0 for no findings, 1 for findings or unread settings, and 2 for invalid arguments.');
     if (entry.handler === 'records') lines.push('',
       'Supply the JSON array from the Agent Governance Toolkit mcp-receipt-governed ReceiptStore.export() in issue order.',
       'Obtain issuer keys independently. No account or network connection is needed.',

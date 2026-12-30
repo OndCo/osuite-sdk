@@ -980,10 +980,13 @@ function sharedProjectRoot(root, stat, relative, create) {
 function safePath(projectRoot2, relativePath, { create = false } = {}) {
   const project = fs2.realpathSync(projectRoot2);
   const relative = projectPath(project, relativePath);
+  const logicalPath = relative.split(path3.sep).join("/");
+  if (!create && !owned(metadata(project)) && !metadata(path3.join(project, relative))) {
+    return { project, relativePath: logicalPath, stat: null };
+  }
   const projectStat = checkDirectory(project, { allowGroupWrite: true });
   const shared = POSIX && (projectStat.mode & 16) !== 0;
   const root = shared ? sharedProjectRoot(project, projectStat, relative, create) : project;
-  const logicalPath = relative.split(path3.sep).join("/");
   if (!root) return { project, relativePath: logicalPath, stat: null };
   const absolute = path3.join(root, relative);
   let directory = root;

@@ -4,7 +4,15 @@ An AI agent asks before it acts. You approve one exact action, it runs once, and
 
 This package holds the OSuite SDK, the command line and the hooks for Claude Code, Codex and Cursor. It has no runtime dependencies. [OSuite Studio](https://studio.osuite.ai), where people set the rules and approve, is a separate service.
 
-Run this in a terminal:
+See what your agents can already do without asking you:
+
+```bash
+npx osuite@latest scan
+```
+
+It reads the settings of Claude Code, Codex and Cursor on this computer and shows the file and line behind each finding. It needs no account, changes nothing and sends nothing.
+
+To have a person asked first, run this in a terminal:
 
 ```bash
 npx osuite@latest
