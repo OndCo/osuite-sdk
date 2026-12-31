@@ -50,6 +50,12 @@ const exportFields = [
 ];
 export const confirmable = new Set(['policies create', 'policies edit', 'policies delete',
   'policies export-preapprovals add', 'keys create', 'runtimes posture set']);
+const reconciliation = [
+  bool('studio', 'Use workspace actions in place of the file. Set OSUITE_BASE_URL and OSUITE_API_KEY.'),
+  bool('report', 'Send the comparison to Studio. Requires --studio and an Admin API key.'),
+  option('action-type', 'repeat', 'Also look for completed actions of this type missing from the target. Repeat for more types.', []),
+  value('source', 'Stable account label for Studio. Never use an account number or key.'),
+];
 const flags = {
   scan: [value('output', 'Save all findings in a new private JSON file.', null, 'o')],
   'policies create': [...policy, value('policy-type', 'Required policy type.')],
@@ -87,12 +93,14 @@ const flags = {
     value('output', 'Save all findings in a new private JSON file.', null, 'o'),
   ],
   'payments check': [
+    ...reconciliation,
     option('statement', 'repeat', 'Read a local camt.053 XML file. Supply one to 31 statements.', []),
     value('columns', 'Map fields to file headers, for example payment_id=Reference,amount=Total.'),
     number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
     value('output', 'Save all findings in a new private JSON file.', null, 'o'),
   ],
   'refunds check': [
+    ...reconciliation,
     value('from', 'Choose the first UTC date or a timestamp with a time zone. This is required.'),
     value('to', 'Include this entire UTC date or stop at a timestamp with a time zone. The default is now.'),
     value('id-field', 'Read the customer refund ID from this Stripe metadata key. The default is refund_id.', 'refund_id'),

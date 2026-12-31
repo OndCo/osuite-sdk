@@ -24,7 +24,7 @@ The API key authenticates requests. Signing happens locally. The plugin fetches 
 
 Checks can include full commands, paths (including your home directory), search terms, URLs, arguments, input digests and payment codes. The plugin can read package scripts, Git metadata and MCP configuration. Studio may receive scripts, repository, branch, commit and server details.
 
-Edits usually appear as lengths and hashes. Rules can request specific MCP arguments. Full input capture sends more detail. Keep secrets out of tool arguments. The plugin stores cached rules, pending reviews and receipts in temporary storage.
+When the plugin shortens a large payment call, Studio receives the payee, the recipient’s account, the amount and the currency of each payment. Notes stay out. Edits usually appear as lengths and hashes. Rules can request specific MCP arguments. Full input capture sends more detail. Keep secrets out of tool arguments. The plugin stores cached rules, pending reviews and receipts in temporary storage.
 
 ## What if Studio is unreachable?
 

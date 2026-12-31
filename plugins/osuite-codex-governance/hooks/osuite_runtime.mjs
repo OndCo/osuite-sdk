@@ -84,6 +84,7 @@ async function readJsonBody(response, limit2) {
 }
 var ALREADY_RECORDED = "HOOK_OPERATION_ALREADY_RECORDED";
 var BLOCKED_BY_RULE = "ACTION_BLOCKED_BY_RULE";
+var GUARD_REPLAY_CONFLICT = "NATIVE_GUARD_REPLAY_CONFLICT";
 function actionConflict(body) {
   if (!isObject(body) || !["EFFECT_UNRESOLVED", "ALREADY_COMMITTED"].includes(body.code) || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
   return { code: body.code, previous_action_id: body.previous_action_id, action_id: body.action_id };
@@ -211,8 +212,11 @@ function createApiClient(config, {
           const retryAfter = response.headers?.get("retry-after");
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || "") && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           const failure2 = { ok: false, status, error: "http_error", ...retryAfterSeconds !== null ? { retryAfterSeconds } : {} };
-          if (status === 409 && method === "POST" && endpoint === "/api/actions" && options2.readActionConflict === true) {
+          if (status === 409 && method === "POST" && (endpoint === "/api/guard" || endpoint === "/api/actions" && options2.readActionConflict === true)) {
             const { body: body2 } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
+            if (endpoint === "/api/guard") {
+              return !signal.aborted && body2?.code === GUARD_REPLAY_CONFLICT ? { ...failure2, body: { code: body2.code } } : failure2;
+            }
             if (!signal.aborted && ["mcp_binding_changed", ALREADY_RECORDED].includes(body2?.code)) return { ...failure2, body: { code: body2.code } };
             const conflict = actionConflict(body2);
             return conflict && !signal.aborted ? { ...failure2, body: conflict, actionBlocked: body2.decision === "block" } : failure2;
@@ -1502,6 +1506,45 @@ import { homedir as homedir3 } from "node:os";
 import path7 from "node:path";
 
 // sdk/runtime/common.mjs
+var CENTS = /* @__PURE__ */ new Set([
+  "AED",
+  "AUD",
+  "BRL",
+  "CAD",
+  "CHF",
+  "CNY",
+  "COP",
+  "CZK",
+  "DKK",
+  "EUR",
+  "GBP",
+  "HKD",
+  "IDR",
+  "ILS",
+  "INR",
+  "MOP",
+  "MXN",
+  "MYR",
+  "NOK",
+  "NZD",
+  "PEN",
+  "PHP",
+  "PLN",
+  "SAR",
+  "SEK",
+  "SGD",
+  "THB",
+  "TRY",
+  "TWD",
+  "USD",
+  "ZAR"
+]);
+var WHOLE = /* @__PURE__ */ new Set(["CLP", "JPY", "KRW", "VND"]);
+var CURRENCIES = [.../* @__PURE__ */ new Set(["USD", ...CENTS, ...WHOLE])];
+var minorUnits = (currency) => WHOLE.has(currency) ? 1 : 100;
+function minorToMajor(value, currency) {
+  return Number.isSafeInteger(value) && value > 0 && value <= 10 ** 15 ? value / minorUnits(currency) : null;
+}
 var MEASURES = [
   { split: (text) => text.split(""), join: (units) => units.join("") },
   { split: (text) => Array.from(text), join: (units) => units.join("") },
@@ -3347,8 +3390,11 @@ function summarizeFields(input, redactEdits = true) {
     key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
   ]));
 }
+function writesFile(tool2) {
+  return /(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool2.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll("-", "_"));
+}
 function hiddenPaymentCodes(input, tool2 = "") {
-  if (/(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool2.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replaceAll("-", "_"))) return [];
+  if (writesFile(tool2)) return [];
   const isHidden = ([key, value]) => typeof value !== "string" || value.length > 500 || contentKeys.has(key) || key === "edits";
   const entries2 = Object.entries(isObject(input) ? input : {});
   const { codes, unread: unread2 } = findPaymentCodes(Object.fromEntries(entries2.filter(isHidden)));
@@ -3382,6 +3428,7 @@ function listedWords(name, newer) {
   return name.slice(0, 120).replace(/([a-z])(?=2(?:fa|sv|factor|step))/gi, "$1 ").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2").toLowerCase().replace(/([a-z])(?=[^\x00-\x7f])|([^\x00-\x7f])(?=[a-z]|2(?:fa|sv|factor|step))/g, "$1$2 ").split(/[^\p{L}\p{M}\p{N}ー]+/u).filter(Boolean).flatMap((word) => WORDS.has(word) || newer && NEWER.has(word) ? [word] : word.match(WORDS_CJK) ?? ["\u2026"]).filter((word, at, all) => word !== "\u2026" || all[at - 1] !== "\u2026").join(" ");
 }
 var ONLY_NAMES = /^(?:where|filters?|select|schema|translations?|i18n|l10n|locali[sz]ations?|labels|(?:column_?)?widths?|column_?order|(?:visible|hidden)_?(?:columns|fields)|sort(?:_?by)?|order_?by|(?:field_?|column_?)?mappings?|return_?fields)$/i;
+var MAX_FIELDS = 2e4;
 var HOLDS_JSON = /^(?:payload|data|fields|properties|records?|attributes|(?:column_?)?values|updates?|patch|changes|set|params|parameters|variables|arguments|args|input|body|settings|config)$|json$/i;
 var WAS = /^(?:old|previous|expected)\b[^.]*$/;
 function nestedFields(input) {
@@ -3397,7 +3444,7 @@ function nestedFields(input) {
     }
   };
   const scan2 = (pending2, to) => {
-    let left = 2e4;
+    let left = MAX_FIELDS;
     for (const [object, parent] of pending2) {
       if (Array.isArray(object)) {
         for (const value of object) if (value && typeof value === "object") pending2.push([value, parent ?? ""]);
@@ -3432,13 +3479,139 @@ function nestedFields(input) {
   return { nested_fields: first.slice(0, 64), other_nested_fields: rest.sort((a, b) => WAS.test(a) - WAS.test(b)).slice(0, 64) };
 }
 var isFile = (object, key) => key === "data" && ("file_path" in object || "filename" in object || typeof object.path === "string" && /\.\w{1,8}$/.test(object.path) && !/^https?:|^\/?(?:api|admin|rest|v\d+)\//.test(object.path));
-function parsed(text) {
+function parsed(text, reviver) {
   if (text.length > 5e5 || !/^\s*[[{]/.test(text)) return null;
   try {
-    return JSON.parse(text);
+    return JSON.parse(text, reviver);
   } catch {
     return null;
   }
+}
+var PAYEE = /^(?:to|payee|beneficiary|recipient|receiver|supplier|vendor|creditor|counterparty|支払先|振込先|送金先|收款人|收款方)(name|id)?$/;
+var ACCOUNT = /^(?:destination|(?:destination|to|payee|recipient|beneficiary|receiver|receiving|supplier|vendor|creditor)(?:(?:bank)?account(?:number|id)?|iban|pixkey)|收款账号|收款账户)$/;
+var PAYMENTS = /^(?:payments?|payouts?|transfers?|refunds?|invoices?|disbursements?|remittances?|reimbursements?|charges?|wires?|withdrawals?)$/i;
+var NOT_PAYMENT = /\b(?:ledgers?|journals?|bookkeeping|accounting|quotes?|quotations?|estimates?|budgets?|forecasts?|deals?|opportunit(?:y|ies))\b/i;
+function paymentLabel(value) {
+  if (Number.isSafeInteger(value)) return String(value);
+  if (typeof value !== "string") return;
+  const text = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim();
+  if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text)) return;
+  return text.length > 120 ? text.slice(0, 119).replace(/[\uD800-\uDBFF]$/, "") + "\u2026" : text;
+}
+function paymentAmount(value, field, currency) {
+  const text = Number.isFinite(value) ? String(value) : value;
+  if (typeof text !== "string" || !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text) || !Number.isFinite(Number(text))) return;
+  if (!/cents|minor/.test(field)) return text;
+  if (!/^-?\d+$/.test(text) || field === "amountminor" && !currency) return;
+  const code = currency?.toUpperCase();
+  if (/^(?:BIF|DJF|GNF|ISK|KMF|PYG|RWF|UGX|VUV|XAF|XOF|XPF)$/.test(code)) return text;
+  const count = /^(?:BHD|IQD|JOD|KWD|LYD|OMR|TND)$/.test(code) ? 3 : minorUnits(code) === 1 ? 0 : 2;
+  const major = minorToMajor(Number(text), code);
+  if (major !== null && count !== 3) return major.toFixed(count);
+  if (!count) return text;
+  const digits = text.replace("-", "").padStart(count + 1, "0");
+  return (text.startsWith("-") ? "-" : "") + digits.slice(0, -count) + "." + digits.slice(-count);
+}
+var unique = (values) => [...new Set(values.filter((value) => value !== void 0 && value !== null))];
+var originalNumbers = (_, value, context) => typeof value === "number" ? context?.source ?? value : value;
+function withPaymentLines(text, input, tool2) {
+  if (!input || typeof input !== "object") return text;
+  const name = tool2.replace(/^mcp__.*?__|^MCP:/, "");
+  const words2 = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().replace(/[^a-z]+/g, " ");
+  if (writesFile(name) || NOT_PAYMENT.test(words2)) return text;
+  const paying = words2.split(" ").some((word) => PAYMENTS.test(word)) || /\b(?:pay|disburse|reimburse|remit|send (?:money|funds))\b/.test(words2);
+  const rows = [], lists = [], pending2 = [[input, {}, paying]];
+  let total = 0, visible = 0, left = MAX_FIELDS, items = MAX_FIELDS, room = 4e3 - text.length, more = false;
+  for (const [object, outer, payment, entry, namedList] of pending2) {
+    if (!left) break;
+    if (Array.isArray(object)) {
+      const entries2 = [];
+      lists.push({ entries: entries2, parent: entry, namedList });
+      for (const item of object) {
+        if (!items) break;
+        items--;
+        const part = {};
+        entries2.push(part);
+        if (item && typeof item === "object") pending2.push([item, outer, payment, part]);
+      }
+      continue;
+    }
+    const own2 = { currency: outer.currency };
+    const payees = [], accounts = [], amounts = [], currencies = [];
+    let hidden = object !== input;
+    for (const key of Object.keys(object)) {
+      if (!left) break;
+      left--;
+      if (ONLY_NAMES.test(key) || isFile(object, key) || NOT_PAYMENT.test(key)) continue;
+      const value = object[key], named = PAYMENTS.test(key);
+      if (value && typeof value === "object") pending2.push([value, own2, payment || named, entry, named]);
+      else if (typeof value === "string" && /^\s*[[{]/.test(value)) {
+        const json = parsed(value, originalNumbers);
+        if (!json) more = true;
+        else pending2.push([json, own2, payment || named, entry, named]);
+      }
+      if (key.length > 64) continue;
+      const field = key.toLowerCase().replace(/[_ -]/g, ""), party = PAYEE.exec(field);
+      if (party || ACCOUNT.test(field)) {
+        if (party) payees.push(...(isObject(value) ? [value.name, value.id] : [value]).map(paymentLabel));
+        if (isObject(value) && field !== "counterparty") {
+          accounts.push(paymentLabel(value.iban ?? value.account_number ?? value.accountNumber ?? value.account ?? value.bank_account ?? value.bankAccount));
+        } else if (!party) accounts.push(paymentLabel(value));
+      } else if (/^(?:amount|amountcents|amountminor|paymentamount|金额|金額)$/.test(field)) {
+        amounts.push([isObject(value) ? value.value : value, field]);
+        if (isObject(value)) currencies.push(value.currency);
+      } else if (field === "currency" || field === "currencycode") currencies.push(value);
+      else continue;
+      hidden ||= isObject(value) || value?.length > 500;
+    }
+    const codes = unique(currencies);
+    if (codes.length) own2.currency = codes[0];
+    if (!payment && object !== input) continue;
+    const to = unique(payees).join(" / ") || void 0, account = unique(accounts).join(" / ") || void 0;
+    const given = amounts.filter(([value]) => value !== void 0 && value !== null), priced = given.length > 0;
+    if (!priced || !(to || account)) {
+      if (priced || to || account) {
+        if (entry) entry.partial = true;
+        else if (object !== input) more = true;
+      }
+      continue;
+    }
+    if (!hidden || !payment) {
+      visible++;
+      continue;
+    }
+    total++;
+    if (entry) entry.paid = true;
+    const currency = typeof own2.currency === "string" && /^[a-z]{3}$/i.test(own2.currency) ? own2.currency : void 0;
+    const values = given.map(([value, field]) => paymentAmount(value, field, currency));
+    const clear = unique(codes.map((code) => String(code).toUpperCase())).length < 2 && !(to?.length > 120 || account?.length > 120) && values.every((value) => Number(value) === Number(values[0]));
+    const row = { to, account, amount: clear ? values[0] : void 0, currency };
+    if (!row.amount && entry) entry.partial = true;
+    if (!row.amount || room <= 0) continue;
+    room -= JSON.stringify(row).length + 1;
+    if (room >= 0) rows.push(row);
+  }
+  if (!total) return text;
+  total += visible;
+  for (const { entries: entries2, parent, namedList } of lists.reverse()) {
+    const paid = entries2.some((part) => part.paid);
+    if (paid && parent) parent.paid = true;
+    for (const part of entries2) {
+      if (part.paid) more ||= part.partial && entries2.length > 1;
+      else if (paid || namedList || part.partial) {
+        more = true;
+        if (paid && part.partial) total++;
+      }
+    }
+  }
+  more ||= !left || !items;
+  const write = () => text.slice(0, -1) + ',"payment_lines":' + JSON.stringify({ total, ...more && { more }, rows }) + "}";
+  let result3 = write();
+  while (result3.length > 4e3 && rows.length) {
+    rows.pop();
+    result3 = write();
+  }
+  return result3.length <= 4e3 ? result3 : text;
 }
 function withNestedFields(text, lists) {
   for (const [key, names] of Object.entries(lists)) {
@@ -3627,6 +3800,11 @@ function buildActionContext(data, config) {
     adapter_mode: "hook"
   };
   const leavesOut = /^(?:mcp__|MCP:)/.test(tool2) && config.captureToolInput !== "full";
+  let input_summary = shell ? fitShellSummary(evidence2, shell) : withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool2) : [], (codes) => JSON.stringify({ ...evidence2, ...codes }));
+  if (leavesOut) {
+    if (isObject(input)) input_summary = withNestedFields(input_summary, nestedFields(input));
+    input_summary = withPaymentLines(input_summary, input, tool2);
+  }
   const context = {
     ...fields,
     ...typeof reversible === "boolean" ? { reversible } : {},
@@ -3643,7 +3821,7 @@ function buildActionContext(data, config) {
     trusted_project_required: config.trustedProjectRequired === true,
     ...signal,
     ...shell?.command_form ? { command_form: shell.command_form } : {},
-    input_summary: shell ? fitShellSummary(evidence2, shell) : withNestedFields(withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool2) : [], (codes) => JSON.stringify({ ...evidence2, ...codes })), leavesOut && isObject(input) ? nestedFields(input) : {})
+    input_summary
   };
   if (context.input_summary.length > 4e3) throw new InputTooLarge("input_summary", context.input_summary.length, 4e3);
   if (context.tool_use_id.length > 128) throw new InputTooLarge("tool_use_id", context.tool_use_id.length, 128);

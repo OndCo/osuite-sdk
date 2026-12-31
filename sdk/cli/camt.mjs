@@ -270,7 +270,7 @@ function entry(node, details, page) {
       ...(!batch && charge && { charges: charge, booked_amount: display(total), booked_currency: total.currency }) },
     // Count each currency once even if both instructed and transaction amounts show it.
     fx: tx.amounts.filter((a, i, list) => a.currency !== total.currency && list.findIndex(b => b.currency === a.currency) === i),
-    notes: tx.notes, fee: fee || tx.fee, credit, batch: ids, empty: !details.length,
+    bookedTime: value(date, 'DtTm'), notes: tx.notes, fee: fee || tx.fee, credit, batch: ids, empty: !details.length,
     returned: credit && (returned || tx.returned || (batch && details.some(t => t.returned))),
   }));
 }
@@ -283,6 +283,8 @@ function header(stmt, page, pagination, groups) {
   if (period) {
     page.from = day(period, 'FrDt', 'FrDtTm');
     page.to = day(period, 'ToDt', 'ToDtTm');
+    page.fromTime = value(period, 'FrDtTm');
+    page.toTime = value(period, 'ToDtTm');
     requireValid(page.from <= page.to, 'Check the statement period.');
   }
   for (const bal of all(stmt, 'Bal')) {
@@ -310,19 +312,27 @@ function header(stmt, page, pagination, groups) {
   groups.get(id).pages.push(page);
 }
 
-function assemble({ owner, pages }, transactions) {
+function assemble({ owner, pages }, transactions, studio) {
   pages.sort((a, b) => a.number - b.number);
   const first = pages[0], last = pages.at(-1);
   const opening = pages.find(p => p.OPBD)?.OPBD ?? pages.find(p => p.PRCD)?.PRCD;
   const closing = pages.findLast(p => p.CLBD)?.CLBD;
   const from = pages.find(p => p.from)?.from ?? opening?.date, to = pages.findLast(p => p.to)?.to ?? closing?.date;
   const summary = { file: first.file, sha256: first.sha256, account: owner.slice(-4), from, to, records: 0, balance: 'not_shown' };
+  if (studio) {
+    summary.owner = owner;
+    summary.fromTime = pages.find(p => p.from)?.fromTime;
+    summary.toTime = pages.findLast(p => p.to)?.toTime;
+  }
   const statement = { owner, summary };
   let net = 0n;
   for (const [i, page] of pages.entries()) {
     const where = JSON.stringify(page.file) + ', record ' + page.index + '. ';
-    requireValid(page.number === i + 1, where + 'Expected statement page ' + (i + 1) + '. Check for missing or duplicate pages.');
-    requireValid(page.last === (page === last), where + (page.last ? 'Pages follow the last page.' : 'The next statement page is missing.'));
+    if (studio) summary.incomplete ||= page.number !== i + 1 || page.last !== (page === last);
+    else {
+      requireValid(page.number === i + 1, where + 'Expected statement page ' + (i + 1) + '. Check for missing or duplicate pages.');
+      requireValid(page.last === (page === last), where + (page.last ? 'Pages follow the last page.' : 'The next statement page is missing.'));
+    }
     summary.records += page.records;
     for (const tx of page.entries) {
       tx.statement = statement;
@@ -348,7 +358,7 @@ function assemble({ owner, pages }, transactions) {
   return summary;
 }
 
-export function readStatements(paths) {
+export function readStatements(paths, studio = false) {
   const groups = new Map(), transactions = [], digests = new Set();
   let count = 0;
   for (const path of paths) {
@@ -419,5 +429,5 @@ export function readStatements(paths) {
       throw usage(JSON.stringify(file) + ', record ' + (index || 1) + '. ' + reason);
     }
   }
-  return { statements: Array.from(groups.values(), group => assemble(group, transactions)), transactions };
+  return { statements: Array.from(groups.values(), group => assemble(group, transactions, studio)), transactions };
 }

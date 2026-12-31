@@ -80,6 +80,8 @@ export const ALREADY_RECORDED = 'HOOK_OPERATION_ALREADY_RECORDED';
 // Neither does the answer that a rule blocks this call.
 export const BLOCKED_BY_RULE = 'ACTION_BLOCKED_BY_RULE';
 
+export const GUARD_REPLAY_CONFLICT = 'NATIVE_GUARD_REPLAY_CONFLICT';
+
 export function actionConflict(body) {
   if (!isObject(body) || !['EFFECT_UNRESOLVED', 'ALREADY_COMMITTED'].includes(body.code)
       || !safeId(body.previous_action_id) || !safeId(body.action_id)) return null;
@@ -206,9 +208,13 @@ export function createApiClient(config, { fetchImpl = config.fetchImpl ?? global
           const retryAfter = response.headers?.get('retry-after');
           const retryAfterSeconds = /^\d{1,4}$/.test(retryAfter || '') && Number(retryAfter) <= 3600 ? Number(retryAfter) : null;
           const failure = { ok: false, status, error: 'http_error', ...(retryAfterSeconds !== null ? { retryAfterSeconds } : {}) };
-          if (status === 409 && method === 'POST' && endpoint === '/api/actions' && options.readActionConflict === true) {
+          if (status === 409 && method === 'POST' && (endpoint === '/api/guard'
+              || (endpoint === '/api/actions' && options.readActionConflict === true))) {
             // A missing, unreadable or oversized explanation is still the original HTTP rejection.
             const { body } = await readJsonBody(response, Math.min(4096, maxResponseBytes)).catch(() => ({}));
+            if (endpoint === '/api/guard') {
+              return !signal.aborted && body?.code === GUARD_REPLAY_CONFLICT ? { ...failure, body: { code: body.code } } : failure;
+            }
             if (!signal.aborted && ['mcp_binding_changed', ALREADY_RECORDED].includes(body?.code)) return { ...failure, body: { code: body.code } };
             const conflict = actionConflict(body);
             return conflict && !signal.aborted ? { ...failure, body: conflict, actionBlocked: body.decision === 'block' } : failure;

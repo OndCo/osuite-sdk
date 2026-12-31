@@ -78,6 +78,30 @@ test('same operation is stable while identical input under a different ID has a 
   assert.equal(a.context.tool_input_digest, a.record.inputDigest);
 });
 
+test('a requester is optional, bound to approval and confined to the signed accountability context', async () => {
+  const { makeInvocation } = await contract();
+  const params = { name: 'ledger.append', arguments: { target: 'ledger-A', amount: 3 } };
+  const binding = bindings[params.name];
+  const call = extra => makeInvocation({ config, namespace: 'billing', operationId: 'payment-1', params,
+    bindings: { [params.name]: { ...binding, describe: args => ({ ...binding.describe(args), ...extra }) } } });
+  const legacy = call({});
+  // Recorded with SDK 3.4.0, including the wire key order.
+  assert.equal(legacy.record.bindingDigest, '6e350cc5a454a4dc12721da9bd7c6eb0f20de1161831fa91196edb3a1dbdfb49');
+  assert.equal(legacy.record.contextDigest, '4d20ee5ba1bdcf6af4c8d2d4dcf411a245383dbc0c472111978d0546bb2ee861');
+  assert.equal(sha256(JSON.stringify(legacy.context)), '2b82becee4754cdf3cc6d7955b487eeb95c40cfa2d75e0244a2a1f14967e1680');
+  const alice = call({ requested_by: '  usr_alice ' });
+  assert.deepEqual(alice.context.accountability_context, { requested_by: 'usr_alice' });
+  assert.ok(!Object.hasOwn(alice.context, 'requested_by'));
+  assert.deepEqual(alice.record, call({ requested_by: 'usr_alice' }).record);
+  assert.notEqual(alice.record.bindingDigest, call({ requested_by: 'usr_bob' }).record.bindingDigest);
+  assert.notEqual(alice.record.bindingDigest, legacy.record.bindingDigest);
+  call({ requested_by: ' ' + 'a'.repeat(128) + ' ' });
+  for (const requested_by of [null, 42, {}, '', ' ', 'a..b', 'a/b', 'a b', 'a'.repeat(129)]) {
+    assert.throws(() => call({ requested_by }), { code: 'INVALID_MAPPING' });
+  }
+  assert.throws(() => call({ accountability_context: { requested_by: 'usr_alice' } }), { code: 'INVALID_MAPPING' });
+});
+
 test('binding, origin, tenant, runtime and namespace changes cannot borrow local state', async () => {
   const { makeInvocation } = await contract();
   const options = { config, namespace: 'billing', bindings, operationId: 'payment-1', params: { name: 'ledger.append', arguments: { target: 'ledger-A', amount: 3 } } };

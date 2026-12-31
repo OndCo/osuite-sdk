@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { expiryMessage } from '../approvalStatus.mjs';
 import { actionAdmission, admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
 import { loadRuntimeConfig } from './config.mjs';
-import { buildActionContext, hiddenPaymentCodes, summarizeToolInput, withPaymentCodes } from './context.mjs';
+import { buildActionContext, hiddenPaymentCodes, summarizeToolInput, withPaymentCodes, withPaymentLines } from './context.mjs';
 import { emitRuntimeEvent, openSession } from './hook.mjs';
 import { recordOutcome } from './outcome.mjs';
 import { canonicalJson, createApiClient, isObject, sha256, validatedBaseUrl } from './protocol.mjs';
@@ -55,6 +55,7 @@ function proposal(config, target, params, receipt, definition) {
       if (/^(sql|query|statement|command|sql_query|sqlQuery|method)$/i.test(key)) compact[key] = input[key];
     }
     input_summary = withPaymentCodes(hiddenPaymentCodes(input, name), codes => summary(compact, codes));
+    if (config.captureToolInput !== 'full') input_summary = withPaymentLines(input_summary, input, name);
     if (input_summary.length > 4000) throw new Error('Review summary exceeds Studio limit');
   }
   return { ...context, ...receipt, declared_goal: `Run ${name}`, systems_touched: [target, name], input_summary,

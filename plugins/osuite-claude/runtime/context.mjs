@@ -2,7 +2,7 @@ import path from 'node:path';
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { MAX_SHELL_COMMAND, shellGoal } from './command-form.mjs';
 import { collectPackageEvidence, foldScripts } from './package-scripts.mjs';
-import { findPaymentCodes, UNREAD_CODE } from './common.mjs';
+import { findPaymentCodes, minorToMajor, minorUnits, UNREAD_CODE } from './common.mjs';
 import { classifyShell, isStdoutPrintf } from './shell.mjs';
 import { collectGitPublication, currentProject, repositoryEvidence, sameProject } from './git.mjs';
 import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
@@ -37,11 +37,15 @@ function summarizeFields(input, redactEdits = true) {
         : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
 }
 
+function writesFile(tool) {
+  return /(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_'));
+}
+
 // The summary leaves out long texts and what lies inside other values. The text of
 // a merchant's payment code says who is paid, so that part goes along, and nothing
 // around it. Whoever writes a file pays nobody.
 export function hiddenPaymentCodes(input, tool = '') {
-  if (/(?:^|_)(?:write|edit|create|save|append|insert|replace|patch|update)_(?:\w+_)?(?:files?|notebook)$/i.test(tool.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replaceAll('-', '_'))) return [];
+  if (writesFile(tool)) return [];
   const isHidden = ([key, value]) => typeof value !== 'string' || value.length > 500 || contentKeys.has(key) || key === 'edits';
   const entries = Object.entries(isObject(input) ? input : {});
   const { codes, unread } = findPaymentCodes(Object.fromEntries(entries.filter(isHidden)));
@@ -90,6 +94,7 @@ function listedWords(name, newer) {
 
 // These select, show, sort, translate or map a field and change none.
 const ONLY_NAMES = /^(?:where|filters?|select|schema|translations?|i18n|l10n|locali[sz]ations?|labels|(?:column_?)?widths?|column_?order|(?:visible|hidden)_?(?:columns|fields)|sort(?:_?by)?|order_?by|(?:field_?|column_?)?mappings?|return_?fields)$/i;
+const MAX_FIELDS = 20000;
 const HOLDS_JSON = /^(?:payload|data|fields|properties|records?|attributes|(?:column_?)?values|updates?|patch|changes|set|params|parameters|variables|arguments|args|input|body|settings|config)$|json$/i;
 
 const WAS = /^(?:old|previous|expected)\b[^.]*$/;
@@ -111,7 +116,7 @@ function nestedFields(input) {
     }
   };
   const scan = (pending, to) => {
-    let left = 20000;
+    let left = MAX_FIELDS;
     for (const [object, parent] of pending) {
       if (Array.isArray(object)) {
         for (const value of object) if (value && typeof value === 'object') pending.push([value, parent ?? '']);
@@ -154,9 +159,149 @@ function nestedFields(input) {
 const isFile = (object, key) => key === 'data' && ('file_path' in object || 'filename' in object
   || (typeof object.path === 'string' && /\.\w{1,8}$/.test(object.path) && !/^https?:|^\/?(?:api|admin|rest|v\d+)\//.test(object.path)));
 
-function parsed(text) {
+function parsed(text, reviver) {
   if (text.length > 500000 || !/^\s*[[{]/.test(text)) return null;
-  try { return JSON.parse(text); } catch { return null; }
+  try { return JSON.parse(text, reviver); } catch { return null; }
+}
+
+const PAYEE = /^(?:to|payee|beneficiary|recipient|receiver|supplier|vendor|creditor|counterparty|支払先|振込先|送金先|收款人|收款方)(name|id)?$/;
+const ACCOUNT = /^(?:destination|(?:destination|to|payee|recipient|beneficiary|receiver|receiving|supplier|vendor|creditor)(?:(?:bank)?account(?:number|id)?|iban|pixkey)|收款账号|收款账户)$/;
+const PAYMENTS = /^(?:payments?|payouts?|transfers?|refunds?|invoices?|disbursements?|remittances?|reimbursements?|charges?|wires?|withdrawals?)$/i;
+const NOT_PAYMENT = /\b(?:ledgers?|journals?|bookkeeping|accounting|quotes?|quotations?|estimates?|budgets?|forecasts?|deals?|opportunit(?:y|ies))\b/i;
+
+function paymentLabel(value) {
+  if (Number.isSafeInteger(value)) return String(value);
+  if (typeof value !== 'string') return;
+  const text = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+  if (!/[^\p{White_Space}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text)) return;
+  return text.length > 120 ? text.slice(0, 119).replace(/[\uD800-\uDBFF]$/, '') + '…' : text;
+}
+
+// Only a field whose name says so holds minor units. Any other amount stays as it is.
+function paymentAmount(value, field, currency) {
+  const text = Number.isFinite(value) ? String(value) : value;
+  if (typeof text !== 'string' || !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text) || !Number.isFinite(Number(text))) return;
+  if (!/cents|minor/.test(field)) return text;
+  if (!/^-?\d+$/.test(text) || (field === 'amountminor' && !currency)) return;
+  const code = currency?.toUpperCase();
+  if (/^(?:BIF|DJF|GNF|ISK|KMF|PYG|RWF|UGX|VUV|XAF|XOF|XPF)$/.test(code)) return text;
+  const count = /^(?:BHD|IQD|JOD|KWD|LYD|OMR|TND)$/.test(code) ? 3 : minorUnits(code) === 1 ? 0 : 2;
+  const major = minorToMajor(Number(text), code);
+  if (major !== null && count !== 3) return major.toFixed(count);
+  // Also preserve zero, refunds and integer strings beyond the native number bound.
+  if (!count) return text;
+  const digits = text.replace('-', '').padStart(count + 1, '0');
+  return (text.startsWith('-') ? '-' : '') + digits.slice(0, -count) + '.' + digits.slice(-count);
+}
+
+const unique = values => [...new Set(values.filter(value => value !== undefined && value !== null))];
+
+// Preserve decimal text and long account numbers inside a JSON argument.
+const originalNumbers = (_, value, context) => typeof value === 'number' ? context?.source ?? value : value;
+
+// Who is paid and how much, for the payments that the summary hides. `total` also
+// counts a payment that has no readable amount or payee, and `more` says that not
+// all of the input was read, so a short table never passes for the whole request.
+export function withPaymentLines(text, input, tool) {
+  if (!input || typeof input !== 'object') return text;
+  const name = tool.replace(/^mcp__.*?__|^MCP:/, '');
+  const words = name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().replace(/[^a-z]+/g, ' ');
+  if (writesFile(name) || NOT_PAYMENT.test(words)) return text;
+  const paying = words.split(' ').some(word => PAYMENTS.test(word))
+    || /\b(?:pay|disburse|reimburse|remit|send (?:money|funds))\b/.test(words);
+  const rows = [], lists = [], pending = [[input, {}, paying]];
+  let total = 0, visible = 0, left = MAX_FIELDS, items = MAX_FIELDS, room = 4000 - text.length, more = false;
+  for (const [object, outer, payment, entry, namedList] of pending) {
+    if (!left) break;
+    if (Array.isArray(object)) {
+      const entries = [];
+      lists.push({ entries, parent: entry, namedList });
+      for (const item of object) {
+        if (!items) break;
+        items--;
+        const part = {};
+        entries.push(part);
+        if (item && typeof item === 'object') pending.push([item, outer, payment, part]);
+      }
+      continue;
+    }
+    const own = { currency: outer.currency };
+    const payees = [], accounts = [], amounts = [], currencies = [];
+    let hidden = object !== input;
+    for (const key of Object.keys(object)) {
+      if (!left) break;
+      left--;
+      if (ONLY_NAMES.test(key) || isFile(object, key) || NOT_PAYMENT.test(key)) continue;
+      const value = object[key], named = PAYMENTS.test(key);
+      if (value && typeof value === 'object') pending.push([value, own, payment || named, entry, named]);
+      else if (typeof value === 'string' && /^\s*[[{]/.test(value)) {
+        const json = parsed(value, originalNumbers);
+        if (!json) more = true;
+        else pending.push([json, own, payment || named, entry, named]);
+      }
+      if (key.length > 64) continue;
+      const field = key.toLowerCase().replace(/[_ -]/g, ''), party = PAYEE.exec(field);
+      if (party || ACCOUNT.test(field)) {
+        if (party) payees.push(...(isObject(value) ? [value.name, value.id] : [value]).map(paymentLabel));
+        if (isObject(value) && field !== 'counterparty') {
+          accounts.push(paymentLabel(value.iban ?? value.account_number ?? value.accountNumber ?? value.account ?? value.bank_account ?? value.bankAccount));
+        } else if (!party) accounts.push(paymentLabel(value));
+      } else if (/^(?:amount|amountcents|amountminor|paymentamount|金额|金額)$/.test(field)) {
+        amounts.push([isObject(value) ? value.value : value, field]);
+        if (isObject(value)) currencies.push(value.currency);
+      } else if (field === 'currency' || field === 'currencycode') currencies.push(value);
+      else continue;
+      hidden ||= isObject(value) || value?.length > 500;
+    }
+    // One payment can name its payee, amount or currency twice. Show each payee
+    // and account. Amounts or currencies that disagree cannot go into a row.
+    const codes = unique(currencies);
+    if (codes.length) own.currency = codes[0];
+    if (!payment && object !== input) continue;
+    const to = unique(payees).join(' / ') || undefined, account = unique(accounts).join(' / ') || undefined;
+    const given = amounts.filter(([value]) => value !== undefined && value !== null), priced = given.length > 0;
+    if (!priced || !(to || account)) {
+      if (priced || to || account) {
+        if (entry) entry.partial = true;
+        else if (object !== input) more = true;
+      }
+      continue;
+    }
+    if (!hidden || !payment) { visible++; continue; }
+    total++;
+    if (entry) entry.paid = true;
+    const currency = typeof own.currency === 'string' && /^[a-z]{3}$/i.test(own.currency) ? own.currency : undefined;
+    const values = given.map(([value, field]) => paymentAmount(value, field, currency));
+    const clear = unique(codes.map(code => String(code).toUpperCase())).length < 2 && !(to?.length > 120 || account?.length > 120)
+      && values.every(value => Number(value) === Number(values[0]));
+    const row = { to, account, amount: clear ? values[0] : undefined, currency };
+    if (!row.amount && entry) entry.partial = true;
+    if (!row.amount || room <= 0) continue;
+    room -= JSON.stringify(row).length + 1;
+    if (room >= 0) rows.push(row);
+  }
+  if (!total) return text;
+  total += visible;
+  // A wrapper can hold a payment several levels down. Finish inner lists first.
+  for (const { entries, parent, namedList } of lists.reverse()) {
+    const paid = entries.some(part => part.paid);
+    if (paid && parent) parent.paid = true;
+    for (const part of entries) {
+      if (part.paid) more ||= part.partial && entries.length > 1;
+      else if (paid || namedList || part.partial) {
+        more = true;
+        if (paid && part.partial) total++;
+      }
+    }
+  }
+  more ||= !left || !items;
+  const write = () => text.slice(0, -1) + ',"payment_lines":' + JSON.stringify({ total, ...(more && { more }), rows }) + '}';
+  let result = write();
+  while (result.length > 4000 && rows.length) {
+    rows.pop();
+    result = write();
+  }
+  return result.length <= 4000 ? result : text;
 }
 
 // The arguments and the payment codes come first. As many names go along as fit.
@@ -320,13 +465,18 @@ export function buildActionContext(data, config) {
   const evidence = { ...summary, ...signal, coding_agent_facts: facts,
     runtime_adapter_id: config.runtimeId, runtime_family: 'tool_hook_runtime', adapter_mode: 'hook' };
   const leavesOut = /^(?:mcp__|MCP:)/.test(tool) && config.captureToolInput !== 'full';
+  let input_summary = shell ? fitShellSummary(evidence, shell)
+    : withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool) : [], codes => JSON.stringify({ ...evidence, ...codes }));
+  if (leavesOut) {
+    if (isObject(input)) input_summary = withNestedFields(input_summary, nestedFields(input));
+    input_summary = withPaymentLines(input_summary, input, tool);
+  }
   const context = { ...fields, ...(typeof reversible === 'boolean' ? { reversible } : {}), agent_id: config.agentId, ...(config.agentName ? { agent_name: config.agentName } : {}), declared_goal: goal,
     runtime_session_id: deriveSessionId(data, config), tool_use_id: deriveToolUseId(data), tool_input_digest: toolInputDigest(tool, input),
     runtime_family: 'tool_hook_runtime', adapter_mode: 'hook', install_channel: config.installChannel, settings_scope: config.settingsScope,
     trusted_project_required: config.trustedProjectRequired === true, ...signal,
     ...(shell?.command_form ? { command_form: shell.command_form } : {}),
-    input_summary: shell ? fitShellSummary(evidence, shell)
-      : withNestedFields(withPaymentCodes(leavesOut ? hiddenPaymentCodes(input, tool) : [], codes => JSON.stringify({ ...evidence, ...codes })), leavesOut && isObject(input) ? nestedFields(input) : {}) };
+    input_summary };
   if (context.input_summary.length > 4000) throw new InputTooLarge('input_summary', context.input_summary.length, 4000);
   if (context.tool_use_id.length > 128) throw new InputTooLarge('tool_use_id', context.tool_use_id.length, 128);
   if (!safeId(context.tool_use_id)) throw new Error('Invalid tool use ID');

@@ -2199,6 +2199,14 @@ async function main() {
     const { runScan } = await import('./scan.mjs');
     return runScan(parsed, io);
   }
+  if (['payments', 'refunds'].includes(command) && (args.studio || args.report || args['action-type'] || args.source)) {
+    if (!args.studio || args._.length || args.columns || args.output || Number(args.limit) === 0 || typeof opts.json === 'string'
+        || opts.workspace || opts['base-url']) throw usage('Use --studio in place of the file. --report requires --studio.');
+    loadProjectEnvironment(command);
+    const { checkStudio } = await import('./cli/reconciliation.mjs');
+    try { return await checkStudio(parsed, io); }
+    catch (error) { error.exit = 2; throw error; }
+  }
   if (command === 'payments') {
     const { checkPayments } = await import('./cli/payments.mjs');
     return checkPayments(parsed, io);

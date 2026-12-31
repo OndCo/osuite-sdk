@@ -68,7 +68,7 @@ it('documents no shell credentials for setup or disconnection', () => {
 
 it('ships a self-contained, readable and credential-free plugin', () => {
   const manifest = JSON.parse(read('.claude-plugin/plugin.json'));
-  expect(manifest).toMatchObject({ name: 'osuite', version: '1.0.1', license: 'MIT',
+  expect(manifest).toMatchObject({ name: 'osuite', version: '1.1.0', license: 'MIT',
     author: { name: 'Ond Holdings Inc.', email: 'support@osuite.ai' }, description: expect.any(String) });
   expect(manifest).not.toHaveProperty('hooks');
   expect(manifest.privacyPolicyUrl).toBe('https://ond.cc/privacy');

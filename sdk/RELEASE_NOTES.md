@@ -1,3 +1,11 @@
+# SDK 3.5.0
+
+- **See every payment in a batch.** When the hook or `osuite mcp-proxy` shortens a large payment call, it now sends Studio one row for each payment, with the payee, the recipient's account, the amount and the currency. Before, the reviewer saw only a digest. Notes and other fields stay out. If a row names two amounts or two currencies that disagree, or a name is too long to show, the row is counted but not shown.
+- **Compare refunds and payments with approvals.** `osuite refunds check --studio` and `osuite payments check --studio` compare Stripe refunds or a bank statement with the actions in your workspace. They list refunds and payments that nobody approved, that happened twice for one approval, or that differ from the approved amount. The comparison runs on your computer, and your Stripe key and statements stay there. Add `--report` with an Admin API key to list the differences in Studio under Activity.
+- **Name the person who asked.** A governed tool can return `requested_by` from `describe`, with that person's Studio user ID. Studio does not let that person approve the request while another reviewer can, and labels the name as provided by the app.
+- The Claude Code plugin is now version 1.1.0, so installed copies receive these changes with the next plugin update.
+- When an approved call is repeated with different content, the SDK now reports `CONFLICT` and says that the content differs from the recorded request. Before, it told you to restore the connection.
+
 # SDK 3.4.0
 
 - **See what your agents can already do.** `osuite scan` reads the settings of Claude Code, Codex and Cursor for this computer and for the projects they know. It lists what goes ahead without anyone being asked, such as a refund, a push or a deployment, and names the file, line and rule behind each one. It needs no account, changes nothing and sends nothing. Add a folder to check only that folder, and `--json` for a report that a program can read.

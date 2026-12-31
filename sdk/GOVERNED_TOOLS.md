@@ -140,6 +140,15 @@ the mapping, not that the mapping is semantically complete. Studio still owns
 the allow/hold/deny decision. Do not put secrets in `input_summary`: that bounded
 description is sent to Studio even though full native arguments stay local.
 
+When your application knows who asked for the action, return their Studio user ID
+(`usr_…`) as `requested_by` from `describe`. Use 1–128 characters after trimming,
+starting with a letter, digit or underscore. Dots and hyphens are also allowed
+after the first character, except for consecutive dots. Studio treats this as
+an application declaration for review eligibility. It does not prove sign-in
+or grant permissions. A signed-in Studio user's identity takes precedence.
+Changing or adding the ID changes the approval binding. Omit it when resuming
+an earlier request that had no requester.
+
 If an argument is just a file path or URL, include a digest of the content (such as SHA-256) in the `input_summary` returned by `describe` so a change invalidates the old approval. Execute with the exact bytes you checked.
 
 ### Explicit redemption

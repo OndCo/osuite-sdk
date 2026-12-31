@@ -1,3 +1,6 @@
+import { knownCurrency, minorToMajor, minorUnits } from '../runtime/common.mjs';
+export { CURRENCIES, knownCurrency, minorToMajor, minorUnits } from '../runtime/common.mjs';
+
 export const NATIVE_AMOUNT_SCHEMA = 'osuite.native_amount.v1';
 const reserved = new Set(['__proto__', 'constructor', 'prototype']);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -7,15 +10,6 @@ export function validNativePath(path) {
     && path.every(key => typeof key === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(key) && !reserved.has(key));
 }
 
-// Currencies with a hundred minor units, and those that have none.
-const CENTS = new Set(['AED', 'AUD', 'BRL', 'CAD', 'CHF', 'CNY', 'COP', 'CZK', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'ILS', 'INR', 'MOP', 'MXN',
-  'MYR', 'NOK', 'NZD', 'PEN', 'PHP', 'PLN', 'SAR', 'SEK', 'SGD', 'THB', 'TRY', 'TWD', 'USD', 'ZAR']);
-const WHOLE = new Set(['CLP', 'JPY', 'KRW', 'VND']);
-export const CURRENCIES = [...new Set(['USD', ...CENTS, ...WHOLE])];
-export const knownCurrency = value => typeof value === 'string' && (CENTS.has(value) || WHOLE.has(value));
-
-export const minorUnits = currency => (WHOLE.has(currency) ? 1 : 100);
-
 export function validAmountMapping(mapping) {
   return isObject(mapping) && Object.keys(mapping).length === 3
     && knownCurrency(mapping.currency) && mapping.unit === 'minor'
@@ -24,17 +18,12 @@ export function validAmountMapping(mapping) {
 
 export const validUsdMapping = mapping => validAmountMapping(mapping) && mapping.currency === 'USD';
 
-export function minorToMajor(value, currency) {
-  // At this bound the major-unit number still distinguishes adjacent cents.
-  return Number.isSafeInteger(value) && value > 0 && value <= 10 ** 15 ? value / minorUnits(currency) : null;
-}
-
 export const usdMinorToMajor = value => minorToMajor(value, 'USD');
 
 // The fields that also name the amount or its currency must say the same.
 export function agreesWithAmount(value, minor, currency) {
   if (!isObject(value)) return true;
-  return [['currency', currency], ['amount_cents', WHOLE.has(currency) ? undefined : minor],
+  return [['currency', currency], ['amount_cents', minorUnits(currency) === 1 ? undefined : minor],
     ['amount_usd', currency !== 'USD' ? undefined : minor === 0 ? 0 : usdMinorToMajor(minor)]]
     .every(([key, expected]) => !Object.hasOwn(value, key) || value[key] === expected);
 }

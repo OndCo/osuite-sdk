@@ -4,6 +4,20 @@ export const MIN_GUARD_WEBHOOK_TIMEOUT_MS = 1000;
 export const DEFAULT_GUARD_WEBHOOK_TIMEOUT_MS = 5000;
 export const MAX_GUARD_WEBHOOK_TIMEOUT_MS = 10000;
 
+// Currencies with a hundred minor units, and those that have none.
+const CENTS = new Set(['AED', 'AUD', 'BRL', 'CAD', 'CHF', 'CNY', 'COP', 'CZK', 'DKK', 'EUR', 'GBP', 'HKD', 'IDR', 'ILS', 'INR', 'MOP', 'MXN',
+  'MYR', 'NOK', 'NZD', 'PEN', 'PHP', 'PLN', 'SAR', 'SEK', 'SGD', 'THB', 'TRY', 'TWD', 'USD', 'ZAR']);
+const WHOLE = new Set(['CLP', 'JPY', 'KRW', 'VND']);
+export const CURRENCIES = [...new Set(['USD', ...CENTS, ...WHOLE])];
+export const knownCurrency = value => typeof value === 'string' && (CENTS.has(value) || WHOLE.has(value));
+
+export const minorUnits = currency => (WHOLE.has(currency) ? 1 : 100);
+
+export function minorToMajor(value, currency) {
+  // At this bound the major-unit number still distinguishes adjacent cents.
+  return Number.isSafeInteger(value) && value > 0 && value <= 10 ** 15 ? value / minorUnits(currency) : null;
+}
+
 // The text behind a merchant's QR code: Pix "copia e cola" in Brazil, PayNow in
 // Singapore, FPS in Hong Kong. All follow the EMVCo merchant-presented format.
 

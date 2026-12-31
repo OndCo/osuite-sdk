@@ -78,7 +78,7 @@ const unknown = tx => !['BOOK', 'PDNG'].includes(tx.bank.status);
 
 // Preserve multiplicity within one statement, including equal batch amounts.
 // Only collapse the corresponding occurrence in a different statement.
-function distinct(transactions) {
+export function distinct(transactions) {
   const seen = new Map(), ambiguous = new Map(), result = [];
   let previous, occurrences;
   for (const tx of transactions) {

@@ -66,6 +66,30 @@ test('a held call confirms the same Studio record after redeeming approval', asy
   assert.equal(f.counts.writes, 1);
 });
 
+test('only an exact, bounded Guard replay conflict explains a changed request before registration', async t => {
+  const f = await setup(t);
+  const cause = 'NATIVE_GUARD_REPLAY_CONFLICT';
+  const body = JSON.stringify({ code: cause, error: 'private' }).padEnd(4096);
+  for (const reply of ['', '{', body + ' ', '{"code":"OTHER"}', '{"code":"NATIVE_AMOUNT_INVALID"}']) {
+    f.control.sendGuard = res => res.writeHead(409).end(reply);
+    await assert.rejects(f.tools.run('payment', params(), f.write), { code: 'CURRENT_AUTHORITY_UNAVAILABLE' });
+  }
+  f.control.sendGuard = res => res.writeHead(409).end(body);
+  await assert.rejects(f.tools.run('payment', params(), f.write), error => {
+    assert.equal(error.code, 'CONFLICT');
+    assert.equal(error.details.phase, 'guard');
+    assert.equal(error.details.cause, cause);
+    assert.equal(error.details.field, 'recordedRequest');
+    assert.equal(error.recovery.preserveOperationId, true);
+    assert.match(error.message, /Nothing was sent.*Studio.*different.*original.*business system/i);
+    assert.doesNotMatch(error.message, /connection|private|bypass/i);
+    return true;
+  });
+  assert.equal((await f.tools.status('payment')).state, 'prepared');
+  assert.equal(f.counts.actionPosts, 0);
+  assert.equal(f.counts.writes, 0);
+});
+
 const conflict = { code: 'EFFECT_UNRESOLVED', decision: 'block', previous_action_id: 'act_earlier' };
 
 test('a blocked redemption preserves the original approval across restart and runs once after reconciliation', async t => {

@@ -124,7 +124,7 @@ function refund(raw, field, start, end) {
 }
 
 // Stripe timestamps are integer seconds. Use one fixed, inclusive window for all pages and retries.
-export async function readStripe({ key, mode, from, to, base, field }) {
+export async function readStripe({ key, mode, from, to, base, field }, studio = false) {
   const start = Math.ceil(from / 1000), end = Math.floor(to / 1000);
   const url = new URL('/v1/refunds', base);
   url.search = new URLSearchParams({ 'created[gte]': start, 'created[lte]': end, limit: limits.page });
@@ -135,6 +135,7 @@ export async function readStripe({ key, mode, from, to, base, field }) {
       || page.data.length > limits.page || (page.has_more && !page.data.length)) throw invalid();
     for (const raw of page.data) {
       const item = refund(raw, field, start, end);
+      if (studio && typeof raw.metadata?.osuite_action_id === 'string') item.actionId = raw.metadata.osuite_action_id;
       if (seen.has(item.id) || Object.values(item).some(value => typeof value === 'string' && value.includes(key))) throw invalid();
       seen.add(item.id);
       refunds.push(item);

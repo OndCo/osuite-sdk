@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson, createApiClient, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
+import { canonicalJson, createApiClient, GUARD_REPLAY_CONFLICT, isTransientFailure, sha256 } from '../runtime/protocol.mjs';
 import { signNativeRuntimeCall } from './native-evidence.mjs';
 import { MAX_GUARD_WEBHOOK_TIMEOUT_MS } from '../runtime/common.mjs';
 import { rejectionFenceUnchanged, resolveRemotePosture } from '../runtime/posture.mjs';
@@ -164,6 +164,9 @@ export function createStudioAuthority(config, journalPath) {
           });
           if (guardRequest) {
             if (aborted()) reject('ABORTED');
+            if (response.status === 409 && response.body?.code === GUARD_REPLAY_CONFLICT) {
+              reject('CONFLICT', null, { ...failureDetails('guard', response), cause: GUARD_REPLAY_CONFLICT, field: 'recordedRequest' });
+            }
             const issue = nativeAmountIssue(response.body?.code) || nativeAmountIssue(invocation.context.native_amount_issue);
             if (issue && (!response.ok || invocation.context.native_amount_issue)) {
               reject(issue.code, null, { ...failureDetails('guard', response), cause: issue.code,

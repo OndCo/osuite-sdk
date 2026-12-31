@@ -56,6 +56,10 @@ function recoveryGuidance(code, state, details) {
         : code === 'ORDER_DIFFERENT' ? `This call would not place the order that was asked for${named}. Nothing was sent.`
           : `The call cannot be compared with the order that was asked for${named}. Nothing was sent.` });
   }
+  if (code === 'CONFLICT' && details?.field === 'recordedRequest') {
+    return Object.freeze({ nextStep: 'review_same_operation', preserveOperationId: true,
+      message: 'Nothing was sent. Studio already has a different request for this operation ID. Retry with the original input and the same ID. Your business system should assign a new ID only for a genuinely new operation. A denied request must keep its ID.' });
+  }
   if (code === 'CONFLICT' && details?.field === 'contextDigest') {
     return Object.freeze({ nextStep: 'reconcile_without_resend', preserveOperationId: true,
       message: 'Keep the operation ID and journal. Reconcile the original action without resending. If the original context cannot be verified, obtain fresh approval before any new execution.' });
@@ -229,7 +233,7 @@ const strings = { action_type: 128, declared_goal: 2000, authorization_scope: 10
 const booleans = new Set(['reversible', 'privacy_review_required', 'data_minimization_declared', 'cross_border_transfer']);
 const numbers = new Set(['risk_score', 'personal_data_likelihood']);
 const arrays = new Set(['systems_touched', 'sensitive_data_categories', 'external_data_processors']);
-const allowed = new Set([...Object.keys(strings), ...booleans, ...numbers, ...arrays, 'input_summary']);
+const allowed = new Set([...Object.keys(strings), ...booleans, ...numbers, ...arrays, 'input_summary', 'requested_by']);
 
 function describe(binding, args) {
   let value;
@@ -245,7 +249,10 @@ function describe(binding, args) {
   }
   if (value.input_summary !== undefined && (!value.input_summary || Array.isArray(value.input_summary)
     || typeof value.input_summary !== 'object' || reservedSummaryField(value.input_summary))) reject('INVALID_MAPPING');
-  return value;
+  if (value.requested_by === undefined) return value;
+  const { requested_by, ...description } = value;
+  if (typeof requested_by !== 'string' || !id(requested_by.trim())) reject('INVALID_MAPPING');
+  return { ...description, accountability_context: { requested_by: requested_by.trim() } };
 }
 
 function readOwnPath(input, path) {
