@@ -1,8 +1,8 @@
 class Osuite < Formula
   desc "Governed action SDK and runtime hooks for AI agents"
   homepage "https://ond.cc/osuite"
-  url "https://github.com/OndCo/osuite-sdk/releases/download/v3.4.0/osuite-3.4.0.tgz"
-  sha256 "09b2563a0bb8145bcc862d1775586599a097c24f7c2f1831af5214ceaa2c32d4"
+  url "https://github.com/OndCo/osuite-sdk/releases/download/v3.5.0/osuite-3.5.0.tgz"
+  sha256 "3ded0414bff44656a21bacc23bc792be625c19d2f42bc1eb6c386378ff6c6167"
   license "MIT"
 
   depends_on "node"
