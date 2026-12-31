@@ -74,7 +74,12 @@ function page(rows, opts, entry, args, more) {
 export function output(opts, entry, args = {}) {
   const lines = [];
   let sent = false;
-  const print = value => process.stdout.write(redactTokens(value) + '\n');
+  const print = value => {
+    // Keep JSON round-trippable without letting log values change terminal direction.
+    if (entry?.path === 'changes check' && opts.json) value = value.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
+      c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    process.stdout.write(redactTokens(value) + '\n');
+  };
   return {
     // Automation must receive the full handoff even with field selection.
     handoff(value) {

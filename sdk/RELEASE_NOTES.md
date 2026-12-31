@@ -1,3 +1,10 @@
+# SDK 3.6.0
+
+- **Find changes nobody approved, in any system.** `osuite changes check` compares an export of a system's own records with the actions in your workspace. It lists changes without an approval, changes that happened after a denial, and completed actions that left no record. It also counts matches that no person approved. Profiles for AWS CloudTrail, Azure, Entra, Google Cloud, Microsoft 365, Kubernetes, GitHub, PostgreSQL and CSV files are built in. For another system, write a profile in JSON. The export stays on your computer. `--report` sends only the differences and the counts to Studio.
+- **Ask before a change goes ahead.** `osuite gate check` tells a pipeline or a script whether an action is approved for this target and these values and still open. `osuite gate kubernetes` answers the same question for a cluster as an admission webhook. If Studio cannot be reached, the check does not pass.
+- **List who holds the keys.** `osuite inventory import` sends Studio a CSV or JSON list of keys, the systems they reach and who holds them. Leave the secrets out. **Agents → Systems** then shows the systems whose records nobody has compared with approvals.
+- `osuite scan` now shows a rule in full when a folder name in it looks like a request header option. Before, it hid the text of that rule.
+
 # SDK 3.5.0
 
 - **See every payment in a batch.** When the hook or `osuite mcp-proxy` shortens a large payment call, it now sends Studio one row for each payment, with the payee, the recipient's account, the amount and the currency. Before, the reviewer saw only a digest. Notes and other fields stay out. If a row names two amounts or two currencies that disagree, or a name is too long to show, the row is counted but not shown.

@@ -5,7 +5,7 @@ import { isObject } from '../runtime/protocol.mjs';
 import { usage } from './errors.mjs';
 import { currencyCode, jsonFields, limits, whole } from './refundInput.mjs';
 
-function timestamp(value, end) {
+export function timestamp(value, end) {
   const match = /^(\d{4}-\d\d-\d\d)(?:T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))?$/.exec(value);
   const ms = Date.parse(value);
   if (!match || !Number.isFinite(ms) || new Date(match[1]).toISOString().slice(0, 10) !== match[1]) {

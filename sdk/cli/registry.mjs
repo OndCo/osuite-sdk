@@ -56,7 +56,16 @@ const reconciliation = [
   option('action-type', 'repeat', 'Also look for completed actions of this type missing from the target. Repeat for more types.', []),
   value('source', 'Stable account label for Studio. Never use an account number or key.'),
 ];
+const gate = [
+  option('action-type', 'repeat', 'Accept this action type. Repeat for up to 20 types.', []),
+  bool('allow-without-person', 'Also accept actions released without human review.'),
+];
 const flags = {
+  'gate check': [...gate, value('action-id', 'Action ID. Defaults to OSUITE_ACTION_ID.'),
+    value('target', 'Target as recorded in the request.'), option('value', 'repeat', 'Require this value in the request. Repeat up to 20 times.', []),
+    value('operation', 'Operation being checked.')],
+  'gate kubernetes': [...gate, value('listen', 'HTTPS address as host:port.'), ...files('cert key'),
+    option('user', 'repeat', 'Check this username or prefix ending in *. Defaults to everyone.', [])],
   scan: [value('output', 'Save all findings in a new private JSON file.', null, 'o')],
   'policies create': [...policy, value('policy-type', 'Required policy type.')],
   'policies edit': [...policy, value('policy-type', 'Optional check against the existing type. The type cannot change.')],
@@ -91,6 +100,24 @@ const flags = {
     value('time', 'Compare the ISO 8601 timestamps in this column. Each must include a time zone.'),
     number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
     value('output', 'Save all findings in a new private JSON file.', null, 'o'),
+  ],
+  'inventory import': [
+    value('file', 'CSV or JSON array of key metadata. Separate reaches with semicolons in CSV.'),
+    value('source', 'Stable name for this key list.'),
+    value('kind', 'List type (saas, ci, device or idp).', 'saas'),
+    value('at', 'Export time with time zone. Defaults to now.'), dryRun,
+  ],
+  'changes check': [
+    value('profile', 'Built-in name or local .json profile.'),
+    option('file', 'repeat', 'JSON, JSON Lines or CSV file. Repeat for more files or use - for stdin.', []),
+    value('from', 'First UTC date or timestamp with a time zone.'),
+    value('to', 'Last UTC date or timestamp with a time zone.'),
+    option('map', 'repeat', 'Add an operation=action_type mapping.', []),
+    option('actor', 'repeat', 'Include this identity. Use a trailing * for a prefix.', []),
+    bool('once', 'Match each approval at most once.'),
+    bool('report', 'Send results to Studio. Requires --source and an Admin API key.'),
+    ...reconciliation.slice(2),
+    number('limit', 'Show at most this many findings on screen. The default is 20.', 20),
   ],
   'payments check': [
     ...reconciliation,
@@ -183,6 +210,10 @@ const examples = {
   'codex exec': 'codex exec "Summarize this project"', mcp: 'mcp --controlled-transfers',
   'receipts verify': 'receipts verify receipt.json --trust trust.json', 'receipts emit': 'receipts emit --out samples --synthetic refund',
   'records check': 'records check records.json --calls calls.jsonl --effects ledger.csv --key issuer.pem --tool pay --match order.id=Order,amount=Total',
+  'gate check': 'gate check --action-id act_1 --target shop/deployments/web --action-type deploy --value web:2',
+  'gate kubernetes': 'gate kubernetes --listen 0.0.0.0:8443 --cert tls.crt --key tls.key --action-type deploy',
+  'inventory import': 'inventory import --file keys.csv --source aws-prod --dry-run',
+  'changes check': 'changes check --profile generic --file changes.csv --from 2026-01-01 --to 2026-01-31',
   'payments check': 'payments check payments.csv --statement statement.xml -o report.json --json',
   'refunds check': 'refunds check refunds.csv --from 2026-01-01 --to 2026-01-31 -o report.json --json',
   'receipts sample': 'receipts sample --out samples', 'external configure': 'external configure --dry-run',
@@ -192,7 +223,7 @@ const examples = {
 // Keep discovery independent of configuration, authentication and command imports.
 export const sections = {
   'Get started': 'scan setup login connect status doctor test uninstall',
-  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds payments records',
+  Govern: 'approvals confirmations decisions policies agents runtimes keys logs ids refunds payments records changes gate inventory',
   Proofs: 'receipts checkpoint',
   Account: 'auth workspace',
   More: 'api adapters adapter external init codex mcp mcp-proxy try explain demo completion help version',
@@ -203,7 +234,7 @@ export const management = new Set([
 ]);
 
 function identity(path, handler) {
-  if (path === 'adapters check') return 'project credentials';
+  if (handler === 'gate' || path === 'adapters check' || path === 'changes check' || path === 'inventory import') return 'project credentials';
   if (path === 'approvals approve') return 'personal or project';
   if (['auth', 'workspace', 'confirmations'].includes(handler) || ['agents identities list', 'keys list', 'policies export-preapprovals'].includes(path)
       || management.has(path)) return 'personal';
@@ -227,7 +258,7 @@ export const registry = [];
 function add(path, summary, usage = '', aliases = []) {
   const handler = path.split(' ')[0];
   const section = Object.keys(sections).find(key => sections[key].split(' ').includes(handler));
-  const offlineFlag = { doctor: 'imports', 'policies preview-amount': 'local' }[path];
+  const offlineFlag = { doctor: 'imports', 'inventory import': 'dry-run', 'policies preview-amount': 'local' }[path];
   const positional = {
     'workspace use': 'workspaceId', 'agents identities revoke': 'agentId', 'keys revoke': 'id',
     'confirmations show': 'id', 'confirmations wait': 'id', 'confirmations cancel': 'id',
@@ -241,7 +272,7 @@ function add(path, summary, usage = '', aliases = []) {
   const example = examples[path] || (path.startsWith('checkpoint ') ? `${path} ${usage}` : path);
   const person = confirmable.has(path) || ['login', 'setup', 'try', 'auth login', 'approvals approve', 'confirmations wait'].includes(path) || handler === 'connect';
   registry.push({ path, aliases, summary, ...(person && { person }), ...(fields[path] && { fields: fields[path].split(' ') }), ...(positional ? { positional } : {}), usage: `osuite ${path} ${usage}`.trim(),
-    flags: [...(['refunds', 'payments', 'records', 'scan'].includes(handler) ? checkGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
+    flags: [...(['refunds', 'payments', 'changes', 'records', 'scan', 'gate', 'inventory'].includes(handler) ? checkGlobals : globals), ...(confirmable.has(path) ? [noWait, wait] : []), ...(flags[path] || flags[handler] || [])], section, auth: identity(path, handler),
     ...(offlineFlag && { offlineFlag }),
     supportsJson: true, examples: [`osuite ${example}`], handler });
 }
@@ -337,12 +368,24 @@ add('adapter', 'Work with enterprise adapter mappings.', '<command>');
 add('adapter init', 'Create an enterprise adapter mapping.', '[name] [--force]');
 add('adapter test', 'Validate an adapter mapping.', '[file]');
 add('adapter deploy', 'Validate a mapping and show registration instructions.', '[file]');
+add('gate', 'Check an approval before making a change. Set OSUITE_BASE_URL and OSUITE_API_KEY.', '<command>');
+add('gate check', 'Proceed only on exit 0. Exit 1 means denied and 2 means the check could not be completed.',
+  '[--action-id ID] --target TARGET --action-type TYPE [--value VALUE] [--operation OP] [--allow-without-person] [--json]');
+add('gate kubernetes', 'Serve Kubernetes admission checks over HTTPS.',
+  '--listen HOST:PORT --cert FILE --key FILE --action-type TYPE [--user NAME] [--allow-without-person]');
+add('inventory', 'List the systems that keys can reach.', '<command>');
+add('inventory import', 'Upload key metadata with an Admin API key. Set OSUITE_BASE_URL and OSUITE_API_KEY.',
+  '--file FILE --source NAME [--kind saas|idp|ci|device] [--at TIME] [--dry-run] [--json]');
+add('changes', 'Compare exported changes with workspace approvals.', '<command>');
+add('changes profiles', 'List built-in profiles or print one as JSON.', '[NAME]');
+add('changes check', 'Compare local records with Studio approvals. Set OSUITE_BASE_URL and OSUITE_API_KEY.',
+  '--profile PROFILE --file FILE --from DATE --to DATE [--report --source LABEL] [--json]');
 add('refunds', 'Compare local refund records with Stripe.', '<command>');
 add('refunds check', 'Compare a local CSV or JSONL file with Stripe without signing in to OSuite.',
-  'FILE --from DATE [--to DATE] [--id-field NAME] [--columns MAP] [--limit N] [-o FILE] [--json]');
+  '(FILE | --studio) --from DATE [--to DATE] [--id-field NAME] [--columns MAP] [--limit N] [-o FILE] [--json]');
 add('payments', 'Compare recorded payments with local bank statements.', '<command>');
 add('payments check', 'Compare a local CSV or JSONL file with camt.053 statements offline.',
-  'FILE --statement STATEMENT [--columns MAP] [--limit N] [-o FILE] [--json]');
+  '(FILE | --studio) --statement STATEMENT [--columns MAP] [--limit N] [-o FILE] [--json]');
 add('records', 'Compare signed tool decisions with a target system export offline.', '<command>');
 add('records check', 'Check Agent Governance Toolkit receipts against tool calls and a target system export offline.',
   'RECORDS --calls CALLS --effects EFFECTS --key KEY --tool NAME --match MAP [--time COLUMN] [--limit N] [-o FILE] [--json]');
@@ -430,13 +473,16 @@ export function helpText(entry, version) {
       'The command exits with 0 for a match, 1 for differences and 2 for invalid input.');
     if (entry.handler === 'payments') lines.push('',
       'Include payment_id, amount, currency and account. You can also include reference and date (YYYY-MM-DD).',
-      'Use --statement once per camt.053 XML file. No credentials or network connection are needed.',
+      'Use --statement once per camt.053 XML file. Without --studio, no credentials or network connection are needed.',
       'The command exits with 0 for a match, 1 for differences and 2 for invalid input.');
     if (entry.handler === 'refunds') lines.push('',
       'In the Stripe Dashboard, create a restricted key with read access only to Charges (charge_read).',
       'Set STRIPE_REFUND_READ_KEY to that rk_test_ or rk_live_ key.',
       'Include refund_id, amount and currency. You can also include payment, limit and stripe_refund_id.',
       'The command exits with 0 for a match and 1 for differences.');
+    if (entry.path === 'changes check') lines.push('',
+      'Run osuite changes profiles to list the built-in profiles and the export each one reads.',
+      'The command exits with 0 for a complete match, 1 for differences and 2 for unread records or an error.');
     if (entry.person) lines.push('', 'Needs a person  With --json or --no-wait it prints a Studio link for them and exits 5. Run the resume command afterwards.');
     if (entry.fields) lines.push('', 'JSON fields  ' + entry.fields.join(', '));
   }

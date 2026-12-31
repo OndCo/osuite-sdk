@@ -5,7 +5,7 @@ import { accountKey, readStatements } from './camt.mjs';
 import { distinct } from './payments.mjs';
 
 const endpoint = '/api/reconciliation';
-const approved = a => ['released', 'completed', 'unknown'].includes(a.state);
+export const approved = a => ['released', 'completed', 'unknown'].includes(a.state);
 const money = a => a.currency + ':' + a.amount_minor;
 const iso = ms => new Date(ms).toISOString();
 const digest = key => sha256(canonicalJson(key));
@@ -154,19 +154,32 @@ function bank(args) {
   return { system: 'bank', period_from, period_to, gaps, rows, source: 'bank-' + digest(owner).slice(0, 16) };
 }
 
-async function readActions(client, period) {
+function validMoney(a) {
+  return (a.key_digest === null || /^[0-9a-f]{64}$/.test(a.key_digest)) && a.amount_minor > 0
+    && Array.isArray(a.systems) && Number.isSafeInteger(a.amount_minor) && /^[A-Z]{3}$/.test(a.currency);
+}
+
+const instant = t => typeof t === 'string' && Number.isFinite(Date.parse(t));
+function validChange(a) {
+  return typeof a.by_person === 'boolean' && [a.approved_at, a.released_at, a.ended_at].every(t => t === null || instant(t))
+    && instant(a.registered_at) && typeof a.values_complete === 'boolean' && Array.isArray(a.values)
+    && a.values.length <= 64 && a.values.every(v => typeof v === 'string' && /^[a-f0-9]{32}$/.test(v));
+}
+
+export async function readActions(client, period, view) {
   const query = new URLSearchParams({ from: iso(Date.parse(period.period_from) - 7 * 86400000), to: period.period_to });
+  if (view) query.set('view', view);
   const actions = [], cursors = new Set(), ids = new Set();
   for (;;) {
-    const { body } = await client.request('GET', endpoint + '/actions?' + query);
+    const { ok, body } = await client.request('GET', endpoint + '/actions?' + query);
     const cursor = body?.next_cursor;
     const failed = () => usage('Not checked. Could not read the full Studio action list.');
-    if (!Array.isArray(body?.items) || (cursor !== null && (!cursor || typeof cursor !== 'string' || cursors.has(cursor)))) throw failed();
+    if (view && ok && body?.view !== view) throw usage('Not checked. Studio did not return view=changes.');
+    if ((view && !ok) || !Array.isArray(body?.items) || (cursor !== null && (!cursor || typeof cursor !== 'string' || cursors.has(cursor)))) throw failed();
     for (const a of body.items) {
       if (typeof a?.action_id !== 'string' || !a.action_id || ids.has(a.action_id)
-          || typeof a.action_type !== 'string' || !(a.key_digest === null || /^[0-9a-f]{64}$/.test(a.key_digest))
-          || a.amount_minor <= 0 || !Array.isArray(a.systems) || !Number.isSafeInteger(a.amount_minor)
-          || !Number.isFinite(Date.parse(a.registered_at)) || !/^[A-Z]{3}$/.test(a.currency)
+          || typeof a.action_type !== 'string' || !Number.isFinite(Date.parse(a.registered_at))
+          || !(view ? validChange(a) : validMoney(a))
           || !(approved(a) || ['waiting', 'denied', 'revoked', 'expired'].includes(a.state))) throw failed();
       ids.add(a.action_id);
       actions.push({ ...a, registered_at: iso(Date.parse(a.registered_at)) });
@@ -177,15 +190,40 @@ async function readActions(client, period) {
   }
 }
 
-export async function checkStudio({ command, args, opts }, io) {
+export function studioClient() {
   const { OSUITE_BASE_URL: baseUrl, OSUITE_API_KEY: apiKey } = process.env;
   if (!validatedBaseUrl(baseUrl) || !apiKey || apiKey === process.env.STRIPE_REFUND_READ_KEY) throw usage('Set OSUITE_BASE_URL and OSUITE_API_KEY.');
-  const client = createApiClient({ baseUrl, apiKey }, { timeoutMs: 15000, maxResponseBytes: 1048576 });
-  const { rows, source, ...period } = command === 'refunds' ? await stripe(args) : bank(args);
-  const label = args.source ?? source;
+  let refused = null;
+  const client = createApiClient({ baseUrl, apiKey }, { timeoutMs: 15000, maxResponseBytes: 1048576, async fetchImpl(url, init) {
+    const response = await fetch(url, init);
+    // The shared client drops the body of a refused request. Keep the name of the refused field.
+    refused = response.status === 400 ? (await response.clone().json().catch(() => null))?.field : null;
+    return response;
+  } });
+  return { request: client.request, refusedField: () => refused };
+}
+
+export function checkLabel(label) {
+  const apiKey = process.env.OSUITE_API_KEY;
   if (!label.trim() || label.length > 80 || label.includes(apiKey) || label.includes(process.env.STRIPE_REFUND_READ_KEY || '\0')) {
     throw usage('Choose a short account label without credentials.');
   }
+}
+
+export async function sendReport(client, body) {
+  const response = await client.request('POST', endpoint, body);
+  if (response.status === 403) throw usage('Nothing was reported. Use an Admin API key. Agents hold Member keys, which cannot report a check.');
+  const field = client.refusedField?.();
+  if (typeof field === 'string' && /^[\w./-]{1,128}$/.test(field)) throw usage('Invalid report field ' + field + '.');
+  if (!response.ok || !response.body?.run_id) throw usage('Could not confirm the report in Studio.');
+  return response.body;
+}
+
+export async function checkStudio({ command, args, opts }, io) {
+  const client = studioClient();
+  const { rows, source, ...period } = command === 'refunds' ? await stripe(args) : bank(args);
+  const label = args.source ?? source;
+  checkLabel(label);
   const actions = await readActions(client, period);
   rows.sort((a, b) => a.occurred_at.localeCompare(b.occurred_at));
   const { matched, items, unchecked, notes } = compareActions(rows, actions, period, args['action-type']);
@@ -200,10 +238,8 @@ export async function checkStudio({ command, args, opts }, io) {
     const body = { schema_version: 'osuite.reconciliation.v1', source: label, ...result, action_types: args['action-type'] ?? [] };
     reported_fields = [...Object.keys(body), ...fields.map(f => 'items.' + f), 'gaps.from', 'gaps.to'];
     if (!opts.json) io.line('Sending to Studio: ' + reported_fields.join(', '));
-    const response = await client.request('POST', endpoint, body);
-    if (response.status === 403) throw usage('Nothing was reported. Use an Admin API key. Agents hold Member keys, which cannot report a check.');
-    if (!response.ok || !response.body?.run_id) throw usage('Could not confirm the report in Studio.');
-    run = response.body;
+    run = await sendReport(client, body);
+
   }
   process.exitCode = !complete ? 2 : ok ? 0 : 1;
   if (opts.json) {

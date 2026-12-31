@@ -102,6 +102,10 @@ With a shared read-only SDK, run `node /shared/sdk/cli.js doctor --imports --fro
 The [import check](GOVERNED_TOOLS.md#check-esm-imports-before-startup) resolves
 each public ESM entry without `NODE_PATH` and exits 1 on any failure.
 
+### Import a key list
+
+With npm 3.6.0, run `osuite inventory import --file keys.csv --source aws-prod --dry-run` to check a CSV file or JSON array offline. Include `external_id` and `kind`, list systems under `reaches` (separated by semicolons in CSV), and omit all secrets. Set `OSUITE_BASE_URL` and an Admin `OSUITE_API_KEY`, then remove `--dry-run` to replace the list for that source. See [Systems](https://docs.osuite.ai/docs/governance/systems).
+
 ### Connect And Verify
 
 `osuite setup` connects Claude Code and Codex for every project on this computer.

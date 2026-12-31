@@ -1,3 +1,4 @@
+import { sourceKinds } from '../inventoryFields.mjs';
 import { globals, paths, children, closest, resolvePath } from './registry.mjs';
 import { usage } from './errors.mjs';
 
@@ -95,6 +96,7 @@ A failed request never switches identities. Inspect both with osuite status or o
 5  A human must review in Studio and the CLI is not waiting
 6  Blocked by policy
 130  Interrupted. Resume a proposal with osuite confirmations wait ID
+For gate check, proceed only on 0. Exit 1 means denied and 2 means the check could not be completed.
 Offline receipt verification retains its format-specific codes (0–7). Codex execution retains its host and trust codes.`,
   json: `OSuite JSON
 --json writes one document to stdout. Streams use NDJSON, one document per line.
@@ -183,9 +185,9 @@ export function parse(argv) {
       if (value !== undefined && !['true', 'false'].includes(value)) choice(key, value, ['true', 'false']);
       value = negated ? false : value !== 'false';
     } else {
-      if (value === undefined && next && !next.startsWith('-')) value = tokens[++i];
+      if (value === undefined && next && (!next.startsWith('-') || (entry?.path === 'changes check' && name === 'file' && next === '-'))) value = tokens[++i];
       // Offline verification owns the format-specific validation and exit codes.
-      if (!value && !help && (globalFlag || entry?.path === 'receipts get' || !['receipts', 'checkpoint'].includes(entry?.handler))) throw usage(`Expected a value for ${key}.`);
+      if (!value && (!help || entry?.handler === 'gate') && (globalFlag || entry?.path === 'receipts get' || !['receipts', 'checkpoint'].includes(entry?.handler))) throw usage(`Expected a value for ${key}.`);
       if (type === 'integer' && !help && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
         throw usage(`Expected a non-negative integer for ${key}.`);
       }
@@ -197,6 +199,7 @@ export function parse(argv) {
       else raw.push('--' + name, value);
     }
     const dest = globalFlag ? opts : args;
+    if (entry?.handler === 'gate' && type !== 'repeat' && Object.hasOwn(dest, name)) throw usage('Specify only one ' + key + '.');
     if (entry?.path === 'records check' && name === 'tool' && Object.hasOwn(args, name)) throw usage('Specify only one tool.');
     if (name === 'workspace' && Object.hasOwn(opts, name)) throw usage('Specify only one workspace.');
     if (type === 'repeat') (dest[name] ??= []).push(value);
@@ -213,7 +216,7 @@ export function parse(argv) {
   return { command, entry, opts, args, sub, raw, help, topic };
 }
 
-export const policyTypes = ['risk_threshold', 'amount_threshold', 'allowed_values', 'business_hours', 'require_approval', 'block_action_type', 'rate_limit',
+export const policyTypes = ['risk_threshold', 'amount_threshold', 'allowed_values', 'business_hours', 'action_sequence', 'require_approval', 'block_action_type', 'rate_limit',
   'webhook_check', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
 
 export function choice(label, input, values) {
@@ -227,7 +230,7 @@ function validateChoices(entry, args) {
     role: ['member', 'readonly', 'admin'], 'policy-type': policyTypes,
     enabled: ['true', 'false'], mode: ['off', 'shadow', 'advisory', 'enforced'],
     'account-model': ['customer_managed', 'osuite_managed', 'self_hosted'],
-    kind: ['effect', 'record'], sandbox: ['read-only', 'workspace-write'],
+    kind: entry.handler === 'inventory' ? sourceKinds : ['effect', 'record'], sandbox: ['read-only', 'workspace-write'],
     'on-guard-unavailable': ['block', 'allow'],
     runtime: entry.handler === 'doctor' ? ['sdk', 'mcp'] : ['auto', 'codex', 'cursor', 'claude', 'sdk', 'mcp'],
     // Receipt commands check --format and --signature themselves: a mistake there is one fixed JSON result on stdout.

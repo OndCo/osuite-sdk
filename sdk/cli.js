@@ -2158,7 +2158,9 @@ async function main() {
   if (args['no-wait'] || (args.resume && !help)) opts.json = true;
   opts.command = entry?.path;
   io = output(opts, help ? null : entry, args);
-  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'refunds', 'payments', 'records', 'adapter', 'codex', 'decisions', 'logs', 'agents',
+  // A pipeline that forgets the subcommand must not continue.
+  if (entry?.path === 'gate' && !help) throw usage(entry.usage);
+  if (help || ['ids', 'completion', 'checkpoint', 'receipts', 'refunds', 'payments', 'changes', 'gate', 'inventory', 'records', 'adapter', 'codex', 'decisions', 'logs', 'agents',
     'auth', 'workspace', 'confirmations', 'agents identities', 'keys', 'policies', 'policies export-preapprovals', 'runtimes', 'runtimes posture'].includes(entry?.path)) {
     if (topic) {
       return io.data({ topic, text: topics[topic], ...(topic === 'agents' && agentGuide) }, topics[topic]);
@@ -2190,6 +2192,20 @@ async function main() {
   if (command === 'doctor' && (args.imports || args.from)) {
     const { checkImports } = await import('./cli/imports.mjs');
     return checkImports(pkg, args, io, opts.json);
+  }
+  if (command === 'gate') {
+    const { runGate } = await import('./cli/gate.mjs');
+    return runGate(parsed, io);
+  }
+  if (command === 'inventory') {
+    if (!args['dry-run']) loadProjectEnvironment(command);
+    const { importInventory } = await import('./cli/inventory.mjs');
+    return importInventory(args, io);
+  }
+  if (command === 'changes') {
+    if (entry.path === 'changes check') loadProjectEnvironment(command);
+    const { changes } = await import('./cli/changes.mjs');
+    return changes(parsed, io);
   }
   if (command === 'records') {
     const { checkRecords } = await import('./cli/records.mjs');
@@ -2289,6 +2305,9 @@ async function main() {
 process.stdout.on('error', error => { if (error.code === 'EPIPE') process.exit(process.exitCode ?? 0); throw error; });
 
 main().catch(error => {
+  if (opts?.command?.startsWith('gate ') || process.argv[2] === 'gate') {
+    error = usage('Could not complete the gate check. ' + (error.code === 'USAGE' ? error.message : 'Check the configuration and try again.'));
+  }
   try { checkIdentity(); }
   catch (fatal) { error = fatal; }
   if (CONTROLLED_TRANSFER_CLI && !['AGENT_IDENTITY_REVOKED', 'DIAGNOSIS_FAILED'].includes(error.code)) {

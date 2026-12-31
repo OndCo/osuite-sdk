@@ -121,7 +121,7 @@ export function permission(agent, raw, source, decision = 'allow', kind, pattern
   } else item = shell(raw.replace(/^([^\s:]+):(?=\S)/, '$1 '), true, pattern, decision);
   const secret = credential(raw);
   // A header, query or assignment may hold private data even without a recognizable token.
-  const privateValue = /[=?\r\n\x1b]|-[a-zA-Z]*H|--(?:proxy-)?header|\b[\w-]+:\s/.test(raw);
+  const privateValue = /[=?\r\n\x1b]|(?<!\w)-[a-zA-Z]*H|--(?:proxy-)?header|\b[\w-]+:\s/.test(raw);
   const rule = secret || privateValue ? null : raw;
   const key = JSON.stringify([agent, item.kind, item.pattern || item.value, item.prefix, item.server, item.tool, item.inner]);
   return { ...item, agent, decision, rule, source, key, id: secret && item.id !== 'any_command' ? 'secret_in_rule' : item.id };
