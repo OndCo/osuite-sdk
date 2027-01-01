@@ -7,16 +7,28 @@ import { actionAdmission, admitAction, cavaFingerprint, matchesAction } from './
 import { loadRuntimeConfig } from './config.mjs';
 import { buildActionContext, hiddenPaymentCodes, summarizeToolInput, withPaymentCodes, withPaymentLines } from './context.mjs';
 import { emitRuntimeEvent, openSession } from './hook.mjs';
-import { recordOutcome } from './outcome.mjs';
-import { canonicalJson, createApiClient, isObject, sha256, validatedBaseUrl } from './protocol.mjs';
+import { recordOutcome, resultFields, resultValues } from './outcome.mjs';
+import { canonicalJson, createApiClient, exactNumbers, isObject, sha256, validatedBaseUrl } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 
 const LIMIT = 4 * 1024 * 1024;
 const UNKNOWN = 'Execution outcome unknown. Verify the result in the target system before retrying. Do not resend automatically.';
 const UNCONFIRMED = 'OSuite could not confirm admission for this input. The tool was not sent.';
+const PENDING = Symbol('pending');
 const MISSING_ID = 'Tool calls require a request ID.';
 const OVERSIZE = 'MCP message exceeds 4 MiB.';
-const output = message => process.stdout.write(JSON.stringify(message) + '\n');
+// The review and the reported fields read a number with many digits as text. The
+// other side gets the number as it was written.
+const exact = new WeakMap(), mark = randomUUID(), marked = new RegExp(`"${mark}([^"]+)"`, 'g');
+function parse(text) {
+  const message = JSON.parse(text), kept = exactNumbers(text);
+  if (isObject(message) && kept !== text) {
+    exact.set(message, { value: JSON.parse(kept), wire: JSON.stringify(JSON.parse(exactNumbers(text, mark))).replace(marked, '$1') });
+  }
+  return message;
+}
+const wire = message => exact.get(message)?.wire ?? JSON.stringify(message);
+const output = message => process.stdout.write(wire(message) + '\n');
 const error = (id, message, code = -32600) => output({ jsonrpc: '2.0', id, error: { code, message } });
 const stopped = (id, text) => output(stoppedMessage(id, text));
 const stoppedMessage = (id, text) => ({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text }] } });
@@ -72,7 +84,7 @@ function matchesEcho(body, context) {
 // Only receipts are replayable. No queue entry contains arguments or a command.
 function outcomeQueue(api, config, store) {
   const key = 'mcp-proxy:reports', active = new Set();
-  async function report({ receipt, status, ended }) {
+  async function report({ receipt, status, ended }, result_values) {
     const id = receipt.tool_use_id;
     if (active.has(id)) return;
     active.add(id);
@@ -81,17 +93,17 @@ function outcomeQueue(api, config, store) {
       if (!store.read(state)) store.write(state, { ...receipt, schema: 'osuite.node_action.v1',
         require_signature: config.signatureMode === 'required' });
       const ack = await recordOutcome(config, { tool_use_id: id }, { api, store, now: () => ended,
-        nativeOutcome: { status, summary: `MCP upstream reported ${status}. Output omitted.` } });
+        nativeOutcome: { status, result_values, summary: `MCP upstream reported ${status}. Output omitted.` } });
       if (ack.recorded) store.update(key, list => list.filter(item => item.receipt.tool_use_id !== id));
     } catch { /* Keep the same timestamp and event identity for the next attempt. */ }
     finally { active.delete(id); }
   }
   return {
     flush() { for (const item of store.read(key) || []) void report(item); },
-    save(receipt, status) {
+    save(receipt, status, values) {
       const item = { receipt, status, ended: Date.now() };
       store.update(key, list => [...(list || []), item]);
-      void report(item);
+      void report(item, values);
     },
   };
 }
@@ -116,10 +128,12 @@ function closedReason(body) {
   if (body?.decision === 'block' || body?.decision?.decision === 'block') return 'Blocked by OSuite policy.';
 }
 
-async function waitForReview(api, context, held, config, request, resume, forget) {
+async function waitForReview(api, context, held, config, request, { resume, again, forget }) {
   const { wait } = config;
   const { params } = request.message;
-  const token = params._meta?.progressToken;
+  const given = params._meta?.progressToken;
+  // JSON.parse has rounded a longer number, so the client would not know it.
+  const token = typeof given === 'string' || Number.isSafeInteger(given) ? given : null;
   const signal = request.controller.signal;
   const end = performance.now() + wait;
   let elapsed = 0;
@@ -139,12 +153,17 @@ async function waitForReview(api, context, held, config, request, resume, forget
       const body = response.body, action = body?.action ?? body;
       if (response.error === 'timeout' && wait && performance.now() >= end) break;
       if (!response.ok || !matchesEcho(body, context) || !matchesAction(body, context, held)) return UNCONFIRMED;
+      // This proxy closed the request, but the call never ran.
+      if (held.recheck && action.status === 'cancelled' && action.approval_decision !== 'deny') return again ? PENDING : UNCONFIRMED;
       const reason = closedReason(body);
       if (reason) {
         forget(body);
         return reason + decisionReason(body, config);
       }
-      if (action.status === 'pending_approval') continue;
+      if (action.status === 'pending_approval') {
+        if (again) return PENDING;
+        continue;
+      }
       if (action.status !== 'running' || action.timestamp_end != null || action.approval_redeemed_at != null) return UNKNOWN;
       return action.approved_by || action.approved_at ? null : UNCONFIRMED;
     }
@@ -204,20 +223,26 @@ function governance(config, target, identity) {
       // The result of the last attempt never arrived. Its action is still open in
       // OSuite, which holds this request until a person settles the earlier one.
       const stale = prior?.sent && prior.receipt.tool_use_id;
-      const live = current => current?.sent && current.receipt.tool_use_id === stale ? null : current;
-      if (stale) prior = null;
+      // With a request still in the marker, nothing was sent. That request counts.
+      const unsent = ({ held, receipt: { action_id, result_fields, ...receipt } }) => (held ? { receipt, held } : null);
+      const live = current => current?.sent && current.receipt.tool_use_id === stale ? unsent(current) : current;
+      if (stale) prior = unsent(prior);
       const reviewed = prior?.reviewed;
       if (reviewed) prior = null;
       if (prior && (!prior.held || prior.receipt?.tool_input_digest !== digest || prior.receipt.tool_name !== params.name)) return UNCONFIRMED;
-      const receipt = prior?.receipt || { runtime_session_id: session, tool_name: params.name,
+      const sessionId = request.authorizationDigest ? 'sess_' + sha256(canonicalJson([session, request.authorizationDigest])) : session;
+      const signal = request.controller.signal;
+      const receipt = prior?.receipt || { runtime_session_id: sessionId, tool_name: params.name,
         tool_input_digest: digest, tool_use_id: 'tool_' + randomUUID() };
       const context = proposal(config, target, params, receipt, tools.find(params.name, request.authorizationDigest));
-      const signal = request.controller.signal;
       const event = (type, action, payload) => emitRuntimeEvent(api, config, receipt, type, action, payload);
       await openSession(api, config, { session_id: receipt.runtime_session_id }, store);
+      let held = prior?.held;
+      // The call only waited for something the agent can do itself, such as looking
+      // something up. This retry asks again and keeps the waiting request until it runs.
+      let again = held?.recheck, resume = Boolean(held);
       signal.throwIfAborted();
       await event('tool_preflight', null, { tool_input_digest: digest, source: 'mcp_proxy' });
-      let held = prior?.held;
       // With an expired review still in the store, the same arguments would get
       // the old answer for good. The next call opens a new one, and doesn't run
       // without OSuite, whatever OSUITE_GUARD_FAILURE_MODE says.
@@ -226,19 +251,27 @@ function governance(config, target, identity) {
       };
       // Persist before writing to either transport. A crash or uncertain reply leaves
       // the marker in place. Only a correlated terminal response clears it.
-      function claim(actionId) {
+      function claim(actionId, fields) {
         signal.throwIfAborted();
-        request.receipt = { ...receipt, action_id: actionId };
+        request.receipt = { ...receipt, action_id: actionId, ...(fields ? { result_fields: fields } : {}) };
         request.key = key;
         store.update(key, saved => {
           const current = live(saved);
           if (current?.sent || current?.held?.actionId !== held?.actionId) throw new Error('Concurrent call');
-          return { sent: true, receipt: request.receipt };
+          return { sent: true, receipt: request.receipt, ...(held && actionId !== held.actionId ? { held } : {}) };
         });
       }
+      // Nothing runs under this action any more, so nobody has to answer or settle it.
+      async function close(actionId, output_summary) {
+        const { ok, body } = await api.request('PATCH', '/api/actions/' + actionId,
+          { status: 'cancelled', output_summary }, { timeoutMs: 2000 }).catch(() => ({}));
+        const action = body?.action ?? body;
+        return ok && action?.action_id === actionId && action.status === 'cancelled';
+      }
+      let asking = false;
       const decisionApi = { async request(method, path, body, options) {
         signal.throwIfAborted();
-        const data = held && path === '/api/actions' ? { ...body, status: 'running' } : body;
+        const data = held && !asking && path === '/api/actions' ? { ...body, status: 'running' } : body;
         const response = await api.request(method, path, data, { ...options, signal });
         if (response.ok && (!matchesEcho(response.body, context) || (response.body.error && !closedReason(response.body)))) {
           throw new Error('Mismatched admission');
@@ -247,12 +280,16 @@ function governance(config, target, identity) {
       } };
       for (;;) {
         if (held) {
-          const message = await waitForReview(api, context, held, config, request, !!prior, forget);
-          if (message) return message;
+          const answer = await waitForReview(api, context, held, config, request, { resume, again, forget });
+          asking = answer === PENDING;
+          if (answer && !asking) return answer;
+          again = resume = false;
         }
         signal.throwIfAborted();
         const result = await admitAction(context, { api: decisionApi, config });
         const { actionId, response, decision } = result;
+        // Without a clear yes or another request, the call goes on waiting for its review.
+        if (asking && !result.authorized && (decision !== 'require_approval' || !actionId || actionId === held.actionId)) continue;
         if (!held && result.degraded && decision === 'allow') {
           if (reviewed) return UNCONFIRMED;
           claim(null);
@@ -262,30 +299,75 @@ function governance(config, target, identity) {
         const reason = closedReason(response);
         if (reason || (!result.authorized && decision !== 'require_approval')) {
           void event('tool_blocked', actionId, { reason: result.reason });
+          // The decision alone leaves no action. The refusal does not wait for this record.
+          if (!held && result.reason === 'policy_block') {
+            api.request('POST', '/api/actions', { ...context, status: 'cancelled', timestamp_end: new Date().toISOString(),
+              error_message: 'CLIENT_BLOCKED' }).catch(() => {});
+          }
           forget(response);
           if (reason) return reason + decisionReason(response, config);
           return result.rejectedStatus === 403 ? 'Blocked by OSuite policy.' : UNCONFIRMED;
         }
         // The rules changed after the review, so OSuite opened a new request.
         const replaced = held && actionId !== held.actionId;
-        if (replaced && result.authorized) return UNCONFIRMED;
+        if (replaced && result.authorized && !asking) return UNCONFIRMED;
         if (result.authorized) {
+          const fresh = !held || replaced;
           // A GET, a different action or an unredeemed approval cannot release a hold.
-          if (held && !actionAdmission(response, 'require_approval', context, held).authorized) return UNCONFIRMED;
-          if (!held && (response.action.approval_redeemed_at || response.approval?.state === 'approved')) return UNCONFIRMED;
-          claim(actionId);
+          if (!fresh && !actionAdmission(response, 'require_approval', context, held).authorized) return UNCONFIRMED;
+          if (fresh && (response.action.approval_redeemed_at || response.approval?.state === 'approved')) return UNCONFIRMED;
+          try { claim(actionId, resultFields(response.result_fields)); } catch (error) {
+            if (fresh) void close(actionId, 'The call was not sent.');
+            throw error;
+          }
+          if (replaced && (!await close(held.actionId, 'The same call no longer needs a person.') || signal.aborted)) {
+            // A person may have answered in the meantime. That answer counts.
+            store.update(key, saved => (saved?.sent && saved.receipt.action_id === actionId ? { receipt, held } : saved ?? null));
+            request.receipt = request.key = null;
+            await close(actionId, 'The call was not sent.');
+            asking = false;
+            resume = true;
+            continue;
+          }
+          // Until here an interruption leads back to the request that was waiting.
+          if (replaced) {
+            try {
+              store.update(key, saved => {
+                if (saved?.receipt?.action_id !== actionId) throw new Error('Concurrent call');
+                return { sent: true, receipt: saved.receipt };
+              });
+            } catch (error) {
+              void close(actionId, 'The call was not sent.');
+              throw error;
+            }
+          }
           void event('tool_allowed', actionId, { decision });
           return null;
         }
         if (held && !replaced) return UNCONFIRMED;
-        const previous = held?.actionId;
+        const waiting = held, previous = held?.actionId;
         held = { actionId, fingerprint: cavaFingerprint(response), reason: decisionReason(response, config),
+          ...(response.recheck_on_retry === true ? { recheck: true } : {}),
           url: `${config.baseUrl}/approvals?action=${encodeURIComponent(actionId)}` };
-        store.update(key, saved => {
-          const current = live(saved);
-          if (current && ![actionId, previous].includes(current.held?.actionId)) throw new Error('Concurrent review');
-          return { receipt, held };
-        });
+        try {
+          store.update(key, saved => {
+            const current = live(saved);
+            if (current && ![actionId, previous].includes(current.held?.actionId)) throw new Error('Concurrent review');
+            return { receipt, held };
+          });
+        } catch (error) {
+          if (asking) void close(actionId, 'The call was not sent.');
+          throw error;
+        }
+        if (asking && !await close(previous, 'A newer request for the same call replaced this one.')) {
+          // A person may have answered in the meantime. That answer counts.
+          store.update(key, saved => (saved?.held?.actionId === actionId ? { receipt, held: waiting } : saved ?? null));
+          await close(actionId, 'The call was not sent.');
+          held = waiting;
+          asking = false;
+          resume = true;
+          continue;
+        }
         void event('tool_requires_approval', actionId, { decision });
       }
     } finally { if (!request.key) busy.delete(key); }
@@ -294,7 +376,12 @@ function governance(config, target, identity) {
   function finish(request, message) {
     if (!request.receipt) return;
     try {
-      if (request.receipt.action_id) reports.save(request.receipt, message.error || message.result?.isError ? 'failed' : 'completed');
+      if (request.receipt.action_id) {
+        const failed = message.error || message.result?.isError;
+        const { structuredContent, content } = (exact.get(message)?.value ?? message).result ?? {};
+        const values = !failed && !request.cancelled && resultValues({ structuredContent, content }, request.receipt.result_fields);
+        reports.save(request.receipt, failed ? 'failed' : 'completed', values);
+      }
       store.remove(request.key);
     } catch { process.stderr.write('OSuite could not persist the MCP outcome. Check the action in Studio.\n'); }
   }
@@ -397,7 +484,7 @@ function remoteServer(url, receive, lost) {
     if (authorization) headers.authorization = authorization;
     const response = await fetch(url, {
       method: message ? 'POST' : 'GET', redirect: 'error', headers,
-      body: message ? JSON.stringify(message) : undefined,
+      body: message ? wire(message) : undefined,
       signal: request ? AbortSignal.any([lifetime.signal, request.controller.signal]) : lifetime.signal,
     });
     if (!response.body || (!response.ok && !request)) {
@@ -413,7 +500,7 @@ function remoteServer(url, receive, lost) {
         continue;
       }
       if (sse && !frame.text.trim()) continue;
-      const reply = JSON.parse(frame.text);
+      const reply = parse(frame.text);
       if (!isObject(reply) || reply.jsonrpc !== '2.0') return lost(request);
       const done = request && responseTo(reply, message.id);
       if (!response.ok && !(done && isObject(reply.error))) return lost(request);
@@ -451,7 +538,7 @@ function localServer(argv, receive, disconnected, oversize) {
   void (async () => {
     for await (const frame of frames(child.stdout)) {
       if (frame.large) oversize(prefixId(frame.text));
-      else if (frame.text.trim()) receive(JSON.parse(frame.text));
+      else if (frame.text.trim()) receive(parse(frame.text));
     }
   })().then(disconnected, disconnected);
   function kill(signal) {
@@ -462,7 +549,7 @@ function localServer(argv, receive, disconnected, oversize) {
     } catch { /* Already gone. */ }
   }
   return {
-    send(message) { child.stdin.write(JSON.stringify(message) + '\n'); },
+    send(message) { child.stdin.write(wire(message) + '\n'); },
     async close() {
       child.stdin.end();
       kill('SIGTERM');
@@ -472,7 +559,7 @@ function localServer(argv, receive, disconnected, oversize) {
   };
 }
 
-export { LIMIT, UNKNOWN, UNCONFIRMED, OVERSIZE, MISSING_ID, stoppedMessage, frames, events, responseTo, validReply };
+export { parse, wire, LIMIT, UNKNOWN, UNCONFIRMED, OVERSIZE, MISSING_ID, stoppedMessage, frames, events, responseTo, validReply };
 
 export function proxySetup({ _: argv, url, label, wait = '45', timeout = '600' }, env, allowHttp = false) {
   const seconds = /^\d+(?:\.\d+)?$/;
@@ -564,6 +651,7 @@ export function runMcpProxy(args, env) {
     if (method === 'notifications/cancelled') {
       const request = pending.get(message.params?.requestId);
       if (request && !request.sent) return remove(request);
+      if (request) request.cancelled = true;
     }
     if (method === undefined || id === undefined) {
       if (method === 'tools/call') return error(null, MISSING_ID);
@@ -594,8 +682,10 @@ export function runMcpProxy(args, env) {
       if (frame.large) { error(prefixId(frame.text), OVERSIZE); continue; }
       if (!frame.text.trim()) continue;
       let message;
-      try { message = JSON.parse(frame.text); } catch { error(null, 'Parse error', -32700); continue; }
+      try { message = parse(frame.text); } catch { error(null, 'Parse error', -32700); continue; }
       if (!isObject(message) || message.jsonrpc !== '2.0') { error(null, 'Invalid Request'); continue; }
+      const args = exact.get(message)?.value.params?.arguments;
+      if (args) message.params.arguments = args;
       void handle(message).catch(() => error(message.id ?? null, 'MCP request failed.', -32000));
     }
   })().then(() => close(), () => close(1));

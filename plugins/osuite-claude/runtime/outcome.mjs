@@ -1,11 +1,60 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
+import { canonicalJson, exactNumbers, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { deriveToolUseId } from './context.mjs';
 
 const pending = reason => ({ recorded: false, reason });
 const SESSION_TAIL_BYTES = 8 * 1024 * 1024;
 const SESSION_SOURCE = 'codex_session_record';
+
+export function resultFields(paths) {
+  if (!Array.isArray(paths) || !paths.length || paths.length > 20
+      || !paths.every(path => typeof path === 'string' && path.length <= 330
+        && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,4}$/.test(path))) return;
+  const fields = paths.filter(path => !path.split('.').some(key => ['__proto__', 'constructor', 'prototype'].includes(key)));
+  return fields.length ? fields : undefined;
+}
+
+const scalar = value => value === null || typeof value === 'boolean' || (Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER)
+  || (typeof value === 'string' && value.length <= 500);
+
+function resultRow(response) {
+  // A host can supply a row array directly instead of MCP content blocks.
+  if (Array.isArray(response) && !response.some(block =>
+    ['text', 'image', 'audio', 'resource', 'resource_link'].includes(block?.type))) return response;
+  if (isObject(response)) {
+    if (Object.hasOwn(response, 'structuredContent') && isObject(response.structuredContent)) return response.structuredContent;
+    if (!Object.hasOwn(response, 'content')) return response;
+    response = response.content;
+    if (!Array.isArray(response)) return;
+  }
+  if (Array.isArray(response)) {
+    const texts = response.filter(block => block?.type === 'text');
+    if (texts.length !== 1) return;
+    response = texts[0].text;
+  }
+  // Codex cuts a long output in the middle, which can join two fields.
+  if (typeof response === 'string' && Buffer.byteLength(response) <= 256 * 1024 && !/…\d+ (?:tokens|chars) truncated…/.test(response)) {
+    return JSON.parse(exactNumbers(response));
+  }
+}
+
+export function resultValues(response, paths) {
+  const fields = resultFields(paths);
+  if (!fields) return;
+  try {
+    let row = resultRow(response);
+    if (Array.isArray(row)) row = row.length === 1 ? row[0] : undefined;
+    if (!isObject(row)) return;
+    const values = {};
+    for (const path of fields) {
+      let value = row;
+      for (const key of path.split('.')) value = isObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+      if (scalar(value)) values[path] = value;
+    }
+    if (Object.keys(values).length) return values;
+  } catch { /* Opaque or incomplete output contributes no fields. */ }
+}
 
 function sessionTail(path) {
   if (typeof path !== 'string' || !isAbsolute(path)) return null;
@@ -86,6 +135,13 @@ export function terminalOutcome(config, data, now = Date.now()) {
     status = 'completed';
     summary = 'Claude Code emitted a successful PostToolUse event; output omitted.';
   }
+  // Codex runs this hook only after a call that worked, and wraps what an MCP tool
+  // answers in an object of its own. Nothing in it says more than that.
+  if (!status && config.host === 'codex' && data.hook_event_name === 'PostToolUse'
+      && /^mcp__/.test(data.tool_name) && isObject(response) && Array.isArray(response.content)) {
+    status = 'completed';
+    summary = 'Codex reported the result of an MCP tool; output omitted.';
+  }
   // Codex may return stdout verbatim. Even JSON-looking strings are not metadata.
   return status ? { status, output_summary: summary, timestamp_end: new Date(now).toISOString() } : null;
 }
@@ -93,7 +149,7 @@ export function terminalOutcome(config, data, now = Date.now()) {
 function validReport(report, provenance) {
   const outcome = report?.outcome;
   return isObject(outcome) && (provenance.schema === 'osuite.diagnostic_terminal_report.v1' ? outcome.status === 'cancelled' : ['completed', 'failed', 'cancelled'].includes(outcome.status))
-    && Object.keys(outcome).sort().join(',') === 'output_summary,status,timestamp_end'
+    && Object.keys(outcome).every(key => ['status', 'timestamp_end', 'output_summary'].includes(key))
     && typeof outcome.output_summary === 'string' && Number.isFinite(Date.parse(outcome.timestamp_end))
     && typeof report.action_reported === 'boolean'
     && canonicalJson(report.provenance) === canonicalJson(provenance);
@@ -154,8 +210,13 @@ export async function recordOutcome(config, data, { api, store, now = Date.now, 
   }
   const outcome = report.outcome;
   if (!report.action_reported) {
+    // The values stay out of the state files. An answer that cannot be read is
+    // reported as empty, so that an older lookup doesn't count in its place.
+    const values = outcome.status === 'completed' && resultFields(state.result_fields) && (nativeOutcome?.result_values
+      ?? resultValues(nativeOutcome ? nativeOutcome.response : data.hook_event_name === 'PostToolUse' && data.tool_response, state.result_fields) ?? {});
     const response = await api.request('PATCH', `/api/actions/${encodeURIComponent(state.action_id)}`, {
       ...outcome,
+      ...(values ? { action_id: state.action_id, result_values: values } : {}),
       ...(state.hook_dispatch ? { hook_action_id: state.action_id, tool_input_digest: state.tool_input_digest } : {}),
     }, { timeoutMs: 2000 });
     const action = response.body?.action;

@@ -372,9 +372,7 @@ export async function admitAction(context, { api, config, sleep = delay, now = (
     const observeOnly = canObserve;
     let actionId = direct?.body.action_id === operationId ? operationId : null;
     if (!direct && (observeOnly || operationId)) {
-      const recorded = await create(operationId
-        ? { status: 'cancelled', timestamp_end: new Date().toISOString(), error_message: 'CLIENT_BLOCKED' }
-        : { status: 'blocked' });
+      const recorded = await create({ status: 'cancelled', timestamp_end: new Date().toISOString(), error_message: 'CLIENT_BLOCKED' });
       const rejected = effectRejection(recorded);
       if (rejected) return rejected;
       if (recorded.ok && safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;

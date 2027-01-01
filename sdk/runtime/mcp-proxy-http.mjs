@@ -3,9 +3,9 @@ import https from 'node:https';
 import { isIP } from 'node:net';
 import { once } from 'node:events';
 import { pipeline } from 'node:stream/promises';
-import { isObject, sha256 } from './protocol.mjs';
+import { exactNumbers, isObject, sha256 } from './protocol.mjs';
 import { proxySetup, LIMIT, UNKNOWN, UNCONFIRMED, OVERSIZE, MISSING_ID,
-  stoppedMessage, frames, events, responseTo, validReply } from './mcp-proxy.mjs';
+  stoppedMessage, parse, wire, frames, events, responseTo, validReply } from './mcp-proxy.mjs';
 
 function address(value) {
   const match = /^(?:(\[[\da-f:]+\]|[\w.-]+):)?(\d+)$/i.exec(value);
@@ -62,7 +62,7 @@ function invalid(res, message, status = 400) {
   json(res, status, { jsonrpc: '2.0', id: null, error: { code: -32600, message } });
 }
 
-const event = message => 'data: ' + JSON.stringify(message) + '\n\n';
+const event = message => 'data: ' + wire(message) + '\n\n';
 
 function stop(res, id, text) {
   if (res.destroyed || res.writableEnded) return;
@@ -129,6 +129,9 @@ async function readPost(req, res, mcp) {
     return invalid(res, MISSING_ID);
   }
   if (message.jsonrpc !== '2.0') return invalid(res, 'Invalid Request');
+  // The server gets these bytes, so the review must not see a rounded number.
+  const exact = JSON.parse(exactNumbers(new TextDecoder().decode(bytes))).params?.arguments;
+  if (exact) message.params.arguments = exact;
   return { bytes, message };
 }
 
@@ -204,7 +207,7 @@ async function toolReply(upstream, res, call, guard, timer) {
   for await (const frame of sse ? events(relay()) : frames(relay(), null)) {
     if (done || frame.large || !frame.text.trim()) continue;
     let reply;
-    try { reply = JSON.parse(frame.text); } catch { continue; }
+    try { reply = parse(frame.text); } catch { continue; }
     if (!isObject(reply) || reply.jsonrpc !== '2.0') continue;
     if (sse) guard.tools.learn(reply, call.authorizationDigest);
     const token = reply.params?.progressToken;

@@ -216,8 +216,8 @@ export function parse(argv) {
   return { command, entry, opts, args, sub, raw, help, topic };
 }
 
-export const policyTypes = ['risk_threshold', 'amount_threshold', 'allowed_values', 'business_hours', 'action_sequence', 'require_approval', 'block_action_type', 'rate_limit',
-  'webhook_check', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
+export const policyTypes = ['own_rules', 'risk_threshold', 'amount_threshold', 'allowed_values', 'business_hours', 'action_sequence', 'require_approval', 'block_action_type', 'rate_limit',
+  'webhook_check', 'earlier_result', 'behavioral_anomaly', 'semantic_check', 'coding_agent_guardrails', 'deny_if_prior_denied'];
 
 export function choice(label, input, values) {
   if (input === undefined || values.includes(input)) return;

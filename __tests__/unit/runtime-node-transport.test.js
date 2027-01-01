@@ -316,3 +316,17 @@ describe('Node runtime local state', () => {
     expect(other.update('posture-counter', value => value + 1)).toBe(4);
   });
 });
+
+it('keeps every number that JSON.parse would round, in any size of text', async () => {
+  const { exactNumbers } = await runtime();
+  for (const text of ['12345678901234567891', '1234567890.123456789', '100000.00000000000001', '9007199254740993.0', '1e400']) {
+    expect(JSON.parse(exactNumbers(`{"n":${text}}`)).n).toBe(text);
+  }
+  for (const text of ['1234567890123456.0', '0.1', '1.50', '-12.25e3', '100000000000000.00', '"12345678901234567891"']) {
+    expect(JSON.parse(exactNumbers(`[${text}]`))).toEqual(JSON.parse(`[${text}]`));
+  }
+  const size = 300_000, started = performance.now();
+  exactNumbers('1.' + '0'.repeat(size) + '1');
+  exactNumbers('1234567890123456 "' + '\\"'.repeat(size));
+  expect(performance.now() - started).toBeLessThan(2000);
+}, 120000);

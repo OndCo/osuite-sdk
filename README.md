@@ -74,6 +74,7 @@ npm ci
 npm run verify:source
 npm test
 npm run test:compat
+npm run test:connect          # Git, also on Windows
 npm run test:governed-tools   # Node.js 24 on macOS or Linux
 ```
 

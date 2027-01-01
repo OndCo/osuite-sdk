@@ -13,6 +13,12 @@ var HOOK_START_CAPABILITY = "osuite.hook_start.v1";
 var HOOK_START_TIMEOUT_MS = 3e3;
 var RULE_ROLLOUT_CAPABILITY = "osuite.scoped_rule_rollout.v1";
 var isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+var digits = (number) => number.replace(/^-|[eE].*$|\./g, "").replace(/^0+|(?<!0)0+$/g, "");
+function rounded(token) {
+  const number = Number(token);
+  return /^-?\d+$/.test(token) ? !Number.isSafeInteger(number) : !Number.isFinite(number) || digits(token) !== digits(String(number));
+}
+var exactNumbers = (text, mark = "") => /\d[\d.]{15}|\d[eE]/.test(text) ? text.replace(/"[^"\\]*(?:\\[^][^"\\]*)*(?:"|\\?$)|-?\d[\d.eE+-]*/g, (token) => token[0] !== '"' && rounded(token) ? `"${mark}${token}"` : token) : text;
 var sha256 = (value) => createHash("sha256").update(value).digest("hex");
 var safeId = (value) => typeof value === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$/.test(value) && !value.includes("..");
 function unconfirmedReason(response) {
@@ -1686,6 +1692,17 @@ var SECURITY_PATTERNS = [
   { name: "bearer_token", pattern: /Bearer\s+[A-Za-z0-9_\-\.]{20,}/g, category: "token", severity: "high" },
   { name: "database_url", pattern: /(?:postgres|mysql|mongodb|redis):\/\/[^\s'"]{10,}/gi, category: "connection_string", severity: "critical" }
 ];
+var WRITES_DATA = new RegExp(String.raw`\b(?:(?:insert|merge|replace)\s+into|update\s+(?:"[^"]*"|\S+)\s+(?:as\s+\S+\s+)?set|delete\s+from` + String.raw`|(?:create|alter|drop|truncate)\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|unique|materialized|external)\s+)?(?:table|view|index|database|schema|user|role|function|procedure|trigger|extension|type|sequence|policy)` + String.raw`|grant\s+[\w,][\w, ]{0,199}\s(?:on|to)|revoke\s+[\w,][\w, ]{0,199}\s(?:on|from))\s`, "i");
+var STARTS = String.raw`(?:^|;|\n|\bbegin\s)[\s(]{0,20}`;
+var NAME = '[\\w."`[\\]$@#-]{1,200}';
+var SQL_CHANGE = new RegExp(STARTS + String.raw`(?:(?:create|alter|drop|undrop|truncate|rename|purge|refresh|attach|detach)\s+(?:(?:or|replace|if|not|exists|temp|temporary|unique|materialized|external|global|local|bitmap|clustered)\s+){0,5}` + String.raw`(?:table|view|index|database|schema|user|role|login|function|procedure|trigger|extension|type|sequence|policy|warehouse|tablespace|collection|keyspace|catalog|stage|stream|pipe|synonym|partition|publication|subscription|system|recyclebin)\b` + String.raw`|truncate\s+${NAME}\s*(?:;|$|,|cascade\b|restart\b)|insert\s+${NAME}\s*(?:\(|values\b|select\b)|insert\s+overwrite\s|upsert\s+into\s|update\s[^;]{1,300}\sset\s+${NAME}\s*=|merge\s[^;]{1,300}\susing\s` + String.raw`|delete\s+(?:top\s*\(|${NAME}\s+(?:where|from)\s)|(?:grant|revoke)\s+(?:["\x60[]|(?:all|select|insert|update|delete|execute|usage|ownership|role)\b)[^;]{1,300}\s(?:on|to|from)\s|deny\s+[\w, ]{1,200}\son\s|call\s+${NAME}\s*\(|exec(?:ute)?\s+${NAME}\s*(?:;|$|\(|@|'|n'|\d[\d.]{0,30}\s*(?:[;,]|$))` + String.raw`|do\s+(?:language\s+\w+\s+)?[$']|copy\s[^;]{1,300}\s(?:from|to)\s+(?:'|@|stdin\b|stdout\b|program\b)|load\s+data\s|unload\s*\(|attach\s+'|put\s+file:|(?:remove|rm)\s+@|import\s+(?:foreign\s+schema|into|table)\s` + String.raw`|kill\s+(?:(?:query|connection)\s+)?\d|shutdown\s*(?:;|$|immediate\b|abort\b)|restore\s+(?:database|log)\s|flush\s+(?:privileges|tables)\b)` + String.raw`|\bdetach\s+delete\s|^\s*(?:optional\s+)?match\s*\([^]*\b(?:set|create|merge|delete|remove)\s`, "i");
+var SQL_TEXT = /^(?:raw_?|full_?)?(?:sql|query|statements?|queries)(?:_?(?:text|string|query|statement))?$/i;
+function saysChange(key, value) {
+  const text = Array.isArray(value) && value.every((item) => typeof item === "string") ? value.join(";\n") : value;
+  if (typeof text !== "string" || !SQL_TEXT.test(key)) return false;
+  const bare = text.replace(/--[^\n]*|\/\*(?!M?!)[^]*?(?:\*\/|$)/g, " ");
+  return [text, bare].some((sql) => WRITES_DATA.test(sql + " ") || SQL_CHANGE.test(sql) || sql.split(";").some((part) => /^[\s(]*(?:select|with)\b/i.test(part) && /\binto\s+(?:(?:outfile|dumpfile)\s|["`\w.#@[\]]{1,200}\s+from\b)/i.test(part)));
+}
 
 // sdk/runtime/git.mjs
 import { spawnSync as spawnSync2 } from "node:child_process";
@@ -2546,11 +2563,11 @@ function ansiEscape(text, i) {
   const code = text[i];
   const simple = { a: "\x07", b: "\b", e: "\x1B", E: "\x1B", f: "\f", n: "\n", r: "\r", t: "	", v: "\v" };
   if (code === "c") return [String.fromCharCode(text.charCodeAt(i + 1) & 31), i + 2];
-  const digits = /^(?:x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8}|[0-7]{1,3})/.exec(text.slice(i, i + 9))?.[0];
-  if (digits) {
-    const number = /^\d/.test(code) ? parseInt(digits, 8) % 256 : parseInt(digits.slice(1), 16);
+  const digits2 = /^(?:x[\da-fA-F]{1,2}|u[\da-fA-F]{1,4}|U[\da-fA-F]{1,8}|[0-7]{1,3})/.exec(text.slice(i, i + 9))?.[0];
+  if (digits2) {
+    const number = /^\d/.test(code) ? parseInt(digits2, 8) % 256 : parseInt(digits2.slice(1), 16);
     if (!number) uncertain();
-    return [String.fromCodePoint(number), i + digits.length];
+    return [String.fromCodePoint(number), i + digits2.length];
   }
   return [simple[code] ?? (`\\'"?`.includes(code) ? code : "\\" + code), i + 1];
 }
@@ -3387,7 +3404,7 @@ function summarizeFields(input, redactEdits = true) {
   if (!isObject(input)) return contentSummary(input);
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [
     key,
-    key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value) } : value !== null && typeof value === "object" ? contentSummary(value) : value
+    key === "edits" && Array.isArray(value) ? { count: value.length, ...contentSummary(value) } : contentKeys.has(key) || redactEdits && key === "edits" ? contentSummary(value) : typeof value === "string" ? value.length <= 500 ? value : { ...contentSummary(value), ...saysChange(key, value) && { changes_data: true } } : value !== null && typeof value === "object" ? { ...contentSummary(value), ...saysChange(key, value) && { changes_data: true } } : value
   ]));
 }
 function writesFile(tool2) {
@@ -3509,8 +3526,8 @@ function paymentAmount(value, field, currency) {
   const major = minorToMajor(Number(text), code);
   if (major !== null && count !== 3) return major.toFixed(count);
   if (!count) return text;
-  const digits = text.replace("-", "").padStart(count + 1, "0");
-  return (text.startsWith("-") ? "-" : "") + digits.slice(0, -count) + "." + digits.slice(-count);
+  const digits2 = text.replace("-", "").padStart(count + 1, "0");
+  return (text.startsWith("-") ? "-" : "") + digits2.slice(0, -count) + "." + digits2.slice(-count);
 }
 var unique = (values) => [...new Set(values.filter((value) => value !== void 0 && value !== null))];
 var originalNumbers = (_, value, context) => typeof value === "number" ? context?.source ?? value : value;
@@ -4313,7 +4330,7 @@ async function admitAction(context, {
     const observeOnly = canObserve;
     let actionId = direct?.body.action_id === operationId ? operationId : null;
     if (!direct && (observeOnly || operationId)) {
-      const recorded = await create(operationId ? { status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" } : { status: "blocked" });
+      const recorded = await create({ status: "cancelled", timestamp_end: (/* @__PURE__ */ new Date()).toISOString(), error_message: "CLIENT_BLOCKED" });
       const rejected = effectRejection(recorded);
       if (rejected) return rejected;
       if (recorded.ok && safeId(recorded.body?.action_id) && (!operationId || recorded.body.action_id === operationId)) actionId = recorded.body.action_id;
@@ -4429,6 +4446,46 @@ import { isAbsolute } from "node:path";
 var pending = (reason) => ({ recorded: false, reason });
 var SESSION_TAIL_BYTES = 8 * 1024 * 1024;
 var SESSION_SOURCE = "codex_session_record";
+function resultFields(paths) {
+  if (!Array.isArray(paths) || !paths.length || paths.length > 20 || !paths.every((path11) => typeof path11 === "string" && path11.length <= 330 && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,4}$/.test(path11))) return;
+  const fields = paths.filter((path11) => !path11.split(".").some((key) => ["__proto__", "constructor", "prototype"].includes(key)));
+  return fields.length ? fields : void 0;
+}
+var scalar = (value) => value === null || typeof value === "boolean" || Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER || typeof value === "string" && value.length <= 500;
+function resultRow(response) {
+  if (Array.isArray(response) && !response.some((block) => ["text", "image", "audio", "resource", "resource_link"].includes(block?.type))) return response;
+  if (isObject(response)) {
+    if (Object.hasOwn(response, "structuredContent") && isObject(response.structuredContent)) return response.structuredContent;
+    if (!Object.hasOwn(response, "content")) return response;
+    response = response.content;
+    if (!Array.isArray(response)) return;
+  }
+  if (Array.isArray(response)) {
+    const texts = response.filter((block) => block?.type === "text");
+    if (texts.length !== 1) return;
+    response = texts[0].text;
+  }
+  if (typeof response === "string" && Buffer.byteLength(response) <= 256 * 1024 && !/…\d+ (?:tokens|chars) truncated…/.test(response)) {
+    return JSON.parse(exactNumbers(response));
+  }
+}
+function resultValues(response, paths) {
+  const fields = resultFields(paths);
+  if (!fields) return;
+  try {
+    let row = resultRow(response);
+    if (Array.isArray(row)) row = row.length === 1 ? row[0] : void 0;
+    if (!isObject(row)) return;
+    const values = {};
+    for (const path11 of fields) {
+      let value = row;
+      for (const key of path11.split(".")) value = isObject(value) && Object.hasOwn(value, key) ? value[key] : void 0;
+      if (scalar(value)) values[path11] = value;
+    }
+    if (Object.keys(values).length) return values;
+  } catch {
+  }
+}
 function sessionTail(path11) {
   if (typeof path11 !== "string" || !isAbsolute(path11)) return null;
   try {
@@ -4507,11 +4564,15 @@ function terminalOutcome(config, data, now = Date.now()) {
     status = "completed";
     summary = "Claude Code emitted a successful PostToolUse event; output omitted.";
   }
+  if (!status && config.host === "codex" && data.hook_event_name === "PostToolUse" && /^mcp__/.test(data.tool_name) && isObject(response) && Array.isArray(response.content)) {
+    status = "completed";
+    summary = "Codex reported the result of an MCP tool; output omitted.";
+  }
   return status ? { status, output_summary: summary, timestamp_end: new Date(now).toISOString() } : null;
 }
 function validReport(report, provenance) {
   const outcome = report?.outcome;
-  return isObject(outcome) && (provenance.schema === "osuite.diagnostic_terminal_report.v1" ? outcome.status === "cancelled" : ["completed", "failed", "cancelled"].includes(outcome.status)) && Object.keys(outcome).sort().join(",") === "output_summary,status,timestamp_end" && typeof outcome.output_summary === "string" && Number.isFinite(Date.parse(outcome.timestamp_end)) && typeof report.action_reported === "boolean" && canonicalJson(report.provenance) === canonicalJson(provenance);
+  return isObject(outcome) && (provenance.schema === "osuite.diagnostic_terminal_report.v1" ? outcome.status === "cancelled" : ["completed", "failed", "cancelled"].includes(outcome.status)) && Object.keys(outcome).every((key) => ["status", "timestamp_end", "output_summary"].includes(key)) && typeof outcome.output_summary === "string" && Number.isFinite(Date.parse(outcome.timestamp_end)) && typeof report.action_reported === "boolean" && canonicalJson(report.provenance) === canonicalJson(provenance);
 }
 async function recordOutcome(config, data, { api, store, now = Date.now, nativeOutcome = null } = {}) {
   if (!isObject(data)) return pending("invalid_hook_input");
@@ -4578,8 +4639,10 @@ async function recordOutcome(config, data, { api, store, now = Date.now, nativeO
   }
   const outcome = report.outcome;
   if (!report.action_reported) {
+    const values = outcome.status === "completed" && resultFields(state.result_fields) && (nativeOutcome?.result_values ?? resultValues(nativeOutcome ? nativeOutcome.response : data.hook_event_name === "PostToolUse" && data.tool_response, state.result_fields) ?? {});
     const response = await api.request("PATCH", `/api/actions/${encodeURIComponent(state.action_id)}`, {
       ...outcome,
+      ...values ? { action_id: state.action_id, result_values: values } : {},
       ...state.hook_dispatch ? { hook_action_id: state.action_id, tool_input_digest: state.tool_input_digest } : {}
     }, { timeoutMs: 2e3 });
     const action = response.body?.action;
@@ -5121,7 +5184,7 @@ async function runHook(data, localConfig, dependencies2 = {}) {
       { ...payload, approval_required: false, install_check: config.installCheck === true }
     );
     const receiptKey = `action:${initialContext.tool_use_id}`;
-    const saveReceipt = (actionId) => store.write(receiptKey, {
+    const saveReceipt = (actionId, fields) => store.write(receiptKey, {
       schema: "osuite.node_action.v1",
       action_id: actionId,
       runtime_session_id: session,
@@ -5130,6 +5193,7 @@ async function runHook(data, localConfig, dependencies2 = {}) {
       tool_input_digest: context.tool_input_digest,
       require_signature: config.signatureMode === "required",
       install_check: config.installCheck === true,
+      ...fields ? { result_fields: fields } : {},
       ...rememberOperation ? { hook_dispatch: true } : {}
     });
     let start;
@@ -5212,6 +5276,11 @@ async function runHook(data, localConfig, dependencies2 = {}) {
       } catch {
         await cancelUnreleased();
         return deny("Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.");
+      }
+      try {
+        const fields = resultFields(result3.response?.result_fields);
+        if (fields) saveReceipt(result3.actionId, fields);
+      } catch {
       }
       const allowed = allowedEvent(result3.actionId, {
         decision: result3.observeRecorded ? "observed_dispatch" : result3.decision,
@@ -5305,7 +5374,6 @@ async function runHook(data, localConfig, dependencies2 = {}) {
     }
   }
 }
-var exactNumbers = (text) => /\d{16}/.test(text) ? text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g, (token) => /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${token}"` : token) : text;
 var INPUT_LIMIT = 1048576;
 var WORK_DEADLINE_MS = 15e3 - 500;
 async function readHookInput(input = process.stdin) {

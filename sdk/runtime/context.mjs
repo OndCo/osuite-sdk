@@ -2,7 +2,7 @@ import path from 'node:path';
 import { canonicalJson, isObject, safeId, sha256, toolInputDigest } from './protocol.mjs';
 import { MAX_SHELL_COMMAND, shellGoal } from './command-form.mjs';
 import { collectPackageEvidence, foldScripts } from './package-scripts.mjs';
-import { findPaymentCodes, minorToMajor, minorUnits, UNREAD_CODE } from './common.mjs';
+import { findPaymentCodes, minorToMajor, minorUnits, saysChange, UNREAD_CODE } from './common.mjs';
 import { classifyShell, isStdoutPrintf } from './shell.mjs';
 import { collectGitPublication, currentProject, repositoryEvidence, sameProject } from './git.mjs';
 import { extractCodingAgentFacts } from './coding-agent-facts.mjs';
@@ -33,8 +33,8 @@ function summarizeFields(input, redactEdits = true) {
   return Object.fromEntries(Object.entries(input).map(([key, value]) => [key,
     key === 'edits' && Array.isArray(value) ? { count: value.length, ...contentSummary(value) }
       : contentKeys.has(key) || (redactEdits && key === 'edits') ? contentSummary(value)
-      : typeof value === 'string' ? value.length <= 500 ? value : { ...contentSummary(value) }
-        : value !== null && typeof value === 'object' ? contentSummary(value) : value]));
+      : typeof value === 'string' ? value.length <= 500 ? value : { ...contentSummary(value), ...(saysChange(key, value) && { changes_data: true }) }
+        : value !== null && typeof value === 'object' ? { ...contentSummary(value), ...(saysChange(key, value) && { changes_data: true }) } : value]));
 }
 
 function writesFile(tool) {

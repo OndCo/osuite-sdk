@@ -13,6 +13,33 @@ async function modules() {
   return import('../../sdk/runtime/context.mjs');
 }
 
+describe('long SQL, of which only a digest is sent', () => {
+  const pad = '   /* ' + 'reason '.repeat(90) + '*/';
+  it.each(['DELETE /* old */ FROM users', '-- x\nUPDATE users u SET a=1', 'TRUNCATE users', 'DROP WAREHOUSE prod', 'GRANT "admin" TO bob', 'CALL purge_users(30)', 'EXEC purge 30', 'DO $$ BEGIN END $$',
+    'TRUNCATE "users"', 'GRANT SELECT (salary) ON staff TO bob', 'INSERT users VALUES (1)', 'UPDATE users u JOIN x ON u.i = x.i SET u.a = 1', "LOAD DATA INFILE 'x' INTO TABLE t", 'KILL 55', "COPY users TO PROGRAM 'sh'", 'ALTER SYSTEM SET x = 1', 'SELECT * INTO bak FROM users', 'DELETE users WHERE id=1', 'MATCH (n) DETACH DELETE n', 'BEGIN\nDROP LOGIN x\nEND', "SELECT '--'; DROP LOGIN x"])('says that it changes data: %s', async sql => {
+    const { summarizeToolInput } = await modules();
+    for (const key of ['query', 'sqlText', 'raw_sql', 'queryString', 'statement']) expect(summarizeToolInput({ [key]: sql + pad })[key]).toEqual({ length: (sql + pad).length, sha256: expect.stringMatching(/^[\da-f]{64}$/), changes_data: true });
+    expect(summarizeToolInput({ query: [sql] }).query.changes_data).toBe(true);
+  });
+  it.each(['SELECT * FROM users WHERE a = 1', 'WITH a AS (SELECT 1) SELECT * FROM a', 'SHOW TABLES', 'EXPLAIN SELECT 1', 'customers who asked about a refund and then called us', 'MATCH (n) RETURN n',
+    'SELECT created_at, updated_at FROM t WHERE call_id = 5 ORDER BY load'])('says nothing more about one that reads: %s', async sql => {
+    const { summarizeToolInput } = await modules();
+    expect(Object.keys(summarizeToolInput({ query: sql + pad }).query)).toEqual(['length', 'sha256']);
+    expect(Object.keys(summarizeToolInput({ note: 'DELETE FROM users' + pad }).note)).toEqual(['length', 'sha256']);
+  });
+  it.each(['create react app tutorial', 'update node on ubuntu', 'import tax Canada', 'do cats eat fish', 'Create a table of the main vendors, then sort it', 'Update me on the merger', 'Put together a list of schools', 'Call out the risks in this plan',
+    'grant proposals for small businesses', 'drop shipping suppliers', 'merge pdf files online', 'Select the best vendors and put them into groups', 'truncate text css', 'execute order 66 meaning'])('takes a question for a search as one: %s', async text => {
+    const { summarizeToolInput } = await modules();
+    expect(summarizeToolInput({ queries: [text, 'b'] }).queries.changes_data).toBeUndefined();
+    expect(summarizeToolInput({ query: text + '. ' + 'Give a source for each one. '.repeat(20) }).query.changes_data).toBeUndefined();
+  });
+  it('takes no longer for text that was written to slow it down', async () => {
+    const { summarizeToolInput } = await modules(), n = 1_000_000, start = performance.now();
+    for (const text of ['grant' + ' '.repeat(n) + 'x', '/*'.repeat(n / 2), 'select '.repeat(n / 7), 'select into '.repeat(n / 12), 'match (' + 'a '.repeat(n / 2), ';'.repeat(n), 'begin '.repeat(n / 6), '('.repeat(n)]) summarizeToolInput({ query: text });
+    expect(performance.now() - start).toBeLessThan(5000);
+  });
+});
+
 describe('Node runtime context contracts', () => {
   it('loads only the install dotenv and honors environment precedence without mutating process state', async () => {
     expect(existsSync(path.resolve('sdk/runtime/config.mjs')), 'Node config exists').toBe(true);

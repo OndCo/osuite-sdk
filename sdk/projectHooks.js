@@ -1087,16 +1087,25 @@ export function hookCredentials(projectRoot, installation, shellEnv = process.en
   };
 }
 
+/** How to run a registered hook command for the check after an installation. */
+export function hookCheckCommand(command, { runtime, shell, platform = process.platform }) {
+  // `shell: true` is cmd on Windows, which takes the single quotes around the path for a
+  // part of its name. Claude Code uses Git Bash or PowerShell there, and both read them.
+  const quoted = platform === 'win32' && /^node '((?:[^']|'\\'')+)'(?: (--osuite-hook-version=[a-f0-9]{16}))?$/.exec(command);
+  if (quoted) return ['node', [quoted[1].replace(/'\\''/g, "'"), ...(quoted[2] ? [quoted[2]] : [])], { windowsHide: true }];
+  // Codex hands the command to the login shell, so the check has to do the same.
+  if (runtime === 'codex' && platform !== 'win32') return [shell || '/bin/sh', ['-lc', command], {}];
+  return [command, [], { shell: true }];
+}
+
 function runShell(command, { cwd, env, input, timeoutMs, runtime }) {
   return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
     const stdio = ['pipe', 'pipe', 'pipe'];
-    // Codex hands the command to the login shell, so the check has to do the same.
-    const child = runtime === 'codex' && process.platform !== 'win32'
-      ? spawn(env.SHELL || '/bin/sh', ['-lc', command], { cwd, env, stdio })
-      : spawn(command, { cwd, env, shell: true, stdio });
+    const [file, args, options] = hookCheckCommand(command, { runtime, shell: env.SHELL });
+    const child = spawn(file, args, { cwd, env, stdio, ...options });
     const finish = (result) => {
       if (settled) return;
       settled = true;

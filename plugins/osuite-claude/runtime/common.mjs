@@ -192,3 +192,28 @@ export const SECURITY_PATTERNS = [
   { name: 'bearer_token', pattern: /Bearer\s+[A-Za-z0-9_\-\.]{20,}/g, category: 'token', severity: 'high' },
   { name: 'database_url', pattern: /(?:postgres|mysql|mongodb|redis):\/\/[^\s'"]{10,}/gi, category: 'connection_string', severity: 'critical' },
 ];
+
+// SQL that changes data, for Studio and for a hook that sends only a digest of it.
+export const SQL_FIELD = /^(?:sql|query|statement|sql_?query|sql_?statement)$/i;
+export const WRITES_DATA = new RegExp(String.raw`\b(?:(?:insert|merge|replace)\s+into|update\s+(?:"[^"]*"|\S+)\s+(?:as\s+\S+\s+)?set|delete\s+from`
+  + String.raw`|(?:create|alter|drop|truncate)\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|unique|materialized|external)\s+)?(?:table|view|index|database|schema|user|role|function|procedure|trigger|extension|type|sequence|policy)`
+  + String.raw`|grant\s+[\w,][\w, ]{0,199}\s(?:on|to)|revoke\s+[\w,][\w, ]{0,199}\s(?:on|from))\s`, 'i');
+export const changesData = sql => WRITES_DATA.test(sql + ' ') || /(?:^|;)\s*(?:insert|update|merge|replace|create)\s+\S/i.test(sql);
+// A question for a search can start with "create" or "update" as well, so more
+// than the first word of a statement has to look like SQL.
+const STARTS = String.raw`(?:^|;|\n|\bbegin\s)[\s(]{0,20}`, NAME = '[\\w."`[\\]$@#-]{1,200}';
+const SQL_CHANGE = new RegExp(STARTS + String.raw`(?:(?:create|alter|drop|undrop|truncate|rename|purge|refresh|attach|detach)\s+(?:(?:or|replace|if|not|exists|temp|temporary|unique|materialized|external|global|local|bitmap|clustered)\s+){0,5}`
+  + String.raw`(?:table|view|index|database|schema|user|role|login|function|procedure|trigger|extension|type|sequence|policy|warehouse|tablespace|collection|keyspace|catalog|stage|stream|pipe|synonym|partition|publication|subscription|system|recyclebin)\b`
+  + String.raw`|truncate\s+${NAME}\s*(?:;|$|,|cascade\b|restart\b)|insert\s+${NAME}\s*(?:\(|values\b|select\b)|insert\s+overwrite\s|upsert\s+into\s|update\s[^;]{1,300}\sset\s+${NAME}\s*=|merge\s[^;]{1,300}\susing\s`
+  + String.raw`|delete\s+(?:top\s*\(|${NAME}\s+(?:where|from)\s)|(?:grant|revoke)\s+(?:["\x60[]|(?:all|select|insert|update|delete|execute|usage|ownership|role)\b)[^;]{1,300}\s(?:on|to|from)\s|deny\s+[\w, ]{1,200}\son\s|call\s+${NAME}\s*\(|exec(?:ute)?\s+${NAME}\s*(?:;|$|\(|@|'|n'|\d[\d.]{0,30}\s*(?:[;,]|$))`
+  + String.raw`|do\s+(?:language\s+\w+\s+)?[$']|copy\s[^;]{1,300}\s(?:from|to)\s+(?:'|@|stdin\b|stdout\b|program\b)|load\s+data\s|unload\s*\(|attach\s+'|put\s+file:|(?:remove|rm)\s+@|import\s+(?:foreign\s+schema|into|table)\s`
+  + String.raw`|kill\s+(?:(?:query|connection)\s+)?\d|shutdown\s*(?:;|$|immediate\b|abort\b)|restore\s+(?:database|log)\s|flush\s+(?:privileges|tables)\b)`
+  + String.raw`|\bdetach\s+delete\s|^\s*(?:optional\s+)?match\s*\([^]*\b(?:set|create|merge|delete|remove)\s`, 'i');
+const SQL_TEXT = /^(?:raw_?|full_?)?(?:sql|query|statements?|queries)(?:_?(?:text|string|query|statement))?$/i;
+export function saysChange(key, value) {
+  const text = Array.isArray(value) && value.every(item => typeof item === 'string') ? value.join(';\n') : value;
+  if (typeof text !== 'string' || !SQL_TEXT.test(key)) return false;
+  const bare = text.replace(/--[^\n]*|\/\*(?!M?!)[^]*?(?:\*\/|$)/g, ' ');
+  return [text, bare].some(sql => WRITES_DATA.test(sql + ' ') || SQL_CHANGE.test(sql)
+    || sql.split(';').some(part => /^[\s(]*(?:select|with)\b/i.test(part) && /\binto\s+(?:(?:outfile|dumpfile)\s|["`\w.#@[\]]{1,200}\s+from\b)/i.test(part)));
+}

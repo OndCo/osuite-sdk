@@ -7,6 +7,16 @@ export const HOOK_START_TIMEOUT_MS = 3000;
 export const RULE_ROLLOUT_CAPABILITY = 'osuite.scoped_rule_rollout.v1';
 
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+// JSON.parse rounds a number with many digits, so two IDs or amounts could look
+// the same. As text it stays exact.
+const digits = number => number.replace(/^-|[eE].*$|\./g, '').replace(/^0+|(?<!0)0+$/g, '');
+function rounded(token) {
+  const number = Number(token);
+  return /^-?\d+$/.test(token) ? !Number.isSafeInteger(number) : !Number.isFinite(number) || digits(token) !== digits(String(number));
+}
+export const exactNumbers = (text, mark = '') => /\d[\d.]{15}|\d[eE]/.test(text)
+  ? text.replace(/"[^"\\]*(?:\\[^][^"\\]*)*(?:"|\\?$)|-?\d[\d.eE+-]*/g, token => token[0] !== '"' && rounded(token) ? `"${mark}${token}"` : token)
+  : text;
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export const safeId = value => typeof value === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}$/.test(value) && !value.includes('..');
 

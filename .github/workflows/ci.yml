@@ -47,6 +47,22 @@ jobs:
         with:
           node-version: 18.20.8
       - run: npm run test:compat
+  connect-windows:
+    name: Connect on Windows
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 24]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run test:connect
   ambit-receipts:
     name: Ambit receipt conformance
     runs-on: ubuntu-latest

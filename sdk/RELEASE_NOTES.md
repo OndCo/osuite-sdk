@@ -1,3 +1,15 @@
+# SDK 3.7.0
+
+- **Connect on Windows without a false alarm.** `osuite connect claude` and `osuite connect codex` checked the new hook through `cmd`, which misread the quotes around the path and reported that the hook did not answer. The hook itself worked. The check now starts the hook as the coding agent does.
+- **Let named tools follow your own rules.** `osuite policies create --policy-type own_rules` proposes a rule that turns the built-in questions into warnings for the tools you name. Your other rules stay in force. Confirm the proposal in Studio.
+- **Compare a call with your own records.** `osuite policies create --policy-type webhook_check` accepts `checks`, such as a refund against the purchase on the ticket.
+- **Compare a call with what the agent just looked up.** `osuite policies create --policy-type earlier_result` proposes a rule such as: pay only the account that the latest vendor lookup returned. The hooks for Claude Code and Codex, and `osuite mcp-proxy`, then send Studio the fields that the rule compares. Nothing else from the result leaves your computer. If a payment waits only because the lookup was missing or out of date, the agent can look it up and send the same payment again. The MCP proxy then sends it and closes the request that was waiting.
+- **See what the MCP proxy stopped.** A call that a rule stops now appears in **Activity** as **Blocked**. Before, it left no record.
+- `osuite mcp-proxy` passes numbers with many digits on as written, such as a 20-digit ID, and the reviewer sees every digit. In network mode, each `Authorization` value now has its own session.
+- The Codex hook now records that an MCP call finished. Before, those actions stayed open in Studio.
+- **See whether long SQL changes data.** A hook sends SQL of more than 500 characters as a digest. It now also says whether the statement changes data, so a long `DELETE` asks and a long `SELECT` goes ahead. By default, the text stays on your computer.
+- The Claude Code plugin is now version 1.2.0, so installed copies receive these changes with the next plugin update.
+
 # SDK 3.6.0
 
 - **Find changes nobody approved, in any system.** `osuite changes check` compares an export of a system's own records with the actions in your workspace. It lists changes without an approval, changes that happened after a denial, and completed actions that left no record. It also counts matches that no person approved. Profiles for AWS CloudTrail, Azure, Entra, Google Cloud, Microsoft 365, Kubernetes, GitHub, PostgreSQL and CSV files are built in. For another system, write a profile in JSON. The export stays on your computer. `--report` sends only the differences and the counts to Studio.

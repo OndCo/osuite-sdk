@@ -130,6 +130,13 @@ describe('Node authoritative action admission', () => {
     expect(posts).toHaveLength(1);
   });
 
+  it('records a call that an observed policy would block in the form that Studio accepts', async () => {
+    const { result, posts } = await run({ guard: { decision: 'block' }, config: { mode: 'observe' } });
+    expect(result).toMatchObject({ observeOnly: true, reason: 'policy_block', actionId: expect.any(String) });
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body).toMatchObject({ status: 'cancelled', error_message: 'CLIENT_BLOCKED' });
+  });
+
   it('does not poll or authorize observe-only review calls', async () => {
     const { result, posts, gets } = await run({ guard: { decision: 'require_approval' }, created: [pending], config: { mode: 'observe' } });
     expect(result).toMatchObject({ authorized: false, decision: 'require_approval', observeOnly: true });

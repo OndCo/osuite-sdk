@@ -1,9 +1,10 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, verify } from 'node:crypto';
+import { readFileSync, readdirSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createApiClient, sha256 } from '../../sdk/runtime/protocol.mjs';
+import { canonicalJson, createApiClient, HOOK_START_CAPABILITY, sha256 } from '../../sdk/runtime/protocol.mjs';
 import { invalidatePostureCache, POSTURE_SCHEMA, resolveRemotePosture } from '../../sdk/runtime/posture.mjs';
 
 const config = { host: 'claude', runtimeId: 'claude_code_hooks', agentId: 'agent-test', apiKey: 'test-only-key',
@@ -446,4 +447,69 @@ it('stops a script that first appears after review', async () => {
     expect(result.exitCode).toBe(2);
     expect(result.stdout.hookSpecificOutput.permissionDecisionReason).toContain('action_evidence_changed');
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+describe.each(['claude', 'codex'])('%s selected result fields', host => {
+  it.each(['ordinary', 'combined', 'redeemed'])('signs only selected values after %s registration', async route => {
+    const { runHook } = await import('../../sdk/runtime/hook.mjs');
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'hook-values-'));
+    const runtimeId = host === 'codex' ? 'codex_hooks' : 'claude_code_hooks';
+    const remote = posture();
+    remote.runtime_id = remote.posture.runtime_id = runtimeId;
+    remote.hook_start = HOOK_START_CAPABILITY;
+    const requests = [], registrations = [];
+    let action_id = 'hact_' + 'a'.repeat(64);
+    const decision = route === 'redeemed' ? 'require_approval' : 'allow';
+    const fetchImpl = async (url, options) => {
+      const body = options.body && JSON.parse(options.body);
+      requests.push({ url, method: options.method, body });
+      if (url.includes('/posture?')) return Response.json(remote);
+      if (url.endsWith('/api/guard')) return Response.json({ decision, hook_action_id: action_id });
+      if (url.endsWith('/api/actions')) {
+        registrations.push(body);
+        action_id = body.action_id;
+        const action = { action_id, status: body.status, tool_input_digest: body.tool_input_digest };
+        if (body.status === 'pending_approval') return Response.json({ action_id, action, decision: { decision }, approved_in_advance: true });
+        if (route === 'redeemed') Object.assign(action, { approved_by: 'reviewer', approval_decision: 'allow',
+          approved_at: new Date(now - 1000), approval_redeemed_at: new Date(now), approval_expires_at: new Date(now + 600000) });
+        return Response.json({ action_id, action, decision: { decision }, result_fields: ['bank.account', 'missing'],
+          ...(body.hook_start && { hook_start: {}, hook_dispatch: { action_id, hook_dispatch_at: new Date(now) } }),
+          ...(route === 'redeemed' && { approval: { state: 'approved', reused: true } }) });
+      }
+      if (url.endsWith('/dispatch')) return Response.json({ action_id, hook_dispatch_at: new Date(now) }, { status: 201 });
+      if (options.method === 'GET') return Response.json({ action: { action_id, status: 'running', approved_by: 'reviewer' } });
+      if (options.method === 'PATCH') return requests.filter(r => r.method === 'PATCH').length === 1
+        ? Response.json({}, { status: 503 }) : Response.json({ action: { action_id, ...body } });
+      return Response.json({ ok: true, event: body });
+    };
+    const cfg = { ...config, host, runtimeId, stateDir, fetchImpl, captureToolInput: 'full', approvalWaitMs: 5000,
+      privateKeyBase64: Buffer.from(privateKey.export({ type: 'pkcs8', format: 'pem' })).toString('base64') };
+    const run = data => runHook(data, cfg, { now: () => now });
+    try {
+      if (route === 'combined') await run({ ...event, hook_event_name: 'SessionStart' });
+      expect(await run(event)).toMatchObject({ exitCode: 0 });
+      expect(registrations.map(r => r.status)).toEqual(route === 'redeemed' ? ['pending_approval', 'running'] : ['running']);
+      expect(!!registrations[0].hook_start).toBe(route === 'combined');
+      const row = { bank: { account: 'ACC-1', owner: 'private-owner' }, note: 'private-note' };
+      const content = [{ type: 'image', data: 'private-image' }, { type: 'text', text: JSON.stringify([row]) }];
+      const tool_response = host === 'codex' ? { exit_code: 0, content }
+        : route === 'ordinary' ? content : route === 'combined' ? JSON.stringify(row) : row;
+      const post = { ...event, hook_event_name: 'PostToolUse', tool_response };
+      const replies = [await run(post)];
+      const disk = readdirSync(stateDir).map(f => readFileSync(path.join(stateDir, f), 'utf8'));
+      replies.push(await run(post));
+      expect(replies.map(r => r.exitCode)).toEqual([0, 0]);
+      expect(requests.at(-1).body.event_type).toBe('tool_completed');
+      expect(JSON.stringify({ requests, replies, disk })).not.toContain('private-');
+      expect(JSON.stringify({ replies, disk })).not.toContain('ACC-1');
+      expect(JSON.stringify(requests.filter(r => r.method !== 'PATCH'))).not.toContain('ACC-1');
+      const patches = requests.filter(r => r.method === 'PATCH');
+      expect(patches).toHaveLength(2);
+      expect(patches[1]).toEqual(patches[0]);
+      const { _signature, ...payload } = patches[0].body;
+      expect(payload.result_values).toEqual({ 'bank.account': 'ACC-1' });
+      expect(verify(null, Buffer.from(canonicalJson(payload)), publicKey, Buffer.from(_signature, 'base64'))).toBe(true);
+    } finally { rmSync(stateDir, { recursive: true, force: true }); }
+  });
 });

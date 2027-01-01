@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, opendirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { actionConflict, ALREADY_RECORDED, BLOCKED_BY_RULE, canonicalJson, createApiClient, hookActionId, hookFetch, isObject, safeId, sha256, toolInputDigest, unconfirmedReason } from './protocol.mjs';
+import { actionConflict, ALREADY_RECORDED, BLOCKED_BY_RULE, canonicalJson, createApiClient, exactNumbers, hookActionId, hookFetch, isObject, safeId, sha256, toolInputDigest, unconfirmedReason } from './protocol.mjs';
 import { createStateStore } from './state.mjs';
 import { loadRuntimeConfig } from './config.mjs';
 import { OBSERVE_WARNING, captureRejectionFence, invalidatePostureCache, rejectionFenceUnchanged, resolveRemotePosture } from './posture.mjs';
@@ -12,7 +12,7 @@ import { collectPackageEvidence, foldScripts } from './package-scripts.mjs';
 import { packageScriptIdentity } from './common.mjs';
 import { buildActionContext, deriveSessionId, InputTooLarge, shellFolders } from './context.mjs';
 import { admitAction, cavaFingerprint, matchesAction } from './admission.mjs';
-import { recordOutcome } from './outcome.mjs';
+import { recordOutcome, resultFields } from './outcome.mjs';
 import { evidence, projectFolder, validateGitPublication } from './git.mjs';
 
 const ADAPTER_VERSION = '1.0.0';
@@ -488,9 +488,10 @@ export async function runHook(data, localConfig, dependencies = {}) {
       { ...payload, approval_required: false, install_check: config.installCheck === true });
     // The host reports the result under the ID of this call.
     const receiptKey = `action:${initialContext.tool_use_id}`;
-    const saveReceipt = actionId => store.write(receiptKey, { schema: 'osuite.node_action.v1', action_id: actionId,
+    const saveReceipt = (actionId, fields) => store.write(receiptKey, { schema: 'osuite.node_action.v1', action_id: actionId,
       runtime_session_id: session, tool_name: data.tool_name, tool_use_id: initialContext.tool_use_id,
       tool_input_digest: context.tool_input_digest, require_signature: config.signatureMode === 'required', install_check: config.installCheck === true,
+      ...(fields ? { result_fields: fields } : {}),
       ...(rememberOperation ? { hook_dispatch: true } : {}) });
     let start;
     if (remote.confirm) {
@@ -552,6 +553,11 @@ export async function runHook(data, localConfig, dependencies = {}) {
         await cancelUnreleased();
         return deny('Cannot persist the exact-action receipt state. The admitted tool was not released; reconcile its action in Studio before retrying.');
       }
+      // Optional result capture must never veto release, including after a combined dispatch.
+      try {
+        const fields = resultFields(result.response?.result_fields);
+        if (fields) saveReceipt(result.actionId, fields);
+      } catch { /* Keep the original receipt. */ }
       const allowed = allowedEvent(result.actionId, { decision: result.observeRecorded ? 'observed_dispatch' : result.decision,
         ...(result.observeRecorded ? { observe_only: true, policy_recommendation: result.decision } : {}) });
       const bundleAllowed = bundle && dispatchBody && !result.observeRecorded;
@@ -630,12 +636,6 @@ export async function runHook(data, localConfig, dependencies = {}) {
     try { putBack(); } catch { /* See above. */ }
   }
 }
-
-// JSON.parse rounds a long whole number, so two IDs could look the same. As
-// text it stays exact.
-const exactNumbers = text => /\d{16}/.test(text)
-  ? text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g, token => /^-?\d+$/.test(token) && !Number.isSafeInteger(Number(token)) ? `"${token}"` : token)
-  : text;
 
 const INPUT_LIMIT = 1_048_576;
 // performance.now() includes Node startup. Reserve half a second for host

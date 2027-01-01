@@ -21,7 +21,7 @@ export function nativeCodexResult(item) {
     return { status: 'failed', summary: 'Codex reported a failed tool result without a process exit code.' };
   }
   if (item.status === 'completed' && item.type !== 'commandExecution') {
-    return { status: 'completed', summary: 'Codex reported a terminal tool result.' };
+    return { status: 'completed', summary: 'Codex reported a terminal tool result.', response: item.result };
   }
   return null;
 }

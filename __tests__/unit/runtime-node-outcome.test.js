@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createStateStore } from '../../sdk/runtime/state.mjs';
 import { toolInputDigest } from '../../sdk/runtime/protocol.mjs';
+import { nativeCodexResult } from '../../sdk/codexExec.mjs';
 
 const roots = [];
 afterEach(() => { while (roots.length) rmSync(roots.pop(), { recursive: true, force: true }); });
@@ -27,7 +28,7 @@ async function fixture({ state: extraState = {}, host = 'codex', respond } = {})
     if (override) return override;
     return { ok: true, status: 200, body: method === 'PATCH' ? { action: { action_id: 'act-test', ...body } } : { ok: true, event: body } };
   } };
-  return { config, store, state, requests, run: data => recordOutcome(config, data, { api, store, now: () => Date.parse('2026-10-20T00:00:00Z') }) };
+  return { config, store, state, requests, run: (data, options) => recordOutcome(config, data, { api, store, now: () => Date.parse('2026-10-20T00:00:00Z'), ...options }) };
 }
 
 describe('Node post-tool evidence', () => {
@@ -150,4 +151,79 @@ describe('Node post-tool evidence', () => {
     expect(await f.run({ ...data, tool_response: { exit_code: 0 } })).toMatchObject({ recorded: true });
     expect(f.requests[1].body.tool_use_id).toBe(id);
   });
+});
+
+it('limits selected results to unambiguous objects, own paths and bounded scalars', async () => {
+  const { resultFields, resultValues } = await import('../../sdk/runtime/outcome.mjs');
+  const fields = resultFields(['a.b.c.d.e', 'safe', 'list.0', 'toString', 'constructor', '__proto__', 'value.length', 'n']);
+  const row = Object.assign(Object.create({ toString: secret }), { a: { b: { c: { d: { e: false } } } },
+    safe: 'x'.repeat(500), list: [secret], constructor: secret, value: 'abc', n: Infinity });
+  const block = { type: 'text', text: '{"safe":null}' };
+  const expected = { 'a.b.c.d.e': false, safe: row.safe };
+  expect(resultValues([row], fields)).toEqual(expected);
+  expect(resultValues({ structuredContent: row, content: [block] }, fields)).toEqual(expected);
+  expect(resultValues({ content: [block, { type: 'image', data: secret }] }, fields)).toEqual({ safe: null });
+  for (const value of [[row, row], [block, block], { content: [block, block] }, { safe: 'x'.repeat(501) },
+    '{"safe":"AC…12 tokens truncated…private"}', '{"safe":1e300}', 'partial {"safe":123}', '{"safe":', ' '.repeat(1048576) + block.text, { get safe() { throw Error(secret); } }]) {
+    expect(resultValues(value, fields)).toBeUndefined();
+  }
+  for (const paths of [null, 'safe', [], ['safe', 1], ['safe', '*'], ['safe', 'a..b'], ['safe', 'a.b.c.d.e.f'],
+    ['safe', 'a'.repeat(501)], Array(21).fill('safe')]) expect(resultFields(paths)).toBeUndefined();
+});
+
+it('keeps selected fields out of its files and omits them without success', async () => {
+  const state = { result_fields: ['account'] };
+  const f = await fixture({ state, respond: () => ({ ok: false, status: 503 }) });
+  const post = { ...input, hook_event_name: 'PostToolUse', tool_response: { exit_code: 0, account: 'A' } };
+  await f.run(post);
+  const saved = f.store.read('action:tool-test');
+  expect(f.requests[0].body.result_values).toEqual({ account: 'A' });
+  expect(saved.outcome_report.outcome).not.toHaveProperty('result_values');
+  saved.outcome_report.outcome.note = secret;
+  f.store.write('action:tool-test', saved);
+  expect(await f.run(post)).toMatchObject({ reason: 'untrusted_outcome_state' });
+  expect(f.requests).toHaveLength(1);
+  for (const response of [{ exit_code: 1 }, { interrupted: true }, {}]) {
+    const other = await fixture({ state });
+    await other.run({ ...post, tool_response: { ...response, account: secret } });
+    expect(JSON.stringify(other.requests)).not.toContain(secret);
+  }
+});
+
+// What Claude Code 2.1.337 gives a hook for an MCP tool, and what Codex 0.180 builds.
+it.each([
+  ['claude', 'blocks', row => [{ type: 'text', text: JSON.stringify(row) }]],
+  ['claude', 'structured', row => JSON.stringify(row)],
+  ['claude', 'one row', row => [{ type: 'text', text: JSON.stringify([row]) }]],
+  ['codex', 'blocks', row => ({ content: [{ type: 'text', text: JSON.stringify(row) }] })],
+  ['codex', 'structured', row => ({ content: [{ type: 'text', text: 'Found one' }], structuredContent: row, isError: false })],
+])('closes the call of an MCP tool from %s (%s) with the fields a rule reads', async (host, _form, response) => {
+  const tool_name = 'mcp__bank__get_vendor';
+  const f = await fixture({ host, state: { tool_name, tool_input_digest: toolInputDigest(tool_name, input.tool_input), result_fields: ['bank.account', 'limit'] } });
+  const row = { bank: { account: 'ACC-1' }, limit: 12.5, note: secret };
+  expect(await f.run({ ...input, tool_name, hook_event_name: 'PostToolUse', tool_response: response(row) })).toMatchObject({ recorded: true });
+  expect(f.requests[0].body).toMatchObject({ status: 'completed', result_values: { 'bank.account': 'ACC-1', limit: 12.5 } });
+  expect(JSON.stringify(f.requests)).not.toContain(secret);
+});
+
+it('reads the fields from the events of codex exec, which arrive before its hook', async () => {
+  const tool_name = 'mcp__bank__get_vendor';
+  const f = await fixture({ host: 'codex', state: { tool_name, tool_input_digest: toolInputDigest(tool_name, input.tool_input), result_fields: ['account'] } });
+  const nativeOutcome = nativeCodexResult({ id: 'tool-test', type: 'mcpToolCall', status: 'completed',
+    result: { content: [{ type: 'text', text: '{"account":12345678901234567891,"note":"' + secret + '"}' }], structuredContent: null } });
+  expect(await f.run({ session_id: input.session_id, tool_use_id: 'tool-test' }, { nativeOutcome })).toMatchObject({ recorded: true });
+  expect(f.requests[0].body.result_values).toEqual({ account: '12345678901234567891' });
+  expect(JSON.stringify(f.requests)).not.toContain(secret);
+});
+
+it('takes the outer object of Codex as proof for MCP tools only', async () => {
+  const content = [{ type: 'text', text: '{"isError":false,"exit_code":0}' }];
+  for (const [tool_name, tool_response, status] of [
+    ['mcp__bank__get_vendor', { content, isError: true }, 'failed'], ['mcp__bank__get_vendor', { structuredContent: {} }],
+    ['mcp__bank__get_vendor', content], ['mcp__bank__get_vendor', content[0].text], ['Bash', { content }],
+  ]) {
+    const f = await fixture({ state: { tool_name, tool_input_digest: toolInputDigest(tool_name, input.tool_input) } });
+    await f.run({ ...input, tool_name, hook_event_name: 'PostToolUse', tool_response });
+    expect(f.requests[0]?.body.status, JSON.stringify([tool_name, tool_response])).toBe(status);
+  }
 });

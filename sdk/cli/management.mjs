@@ -67,7 +67,9 @@ function policyBody(args, userId) {
   }
   if (data.rules !== undefined) {
     // An edit can omit its type. The API checks the stored rule in that case.
-    const limit = data.policy_type === 'allowed_values' || (edit && !data.policy_type) ? 40000 : 4000;
+    const checks = ['webhook_check', 'earlier_result'].includes(data.policy_type) && Array.isArray(
+      (typeof data.rules === 'string' ? parseJson(data.rules) : data.rules)?.checks);
+    const limit = data.policy_type === 'own_rules' || (edit && !data.policy_type) ? 56000 : data.policy_type === 'allowed_values' || checks ? 40000 : 4000;
     data.rules = policyJson(data.rules, isObject, `Use a JSON object of at most ${limit} characters for --rules.`, limit);
   }
   if (data.agent_ids != null) {

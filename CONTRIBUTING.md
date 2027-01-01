@@ -7,6 +7,7 @@ repository exports. Contributions are under this repository's MIT license.
 
 For a patch, run `npm ci`, `npm test` and `npm run test:compat`. Changes to shared
 runtime files also require `npm run build:plugin` and the bundle parity test.
+Changes to how a hook is installed or started also need `npm run test:connect`.
 Add regression cases for denial, missing evidence, timeouts and replay, not just
 successful requests. Test temporary projects; do not enable your everyday Hook
 as part of a test script.

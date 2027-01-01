@@ -105,3 +105,15 @@ describe('Packaged Node runtime installation', () => {
     expect(readFileSync(path.join(project, '.claude/settings.local.json'), 'utf8')).toContain('osuite_pretool.py');
   });
 });
+
+it('starts the check on Windows with the path that Git Bash and PowerShell would read', () => {
+  const check = (command, more) => hooks.hookCheckCommand(command, { platform: 'win32', runtime: 'claude', ...more });
+  const file = 'C:\\Users\\Ana\\my project (1)\\.claude\\hooks\\osuite_pretool.mjs', tag = '--osuite-hook-version=0123456789abcdef';
+  expect(check(`node '${file}'`)).toEqual(['node', [file], { windowsHide: true }]);
+  expect(check(`node '${file}' ${tag}`, { runtime: 'codex' })).toEqual(['node', [file, tag], { windowsHide: true }]);
+  expect(check("node 'C:\\O'\\''Brien\\x.mjs'")[1]).toEqual(["C:\\O'Brien\\x.mjs"]);
+  // Any other command runs as it is written.
+  for (const command of [`node '${file}' && calc`, 'node .cursor/hooks/osuite_pretool.mjs']) expect(check(command)).toEqual([command, [], { shell: true }]);
+  expect(check(`node '/w/x.mjs'`, { platform: 'linux' })).toEqual(["node '/w/x.mjs'", [], { shell: true }]);
+  expect(check('node x', { platform: 'darwin', runtime: 'codex', shell: '/bin/zsh' })).toEqual(['/bin/zsh', ['-lc', 'node x'], {}]);
+});
